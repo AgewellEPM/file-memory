@@ -47,6 +47,7 @@ def build_agent_plist(
     interval: float,
     min_age: float,
     base_dir: Optional[str],
+    ai_provider: str = "local",
 ) -> dict:
     program_args = [
         PYTHON_BIN,
@@ -61,7 +62,7 @@ def build_agent_plist(
     for path in paths:
         program_args.extend(["--path", path])
     if ai:
-        program_args.append("--ai")
+        program_args.extend(["--ai", "--ai-provider", ai_provider])
 
     log_dir = _log_dir()
     plist: dict = {
@@ -97,11 +98,12 @@ def _agent_install(args: argparse.Namespace) -> None:
             raise ValueError(f"Watch path is not a directory: {expanded}")
         paths.append(str(expanded))
 
-    if args.ai:
+    ai_provider = getattr(args, "ai_provider", "local")
+    if args.ai and ai_provider != "local":
         print(
-            "NOTE: --ai sends new files' content (including full images) to "
-            "Google Gemini for metadata. Only enable this for folders you are "
-            "comfortable sharing.",
+            "NOTE: --ai with a non-local provider sends new files' content "
+            "(including full images) to Google Gemini for metadata. Only "
+            "enable this for folders you are comfortable sharing.",
             file=sys.stderr,
         )
 
@@ -114,6 +116,7 @@ def _agent_install(args: argparse.Namespace) -> None:
         interval=args.interval,
         min_age=args.min_age,
         base_dir=args.base_dir,
+        ai_provider=ai_provider,
     )
     with open(plist_path, "wb") as handle:
         plistlib.dump(plist, handle)
@@ -128,7 +131,10 @@ def _agent_install(args: argparse.Namespace) -> None:
 
     print(f"Installed and started {AGENT_LABEL}")
     print(f"  watching: {', '.join(paths)}")
-    print(f"  ai metadata: {'ON (Gemini)' if args.ai else 'off (local only)'}")
+    if args.ai:
+        print(f"  ai metadata: ON (provider: {ai_provider})")
+    else:
+        print("  ai metadata: off")
     print(f"  plist: {plist_path}")
     print(f"  logs: {_log_dir()}/watch.out.log, watch.err.log")
 

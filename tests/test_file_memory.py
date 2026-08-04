@@ -269,7 +269,10 @@ class TestAiMetadataRobustness(BaseDirTestCase):
     def test_ai_failure_marks_fallback_and_warns(self) -> None:
         path = self.make_file("doc.txt")
         stderr = io.StringIO()
+        # Isolate from the environment: both backends unavailable (a live
+        # local Ollama on the dev machine must not satisfy this test).
         with mock.patch.object(file_memory_ai, "_call_gemini", return_value=None), \
+                mock.patch.object(file_memory_ai, "_ollama_list_models", return_value=[]), \
                 mock.patch("sys.stderr", stderr):
             meta = infer_file_metadata(path, origin_hint="test", use_gemini=True)
         self.assertIn("ai-fallback", meta.tags)
@@ -526,7 +529,11 @@ class TestAgentPlist(BaseDirTestCase):
         plist = build_agent_plist(
             ["/tmp/watchme"], ai=True, interval=8.0, min_age=5.0, base_dir="/tmp/meta"
         )
-        self.assertIn("--ai", plist["ProgramArguments"])
+        argv = plist["ProgramArguments"]
+        self.assertIn("--ai", argv)
+        # Agent AI defaults to the local provider — content stays on-machine.
+        self.assertIn("--ai-provider", argv)
+        self.assertEqual(argv[argv.index("--ai-provider") + 1], "local")
         self.assertEqual(
             plist["EnvironmentVariables"]["FILE_MEMORY_BASE_DIR"], "/tmp/meta"
         )
@@ -549,6 +556,73 @@ class TestAgentPlist(BaseDirTestCase):
             with self.assertRaises(ValueError):
                 file_memory_agent._agent_install(args)
             launchctl.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Task 11 — local (Ollama) metadata provider; privacy routing
+# ---------------------------------------------------------------------------
+
+class TestLocalAiProvider(BaseDirTestCase):
+    GOOD_JSON = json.dumps(
+        {"summary": "test doc", "why": "testing", "category": "Documents",
+         "tags": ["test"], "importance": 2}
+    )
+
+    def test_provider_local_never_calls_gemini(self) -> None:
+        path = self.make_file("doc.txt")
+        with mock.patch.object(
+            file_memory_ai, "_infer_file_metadata_with_local"
+        ) as local, mock.patch.object(file_memory_ai, "_call_gemini") as gemini:
+            local.return_value = file_memory_ai._infer_file_metadata_fallback(
+                path, origin_hint="t"
+            )
+            meta = infer_file_metadata(path, origin_hint="t", provider="local")
+        self.assertIsNotNone(meta)
+        gemini.assert_not_called()
+
+    def test_auto_without_model_prefers_local(self) -> None:
+        path = self.make_file("doc.txt")
+        with mock.patch.object(
+            file_memory_ai, "_call_ollama_generate", return_value=self.GOOD_JSON
+        ), mock.patch.object(
+            file_memory_ai, "_ollama_list_models",
+            return_value=[{"name": "qwen3-vl:4b-instruct", "details": {"families": ["qwen3vl"]}}],
+        ), mock.patch.object(file_memory_ai, "_call_gemini") as gemini:
+            meta = infer_file_metadata(path, origin_hint="t", provider="auto")
+        self.assertEqual(meta.summary, "test doc")
+        gemini.assert_not_called()
+
+    def test_auto_falls_back_to_gemini_when_no_local(self) -> None:
+        path = self.make_file("doc.txt")
+        with mock.patch.object(
+            file_memory_ai, "_ollama_list_models", return_value=[]
+        ), mock.patch.object(
+            file_memory_ai, "_call_gemini", return_value=self.GOOD_JSON
+        ) as gemini:
+            meta = infer_file_metadata(path, origin_hint="t", provider="auto")
+        self.assertEqual(meta.summary, "test doc")
+        gemini.assert_called()
+
+    def test_vision_model_selection(self) -> None:
+        models = [
+            {"name": "qwen2.5-coder:7b", "details": {"families": ["qwen2"]}},
+            {"name": "qwen3-vl:4b-instruct", "details": {"families": ["qwen3vl"]}},
+        ]
+        picked = file_memory_ai._pick_local_metadata_model(models, needs_vision=True)
+        self.assertEqual(picked, "qwen3-vl:4b-instruct")
+        self.assertIsNone(
+            file_memory_ai._pick_local_metadata_model(models[:1], needs_vision=True)
+        )
+
+    def test_ai_provider_flags_wired(self) -> None:
+        from file_memory_cli import build_parser
+
+        parser = build_parser()
+        self.assertEqual(
+            parser.parse_args(["watch", "--ai-provider", "local"]).ai_provider, "local"
+        )
+        self.assertEqual(parser.parse_args(["organize"]).ai_provider, "auto")
+        self.assertEqual(parser.parse_args(["agent", "install"]).ai_provider, "local")
 
 
 if __name__ == "__main__":

@@ -22,12 +22,14 @@ def _read_file_text_preview(path: Path, limit: int = 8192) -> str:
     try:
         with open(path, "rb") as handle:
             data = handle.read(limit)
-        try:
-            return data.decode("utf-8", errors="ignore").strip().replace("\n", " ")
-        except Exception:
-            return ""
     except OSError:
         return ""
+    # Binary files (images, archives, executables) must not leak decoded
+    # garbage into the prompt — it wastes context (and overflowed the local
+    # model's window: PNG bytes cost ~5KB of noise per file).
+    if b"\x00" in data:
+        return ""
+    return data.decode("utf-8", errors="ignore").strip().replace("\n", " ")
 
 
 def format_tags(raw_tags: Optional[str]) -> str:
@@ -244,21 +246,7 @@ def _call_gemini(parts: list[dict], model: Optional[str]) -> Optional[str]:
     return None
 
 
-def _infer_file_metadata_with_ai(
-    path: Path,
-    *,
-    origin_hint: str,
-    model: Optional[str],
-) -> Optional[AutoMetadata]:
-    from file_memory_config import GEMINI_IMAGE_MAX_BYTES
-
-    mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-    try:
-        size = path.stat().st_size
-    except OSError:
-        return None
-    preview = _read_file_text_preview(path)
-
+def _build_metadata_prompt(path: Path, mime: str, size: int, preview: str, origin_hint: str) -> str:
     prompt = (
         "You are helping organize a local computer by generating memory metadata for files.\n"
         "Read the file information and return a JSON object with:\n"
@@ -274,37 +262,24 @@ def _infer_file_metadata_with_ai(
         "For image files, rely on visual content. For non-image files, use filename + context.\n"
         "Only return JSON, no markdown."
     )
-
     if preview:
         prompt += f'\nText preview: "{preview}"'
+    return prompt
 
-    parts: list[dict] = [{"text": prompt}]
 
-    if mime.startswith("image/"):
-        try:
-            if size <= GEMINI_IMAGE_MAX_BYTES:
-                with open(path, "rb") as handle:
-                    image_bytes = handle.read()
-                b64 = base64.b64encode(image_bytes).decode("ascii")
-                parts.append(
-                    {
-                        "inlineData": {
-                            "mimeType": mime,
-                            "data": b64,
-                        }
-                    }
-                )
-        except OSError:
-            pass
+def _image_b64_or_none(path: Path, mime: str, size: int) -> Optional[str]:
+    from file_memory_config import GEMINI_IMAGE_MAX_BYTES
 
-    response_text = _call_gemini(parts, model=model)
-    if not response_text:
+    if not mime.startswith("image/") or size > GEMINI_IMAGE_MAX_BYTES:
+        return None
+    try:
+        with open(path, "rb") as handle:
+            return base64.b64encode(handle.read()).decode("ascii")
+    except OSError:
         return None
 
-    data = _extract_json(response_text)
-    if not isinstance(data, dict):
-        return None
 
+def _metadata_from_json(data: dict, path: Path, origin_hint: str) -> AutoMetadata:
     summary = _clean_str(data.get("summary")) or f"File: {path.name}"
     why = _clean_str(data.get("why")) or "Organized automatically."
     linked_to = _clean_str(data.get("linked_to")) or path.parent.name
@@ -339,6 +314,142 @@ def _infer_file_metadata_with_ai(
     )
 
 
+def _file_facts(path: Path) -> Optional[tuple[str, int, str]]:
+    mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    return mime, size, _read_file_text_preview(path)
+
+
+def _infer_file_metadata_with_ai(
+    path: Path,
+    *,
+    origin_hint: str,
+    model: Optional[str],
+) -> Optional[AutoMetadata]:
+    facts = _file_facts(path)
+    if facts is None:
+        return None
+    mime, size, preview = facts
+
+    parts: list[dict] = [{"text": _build_metadata_prompt(path, mime, size, preview, origin_hint)}]
+    image_b64 = _image_b64_or_none(path, mime, size)
+    if image_b64:
+        parts.append({"inlineData": {"mimeType": mime, "data": image_b64}})
+
+    response_text = _call_gemini(parts, model=model)
+    if not response_text:
+        return None
+
+    data = _extract_json(response_text)
+    if not isinstance(data, dict):
+        return None
+    return _metadata_from_json(data, path, origin_hint)
+
+
+OLLAMA_URL = "http://localhost:11434"
+_LOCAL_VISION_HINTS = ("vl", "llava", "vision", "moondream", "bakllava", "minicpm-v", "gemma3")
+_announced_local_model: Optional[str] = None
+
+
+def _ollama_list_models() -> list[dict]:
+    req = urllib.request.Request(f"{OLLAMA_URL}/api/tags", method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=2.0) as response:
+            data = json.loads(response.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+        return []
+    models = data.get("models", [])
+    return models if isinstance(models, list) else []
+
+
+def _model_is_vision(model: dict) -> bool:
+    name = str(model.get("name", "")).lower()
+    families = [str(f).lower() for f in (model.get("details", {}) or {}).get("families", []) or []]
+    if any("vl" in fam or fam in {"clip", "mllama"} for fam in families):
+        return True
+    return any(hint in name for hint in _LOCAL_VISION_HINTS)
+
+
+def _pick_local_metadata_model(models: list[dict], *, needs_vision: bool) -> Optional[str]:
+    if needs_vision:
+        for model in models:
+            if _model_is_vision(model):
+                return str(model.get("name"))
+        return None
+    # Text metadata: prefer an instruct-tuned general model, else anything.
+    for model in models:
+        if "instruct" in str(model.get("name", "")).lower():
+            return str(model.get("name"))
+    return str(models[0].get("name")) if models else None
+
+
+def _call_ollama_generate(model: str, prompt: str, images_b64: list[str]) -> Optional[str]:
+    payload: dict = {
+        "model": model,
+        "prompt": prompt,
+        "stream": False,
+        "format": "json",
+        # Default ctx is 4096, which image tokens alone can overflow (400
+        # exceed_context_size_error observed with a 1.3MB screenshot).
+        "options": {"num_ctx": 8192},
+    }
+    if images_b64:
+        payload["images"] = images_b64
+    req = urllib.request.Request(
+        f"{OLLAMA_URL}/api/generate",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        # Generous timeout: a cold local model loads weights on first call.
+        with urllib.request.urlopen(req, timeout=120.0) as response:
+            data = json.loads(response.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        print(f"[file_memory] local Ollama call failed: {exc}", file=sys.stderr)
+        return None
+    text = data.get("response")
+    return text.strip() if isinstance(text, str) and text.strip() else None
+
+
+def _infer_file_metadata_with_local(
+    path: Path,
+    *,
+    origin_hint: str,
+    model: Optional[str] = None,
+) -> Optional[AutoMetadata]:
+    """Metadata inference that never leaves the machine (Ollama)."""
+    global _announced_local_model
+    facts = _file_facts(path)
+    if facts is None:
+        return None
+    mime, size, preview = facts
+    image_b64 = _image_b64_or_none(path, mime, size)
+
+    model_name = model
+    if not model_name:
+        models = _ollama_list_models()
+        model_name = _pick_local_metadata_model(models, needs_vision=image_b64 is not None)
+    if not model_name:
+        return None
+
+    if model_name != _announced_local_model:
+        print(f"[file_memory] local AI metadata via Ollama model {model_name}", file=sys.stderr)
+        _announced_local_model = model_name
+
+    prompt = _build_metadata_prompt(path, mime, size, preview, origin_hint)
+    response_text = _call_ollama_generate(model_name, prompt, [image_b64] if image_b64 else [])
+    if not response_text:
+        return None
+    data = _extract_json(response_text)
+    if not isinstance(data, dict):
+        return None
+    return _metadata_from_json(data, path, origin_hint)
+
+
 def _infer_file_metadata_fallback(path: Path, *, origin_hint: str) -> AutoMetadata:
     category = _sanitize_category(_fallback_category(path))
     return AutoMetadata(
@@ -366,18 +477,43 @@ def infer_file_metadata(
     origin_hint: str,
     model: Optional[str] = None,
     use_gemini: bool = True,
+    provider: str = "auto",
 ) -> AutoMetadata:
-    if use_gemini:
+    """Infer metadata via the chosen AI provider, else marked fallback.
+
+    provider:
+      - "local":  Ollama only — content never leaves the machine.
+      - "gemini": Google Gemini only.
+      - "auto":   local first (privacy default) when no explicit --ai-model
+                  is given; an explicit model name means Gemini-first to
+                  preserve the historical --ai-model contract.
+    """
+    if not use_gemini:
+        return _infer_file_metadata_fallback(path, origin_hint=origin_hint)
+
+    meta: Optional[AutoMetadata] = None
+    if provider == "local":
+        meta = _infer_file_metadata_with_local(path, origin_hint=origin_hint, model=model)
+    elif provider == "gemini":
         meta = _infer_file_metadata_with_ai(path, origin_hint=origin_hint, model=model)
-        if meta is not None:
-            return meta
-        # AI was requested but unavailable: degrade LOUDLY and mark the
-        # entry so junk-labeled files are identifiable and re-enrichable.
-        print(
-            f"[file_memory] AI metadata unavailable for {path.name}; using filename fallback",
-            file=sys.stderr,
-        )
-        meta = _infer_file_metadata_fallback(path, origin_hint=origin_hint)
-        meta.tags = format_tags(f"{meta.tags},ai-fallback")
+    else:  # auto
+        if model:
+            meta = _infer_file_metadata_with_ai(path, origin_hint=origin_hint, model=model)
+            if meta is None:
+                meta = _infer_file_metadata_with_local(path, origin_hint=origin_hint)
+        else:
+            meta = _infer_file_metadata_with_local(path, origin_hint=origin_hint)
+            if meta is None:
+                meta = _infer_file_metadata_with_ai(path, origin_hint=origin_hint, model=None)
+    if meta is not None:
         return meta
-    return _infer_file_metadata_fallback(path, origin_hint=origin_hint)
+
+    # AI was requested but unavailable: degrade LOUDLY and mark the entry
+    # so junk-labeled files are identifiable and re-enrichable.
+    print(
+        f"[file_memory] AI metadata unavailable for {path.name}; using filename fallback",
+        file=sys.stderr,
+    )
+    meta = _infer_file_metadata_fallback(path, origin_hint=origin_hint)
+    meta.tags = format_tags(f"{meta.tags},ai-fallback")
+    return meta

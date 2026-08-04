@@ -207,6 +207,7 @@ def _watch_capture_one(conn, path: Path, args: argparse.Namespace, roots: list) 
                     origin_hint=_default_watch_origin(path, roots) or str(path.parent),
                     model=args.ai_model,
                     use_gemini=True,
+                    provider=getattr(args, "ai_provider", "auto"),
                 )
                 summary = args.summary.strip() or metadata.summary
                 why = args.why.strip() or metadata.why
@@ -298,6 +299,7 @@ def cmd_organize(args: argparse.Namespace) -> None:
             origin_hint=origin_hint,
             model=args.ai_model,
             use_gemini=not args.no_ai,
+            provider=getattr(args, "ai_provider", "auto"),
         )
 
         summary = args.summary.strip() or metadata.summary
@@ -819,6 +821,12 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
         action="store_true",
         help="OPT-IN: auto-fill metadata with Gemini (sends file content to Google).",
     )
+    p_agent.add_argument(
+        "--ai-provider",
+        choices=["auto", "local", "gemini"],
+        default="local",
+        help="AI backend for the agent (default local: content never leaves the machine).",
+    )
     p_agent.add_argument("--interval", type=float, default=15.0, help="Poll interval seconds.")
     p_agent.add_argument("--min-age", type=float, default=10.0, help="Min file age before capture.")
     p_agent.set_defaults(func=cmd_agent)
@@ -862,7 +870,13 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
         action="store_true",
         help="Use Gemini to auto-fill metadata when --auto-capture is enabled.",
     )
-    p_watch.add_argument("--ai-model", default=None, help="Gemini model for auto-capture (e.g. gemini-2.5-flash).")
+    p_watch.add_argument("--ai-model", default=None, help="Explicit model name (Gemini, or Ollama with --ai-provider local).")
+    p_watch.add_argument(
+        "--ai-provider",
+        choices=["auto", "local", "gemini"],
+        default="auto",
+        help="AI backend: local=Ollama only (content never leaves the machine), gemini=Google, auto=local first.",
+    )
     p_watch.add_argument("--once", action="store_true", help="Run one poll cycle then exit.")
     p_watch.add_argument("--summary", default="", help="Default summary for --auto-capture.")
     p_watch.add_argument("--why", default="", help="Default 'why' for --auto-capture.")
@@ -885,7 +899,13 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_organize.add_argument("--no-ai", action="store_true", help="Use filename heuristics only and skip Gemini metadata inference.")
     p_organize.add_argument("--no-move", action="store_false", dest="move", help="Only propose folder names; do not move files.")
     p_organize.add_argument("--no-remember", action="store_false", dest="remember", help="Skip memory entry creation.")
-    p_organize.add_argument("--ai-model", default=None, help="Optional Gemini model for metadata inference.")
+    p_organize.add_argument("--ai-model", default=None, help="Explicit model name (Gemini, or Ollama with --ai-provider local).")
+    p_organize.add_argument(
+        "--ai-provider",
+        choices=["auto", "local", "gemini"],
+        default="auto",
+        help="AI backend: local=Ollama only (content never leaves the machine), gemini=Google, auto=local first.",
+    )
     p_organize.add_argument("--summary", default="", help="Optional summary override.")
     p_organize.add_argument("--why", default="", help="Optional 'why' override.")
     p_organize.add_argument("--linked-to", default="", help="Optional linked_to override.")

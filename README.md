@@ -26,10 +26,16 @@ python3 file_memory.py --base-dir /path/to/metadata/root status
 The path is treated as a folder; if you pass a file path, its parent folder is used.
 This keeps metadata in one place instead of writing per-file metadata attributes.
 
-For Gemini-powered metadata (free-tier API usage):
+AI metadata has two backends, chosen with `--ai-provider` on `watch` and
+`organize`:
 
-- Set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) in your environment.
-- Default model is `gemini-2.5-flash`.
+- `local` — Ollama on this machine (vision-capable model auto-detected,
+  e.g. `qwen3-vl`). **File content never leaves the machine.**
+- `gemini` — Google Gemini. Set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`);
+  default model `gemini-2.5-flash`. Note: sends file content (including
+  full images) to Google.
+- `auto` (default) — local first when no `--ai-model` is given; an explicit
+  `--ai-model` means Gemini-first.
 
 ## Install / run
 
