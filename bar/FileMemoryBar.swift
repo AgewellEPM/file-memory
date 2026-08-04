@@ -1150,30 +1150,92 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
 
     private func statCard(number: String, caption: String, color: NSColor) -> NSView {
         let num = NSTextField(labelWithString: number)
-        num.font = .boldSystemFont(ofSize: 24)
+        num.font = .boldSystemFont(ofSize: 26)
         num.textColor = color
         let cap = NSTextField(labelWithString: caption)
-        cap.font = .systemFont(ofSize: 10)
+        cap.font = .systemFont(ofSize: 10, weight: .medium)
         cap.textColor = Neon.dim
         let stack = NSStackView(views: [num, cap])
         stack.orientation = .vertical
-        stack.alignment = .centerX
-        stack.spacing = 2
-        stack.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
-        stack.wantsLayer = true
-        stack.layer?.backgroundColor = Neon.panel.cgColor
-        stack.layer?.cornerRadius = 10
-        stack.layer?.borderWidth = 1
-        stack.layer?.borderColor = color.withAlphaComponent(0.55).cgColor
-        Neon.glow(stack, color, radius: 8, opacity: 0.35)
+        stack.alignment = .leading
+        stack.spacing = 4
+        stack.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 14, right: 16)
+        Neon.card(stack, radius: 12)   // flat subtle card, KIST style
+        stack.widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
         return stack
     }
 
     private func homeHeader(_ text: String) -> NSTextField {
         let label = NSTextField(labelWithString: text)
         label.font = .boldSystemFont(ofSize: 11)
-        label.textColor = Neon.purple
+        label.textColor = Neon.dim
         return label
+    }
+
+    // A KIST-style captured-item card: thumbnail + name + why + category tag.
+    private func captureCard(_ entry: FMEntry) -> NSView {
+        let thumb = NSImageView()
+        thumb.translatesAutoresizingMaskIntoConstraints = false
+        thumb.widthAnchor.constraint(equalToConstant: 46).isActive = true
+        thumb.heightAnchor.constraint(equalToConstant: 46).isActive = true
+        thumb.imageScaling = .scaleProportionallyUpOrDown
+        thumb.wantsLayer = true
+        thumb.layer?.cornerRadius = 6
+        thumb.layer?.masksToBounds = true
+        let ext = (entry.file_path as NSString).pathExtension.lowercased()
+        let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp"]
+        if ["png","jpg","jpeg","gif","heic","webp","tiff","bmp"].contains(ext),
+           FileManager.default.fileExists(atPath: entry.file_path),
+           let img = NSImage(contentsOfFile: entry.file_path) {
+            thumb.image = img
+        } else {
+            thumb.image = NSWorkspace.shared.icon(forFile: entry.file_path)
+        }
+
+        let name = NSTextField(labelWithString: (entry.file_path as NSString).lastPathComponent)
+        name.font = .systemFont(ofSize: 13, weight: .semibold)
+        name.textColor = Neon.text
+        name.lineBreakMode = .byTruncatingMiddle
+        let why = NSTextField(labelWithString: "why: " + (entry.why ?? entry.summary ?? ""))
+        why.font = .systemFont(ofSize: 11)
+        why.textColor = Neon.dim
+        why.lineBreakMode = .byTruncatingTail
+        let project = (entry.linked_to?.isEmpty == false)
+            ? entry.linked_to! : (entry.tags?.split(separator: ",").first.map(String.init) ?? "")
+        let tag = NSTextField(labelWithString: project.isEmpty ? "" : "● " + project)
+        tag.font = .systemFont(ofSize: 11)
+        tag.textColor = Neon.cyan
+        let text = NSStackView(views: [name, why, tag])
+        text.orientation = .vertical
+        text.alignment = .leading
+        text.spacing = 2
+
+        let row = NSStackView(views: [thumb, text])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 12
+        row.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
+
+        let card = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: card.topAnchor),
+            row.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+            row.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+        ])
+        Neon.card(card, radius: 10)
+        card.identifier = NSUserInterfaceItemIdentifier(entry.file_path)
+        let click = NSClickGestureRecognizer(target: self, action: #selector(captureCardClicked(_:)))
+        card.addGestureRecognizer(click)
+        _ = imageExts
+        return card
+    }
+
+    @objc private func captureCardClicked(_ g: NSClickGestureRecognizer) {
+        guard let path = g.view?.identifier?.rawValue else { return }
+        showDetail(path)
     }
 
     private func loadDashboard() {
@@ -1207,48 +1269,75 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
                 self.rebuildSidebar(stats: stats)
                 return
             }
+            // Overview title.
+            let heading = NSTextField(labelWithString: "Overview")
+            heading.font = .boldSystemFont(ofSize: 26)
+            heading.textColor = Neon.text
+            self.homeStack.addArrangedSubview(heading)
+            self.homeStack.setCustomSpacing(16, after: heading)
+
+            // KIST stat-card row (flat cards, colored numbers).
             let activeSecs = stats.today_active_seconds ?? 0
             let activeLabel = activeSecs > 0
-                ? "\(activeSecs / 3600)h \((activeSecs % 3600) / 60)m" : "—"
+                ? "\(activeSecs / 3600)h \(String(format: "%02dm", (activeSecs % 3600) / 60))" : "—"
             let cards = NSStackView(views: [
-                self.statCard(number: "\(stats.today_captures)", caption: "CAPTURED TODAY", color: Neon.cyan),
-                self.statCard(number: activeLabel, caption: "ACTIVE TIME", color: Neon.pink),
+                self.statCard(number: "\(stats.today_captures)", caption: "ITEMS CAPTURED", color: Neon.cyan),
+                self.statCard(number: activeLabel, caption: "ACTIVE TIME", color: Neon.orange),
                 self.statCard(number: "\(stats.today_learned)", caption: "LEARNED", color: Neon.purple),
+                self.statCard(number: "\(stats.nodes)", caption: "GRAPH NODES", color: Neon.green),
                 self.statCard(number: "\(stats.entries)", caption: "MEMORY ITEMS", color: Neon.cyan),
             ])
             cards.orientation = .horizontal
-            cards.spacing = 10
+            cards.distribution = .fillEqually
+            cards.spacing = 12
             self.homeStack.addArrangedSubview(cards)
+            cards.leadingAnchor.constraint(equalTo: self.homeStack.leadingAnchor).isActive = true
+            cards.trailingAnchor.constraint(equalTo: self.homeStack.trailingAnchor, constant: -8).isActive = true
+            self.homeStack.setCustomSpacing(20, after: cards)
 
-            self.homeStack.addArrangedSubview(self.homeHeader("SYSTEM STATUS"))
-            let gb = Double(stats.storage_bytes) / 1_000_000.0
-            let status = NSTextField(wrappingLabelWithString:
-                "Memory items \(stats.entries) · Files tracked \(stats.files_tracked)\n" +
-                "Graph: \(stats.nodes) nodes · \(stats.relations) relations\n" +
-                String(format: "Storage: %.1f MB · %@", gb, stats.base_dir))
-            status.font = .systemFont(ofSize: 12)
-            status.textColor = Neon.text
-            self.homeStack.addArrangedSubview(status)
-
+            // TOP TOPICS as chips inside a card.
             if !stats.topics.isEmpty {
-                self.homeStack.addArrangedSubview(self.homeHeader("TOP TOPICS (graph, by warmth)"))
-                let topics = NSTextField(wrappingLabelWithString:
-                    stats.topics.map { "◉ \($0.label)" }.joined(separator: "   "))
-                topics.font = .systemFont(ofSize: 12)
-                topics.textColor = Neon.cyan
-                self.homeStack.addArrangedSubview(topics)
+                self.homeStack.addArrangedSubview(self.homeHeader("TOP TOPICS"))
+                let flow = NSStackView()
+                flow.orientation = .horizontal
+                flow.spacing = 8
+                flow.alignment = .centerY
+                let chipColors = [Neon.cyan, Neon.purple, Neon.orange, Neon.green, Neon.red]
+                for (i, topic) in stats.topics.prefix(6).enumerated() {
+                    let name = topic.label.count > 26 ? String(topic.label.prefix(25)) + "…" : topic.label
+                    let combined = NSMutableAttributedString(
+                        string: "●  ", attributes: [.foregroundColor: chipColors[i % chipColors.count],
+                                                    .font: NSFont.systemFont(ofSize: 12)])
+                    combined.append(NSAttributedString(
+                        string: name, attributes: [.foregroundColor: Neon.text,
+                                                   .font: NSFont.systemFont(ofSize: 12)]))
+                    let chip = NSTextField(labelWithString: "")
+                    chip.attributedStringValue = combined
+                    let wrap = NSView()
+                    chip.translatesAutoresizingMaskIntoConstraints = false
+                    wrap.addSubview(chip)
+                    NSLayoutConstraint.activate([
+                        chip.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 6),
+                        chip.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -6),
+                        chip.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: 10),
+                        chip.trailingAnchor.constraint(equalTo: wrap.trailingAnchor, constant: -10),
+                    ])
+                    Neon.card(wrap, radius: 12)
+                    flow.addArrangedSubview(wrap)
+                }
+                self.homeStack.addArrangedSubview(flow)
+                self.homeStack.setCustomSpacing(20, after: flow)
             }
 
-            if !stats.projects.isEmpty {
-                self.homeStack.addArrangedSubview(self.homeHeader("ACTIVE PROJECTS"))
-                for project in stats.projects.prefix(8) {
-                    let row = NSTextField(labelWithString: "▮ \(project.name) — \(project.count) item(s)")
-                    row.font = .systemFont(ofSize: 12)
-                    row.textColor = Neon.text
-                    self.homeStack.addArrangedSubview(row)
+            // Recent captures preview (real files).
+            self.homeStack.addArrangedSubview(self.homeHeader("RECENT CAPTURES"))
+            Backend.decode(["search", "", "--json", "--limit", "6"], FMResponse.self) { [weak self] resp, _ in
+                guard let self = self, let entries = resp?.entries else { return }
+                for entry in entries.prefix(6) {
+                    self.homeStack.addArrangedSubview(self.captureCard(entry))
                 }
             }
-            self.setStatus("dashboard · \(stats.nodes) graph nodes live", busy: false)
+            self.setStatus("overview · \(stats.entries) memories · \(stats.nodes) graph nodes", busy: false)
             self.rebuildSidebar(stats: stats)
         }
     }
@@ -1873,26 +1962,26 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         let header = NSTextField(labelWithString: monthName.string(from: monthStart))
         header.font = .systemFont(ofSize: 14, weight: .semibold)
         header.textColor = Neon.text
-        let grid = NSGridView()
-        grid.rowSpacing = 5
-        grid.columnSpacing = 4
-        let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-        grid.addRow(with: weekdays.map { day -> NSView in
-            let l = NSTextField(labelWithString: day)
-            l.font = .systemFont(ofSize: 10); l.textColor = Neon.dim
-            l.alignment = .center
-            return l
-        })
+
         func blank() -> NSView {
             let v = NSView()
             v.translatesAutoresizingMaskIntoConstraints = false
-            v.widthAnchor.constraint(equalToConstant: 28).isActive = true
+            v.widthAnchor.constraint(equalToConstant: 30).isActive = true
             v.heightAnchor.constraint(equalToConstant: 28).isActive = true
             return v
         }
+        func weekdayHeader(_ text: String) -> NSView {
+            let l = NSTextField(labelWithString: text)
+            l.font = .systemFont(ofSize: 10); l.textColor = Neon.dim; l.alignment = .center
+            l.translatesAutoresizingMaskIntoConstraints = false
+            l.widthAnchor.constraint(equalToConstant: 30).isActive = true
+            return l
+        }
+
+        // Manual 7-column rows (reliable across macOS versions, unlike NSGridView).
+        var cells: [NSView] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map(weekdayHeader)
         let firstWeekday = cal.component(.weekday, from: monthStart) - 1  // 0=Sun
         let daysInMonth = cal.range(of: .day, in: .month, for: monthStart)!.count
-        var cells: [NSView] = []
         for _ in 0..<firstWeekday { cells.append(blank()) }
         for dayNum in 1...daysInMonth {
             let d = cal.date(byAdding: .day, value: dayNum - 1, to: monthStart)!
@@ -1901,10 +1990,18 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
                                       isToday: iso == today, count: counts[iso] ?? 0))
         }
         while cells.count % 7 != 0 { cells.append(blank()) }
+
+        let rows = NSStackView()
+        rows.orientation = .vertical
+        rows.alignment = .leading
+        rows.spacing = 5
         for weekStart in stride(from: 0, to: cells.count, by: 7) {
-            grid.addRow(with: Array(cells[weekStart..<min(weekStart + 7, cells.count)]))
+            let week = NSStackView(views: Array(cells[weekStart..<min(weekStart + 7, cells.count)]))
+            week.orientation = .horizontal
+            week.spacing = 4
+            rows.addArrangedSubview(week)
         }
-        let card = NSStackView(views: [header, grid])
+        let card = NSStackView(views: [header, rows])
         card.orientation = .vertical
         card.alignment = .leading
         card.spacing = 10
