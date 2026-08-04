@@ -5,6 +5,7 @@ import base64
 import json
 import mimetypes
 import re
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -96,6 +97,20 @@ def _normalize_importance(raw: Optional[str | int]) -> int:
     return value
 
 
+def _clean_str(value: object) -> str:
+    """Coerce an arbitrary JSON value from the LLM to a clean string.
+
+    The model is asked for strings but may return numbers, lists, or null;
+    none of those may crash metadata inference, and None must become ""
+    (not the literal string "None") so `or fallback` still applies.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    return str(value).strip()
+
+
 def _parse_json_tags(raw_tags: object) -> str:
     if isinstance(raw_tags, list):
         values = [str(t).strip() for t in raw_tags if str(t).strip()]
@@ -166,9 +181,19 @@ def _extract_json(raw: str) -> Optional[dict]:
         return None
 
 
+_warned_no_key = False
+
+
 def _call_gemini(parts: list[dict], model: Optional[str]) -> Optional[str]:
+    global _warned_no_key
     api_key = _get_gemini_api_key()
     if not api_key:
+        if not _warned_no_key:
+            print(
+                "[file_memory] GEMINI_API_KEY/GOOGLE_API_KEY not set — AI metadata disabled",
+                file=sys.stderr,
+            )
+            _warned_no_key = True
         return None
 
     model_name = _normalize_gemini_model(model)
@@ -195,12 +220,17 @@ def _call_gemini(parts: list[dict], model: Optional[str]) -> Optional[str]:
     try:
         with urllib.request.urlopen(req, timeout=20.0) as response:
             body = response.read().decode("utf-8", errors="replace")
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError):
+    except urllib.error.HTTPError as exc:
+        print(f"[file_memory] Gemini request failed: HTTP {exc.code} {exc.reason}", file=sys.stderr)
+        return None
+    except (urllib.error.URLError, TimeoutError) as exc:
+        print(f"[file_memory] Gemini unreachable: {exc}", file=sys.stderr)
         return None
 
     try:
         data = json.loads(body)
     except json.JSONDecodeError:
+        print("[file_memory] Gemini returned unparseable JSON body", file=sys.stderr)
         return None
 
     candidates = data.get("candidates", [])
@@ -275,11 +305,11 @@ def _infer_file_metadata_with_ai(
     if not isinstance(data, dict):
         return None
 
-    summary = str(data.get("summary", "").strip()) or f"File: {path.name}"
-    why = str(data.get("why", "").strip()) or "Organized automatically."
-    linked_to = str(data.get("linked_to", "").strip()) or path.parent.name
-    origin = str(data.get("origin", "").strip()) or origin_hint
-    category = _sanitize_category(str(data.get("category", "")))
+    summary = _clean_str(data.get("summary")) or f"File: {path.name}"
+    why = _clean_str(data.get("why")) or "Organized automatically."
+    linked_to = _clean_str(data.get("linked_to")) or path.parent.name
+    origin = _clean_str(data.get("origin")) or origin_hint
+    category = _sanitize_category(_clean_str(data.get("category")))
     importance = _normalize_importance(data.get("importance"))
     tags = _parse_json_tags(data.get("tags"))
 
@@ -341,4 +371,13 @@ def infer_file_metadata(
         meta = _infer_file_metadata_with_ai(path, origin_hint=origin_hint, model=model)
         if meta is not None:
             return meta
+        # AI was requested but unavailable: degrade LOUDLY and mark the
+        # entry so junk-labeled files are identifiable and re-enrichable.
+        print(
+            f"[file_memory] AI metadata unavailable for {path.name}; using filename fallback",
+            file=sys.stderr,
+        )
+        meta = _infer_file_metadata_fallback(path, origin_hint=origin_hint)
+        meta.tags = format_tags(f"{meta.tags},ai-fallback")
+        return meta
     return _infer_file_metadata_fallback(path, origin_hint=origin_hint)
