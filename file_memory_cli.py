@@ -697,7 +697,14 @@ def run_repl(args: argparse.Namespace) -> None:
             cmd_ui(command_args)
             continue
 
-        command_args.func(command_args)
+        try:
+            command_args.func(command_args)
+        except (ValueError, FileNotFoundError) as err:
+            print(f"Error: {err}")
+        except SystemExit as err:
+            # A command failing must not end the REPL session.
+            if str(err) not in {"", "0", "None"}:
+                print(f"Error: {err}")
 
 
 def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
@@ -876,7 +883,11 @@ def main() -> None:
         getattr(args, "base_dir", None),
         prompt_if_tty=(args.command == "repl" and sys.stdin.isatty()),
     )
-    args.func(args)
+    try:
+        args.func(args)
+    except (ValueError, FileNotFoundError) as err:
+        # Library errors become clean CLI exits only here, at the edge.
+        raise SystemExit(str(err))
 
 
 if __name__ == "__main__":

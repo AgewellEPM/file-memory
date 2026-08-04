@@ -156,7 +156,9 @@ def parse_datetime(raw: Optional[str]) -> Optional[datetime]:
         try:
             return datetime.strptime(raw, "%Y-%m-%d")
         except ValueError:
-            raise SystemExit(
+            # Library code must never raise SystemExit: long-running callers
+            # (MCP server, watch loop, REPL) convert or report this instead.
+            raise ValueError(
                 "Invalid datetime '{raw}'. Use ISO format e.g. 2026-08-01 or 2026-08-01T15:30:00".format(
                     raw=raw
                 )

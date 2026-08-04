@@ -1039,7 +1039,7 @@ def remember_file(
     contradicts: Optional[str] = None,
 ) -> int:
     if not path.exists():
-        raise SystemExit(f"Path does not exist: {path}")
+        raise FileNotFoundError(f"Path does not exist: {path}")
 
     now = iso_now()
     upsert_file_record(conn, path, indexed_at=now)

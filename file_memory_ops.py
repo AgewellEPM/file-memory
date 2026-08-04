@@ -250,7 +250,7 @@ def _resolve_watch_roots(args) -> list[str]:
         roots = [normalize_path(raw_root) for raw_root in args.path]
         valid_roots = [str(root) for root in roots if root.is_dir()]
         if args.path and not valid_roots:
-            raise SystemExit(f"No valid watch paths found: {', '.join(str(r) for r in roots)}")
+            raise ValueError(f"No valid watch paths found: {', '.join(str(r) for r in roots)}")
         return valid_roots
     if args.all:
         return [str(Path.home())]
@@ -262,7 +262,7 @@ def _resolve_organize_roots(args) -> list[str]:
         roots = [normalize_path(raw_root) for raw_root in args.path]
         valid_roots = [str(root) for root in roots if root.is_dir()]
         if args.path and not valid_roots:
-            raise SystemExit(f"No valid organize paths found: {', '.join(str(r) for r in roots)}")
+            raise ValueError(f"No valid organize paths found: {', '.join(str(r) for r in roots)}")
         return valid_roots
     if args.all:
         return [str(Path(root).expanduser().resolve()) for root in DEFAULT_INDEX_ROOTS if Path(root).expanduser().resolve().is_dir()]
