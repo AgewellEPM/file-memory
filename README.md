@@ -26,6 +26,9 @@ python3 file_memory.py --base-dir /path/to/metadata/root status
 The path is treated as a folder; if you pass a file path, its parent folder is used.
 This keeps metadata in one place instead of writing per-file metadata attributes.
 
+**Privacy:** 100% local by default — no telemetry, no servers, cloud AI only
+by explicit opt-in with your own key. Details: [docs/PRIVACY.md](docs/PRIVACY.md).
+
 AI metadata has two backends, chosen with `--ai-provider` on `watch` and
 `organize`:
 
