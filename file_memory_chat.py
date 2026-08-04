@@ -153,6 +153,13 @@ def _remember_conversation(conn, path: Path, first_message: str) -> Optional[int
     if not path.exists():
         return None
     try:
+        # The bar sends each message as its own one-shot process, so this
+        # runs per message: supersede the day's previous conversation entry
+        # instead of accumulating one catalog row per message.
+        previous = conn.execute(
+            "SELECT id FROM entries WHERE file_path=? ORDER BY datetime(saved_at) DESC LIMIT 1",
+            (str(path),),
+        ).fetchone()
         return remember_file(
             conn,
             path,
@@ -163,6 +170,7 @@ def _remember_conversation(conn, path: Path, first_message: str) -> Optional[int
             3,
             "conversation,journal",
             "",
+            supersedes=str(previous["id"]) if previous else None,
             finder_tags=False,
         )
     except Exception as exc:

@@ -76,18 +76,19 @@ enum Backend {
             let errData = err.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
             DispatchQueue.main.async {
-                if process.terminationStatus == 0 {
-                    completion(data, nil)
-                } else {
-                    completion(nil, String(data: errData, encoding: .utf8) ?? "backend error")
-                }
+                // stdout passes through even on nonzero exit: doctor exits 1
+                // when it finds failures, and that report IS the output the
+                // user needs.
+                let errText = process.terminationStatus == 0 ? nil
+                    : (String(data: errData, encoding: .utf8) ?? "backend error")
+                completion(data.isEmpty ? nil : data, errText)
             }
         }
     }
 
     static func search(_ query: String, completion: @escaping (FMResponse?, String?) -> Void) {
         runData(["search", query, "--json", "--limit", "40"]) { data, err in
-            guard let data = data,
+            guard err == nil, let data = data,
                   let response = try? JSONDecoder().decode(FMResponse.self, from: data) else {
                 completion(nil, err ?? "could not parse results")
                 return
@@ -98,7 +99,7 @@ enum Backend {
 
     static func chat(_ message: String, completion: @escaping (FMChatResponse?, String?) -> Void) {
         runData(["chat", "--json", message]) { data, err in
-            guard let data = data,
+            guard err == nil, let data = data,
                   let response = try? JSONDecoder().decode(FMChatResponse.self, from: data) else {
                 completion(nil, err ?? "could not parse reply")
                 return

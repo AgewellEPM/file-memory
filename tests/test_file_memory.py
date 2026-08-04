@@ -30,6 +30,11 @@ class BaseDirTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="fm_test_"))
         set_base_dir(str(self.tmp / "base"))
+        # Provider readiness is cached 60s in-process; tests mock env/CLIs
+        # per-case, so every case starts with a cold cache.
+        import file_memory_providers
+
+        file_memory_providers._ready_cache = (0.0, set())
 
     def tearDown(self) -> None:
         set_base_dir(None)
@@ -258,9 +263,7 @@ class TestAiMetadataRobustness(BaseDirTestCase):
         with mock.patch.object(
             file_memory_ai, "_call_gemini", return_value=json.dumps(payload)
         ):
-            return file_memory_ai._infer_file_metadata_with_ai(
-                path, origin_hint="test", model=None
-            )
+            return infer_file_metadata(path, origin_hint="test", provider="gemini")
 
     def test_non_string_json_values_do_not_crash_any_field(self) -> None:
         for field in self.FIELD_SITES:
@@ -1117,6 +1120,63 @@ class TestUniversalProviders(BaseDirTestCase):
         for name in providers.PROVIDER_ORDER:
             self.assertIn(name, out)
         self.assertIn("no vision", out)  # deepseek honesty marker
+
+    def test_explicit_model_binds_to_chain_head_only(self) -> None:
+        # Review finding: an explicit model must never poison fallback
+        # providers with a foreign model name.
+        calls = {}
+
+        def fake_generate(model, prompt, images):
+            calls["local_model"] = model
+            return None  # local fails; chain moves on
+
+        def fake_gemini(parts, model=None):
+            calls["gemini_model"] = model
+            return json.dumps({"summary": "ok"})
+
+        env = dict(_NO_PROVIDER_ENV, GEMINI_API_KEY="k")
+        with mock.patch("file_memory_ai._call_ollama_generate", side_effect=fake_generate), \
+                mock.patch("file_memory_ai._ollama_list_models",
+                           return_value=[{"name": "qwen3-vl:4b", "details": {"families": ["qwen3vl"]}}]), \
+                mock.patch("file_memory_ai._call_gemini", side_effect=fake_gemini), \
+                mock.patch.object(providers, "_has_cli", return_value=False), \
+                mock.patch.dict(os.environ, env), \
+                mock.patch.object(providers, "_ready_cache", (0.0, set())):
+            text, used = providers.complete_text("p", provider="auto", model="my-ollama-model")
+        self.assertEqual(calls["local_model"], "my-ollama-model")
+        self.assertIsNone(calls["gemini_model"], "fallback must NOT receive the local model name")
+        self.assertEqual(used, "gemini")
+
+    def test_saved_ai_model_is_actually_used(self) -> None:
+        # Review finding: `models use grok grok-4` saved ai_model but nothing
+        # read it back.
+        from file_memory_config import save_config_value
+
+        save_config_value("ai_provider", "gemini")
+        save_config_value("ai_model", "gemini-ultra-test")
+        seen = {}
+
+        def fake_gemini(parts, model=None):
+            seen["model"] = model
+            return json.dumps({"summary": "ok"})
+
+        with mock.patch("file_memory_ai._call_gemini", side_effect=fake_gemini):
+            providers.complete_text("p", provider="gemini")
+        self.assertEqual(seen["model"], "gemini-ultra-test")
+
+    def test_unavailable_configured_default_warns(self) -> None:
+        from file_memory_config import save_config_value
+
+        save_config_value("ai_provider", "kimi")  # no key in env
+        stderr = io.StringIO()
+        with mock.patch.object(providers, "_has_cli", return_value=False), \
+                mock.patch("file_memory_ai._ollama_list_models", return_value=[]), \
+                mock.patch.dict(os.environ, _NO_PROVIDER_ENV), \
+                mock.patch.object(providers, "_ready_cache", (0.0, set())), \
+                mock.patch.object(providers, "_warned_skipped_default", False), \
+                mock.patch("sys.stderr", stderr):
+            providers.resolve_chain()
+        self.assertIn("configured provider 'kimi' is unavailable", stderr.getvalue())
 
     def test_compat_complete_skips_image_for_text_only_provider(self) -> None:
         with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "x"}), \

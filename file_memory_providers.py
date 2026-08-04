@@ -190,8 +190,23 @@ def provider_status() -> list[dict]:
     return rows
 
 
+_ready_cache: tuple = (0.0, set())
+_warned_skipped_default = False
+
+
 def _ready_names() -> set[str]:
-    return {p["name"] for p in provider_status() if p["ready"]}
+    """Ready-provider set, cached for 60s: resolve_chain runs per captured
+    file, and each uncached probe costs PATH scans plus an Ollama HTTP
+    round-trip (organize over 1k files must not pay that 1k times)."""
+    global _ready_cache
+    import time
+
+    now = time.time()
+    if now - _ready_cache[0] < 60.0:
+        return _ready_cache[1]
+    names = {p["name"] for p in provider_status() if p["ready"]}
+    _ready_cache = (now, names)
+    return names
 
 
 def resolve_chain(explicit: Optional[str] = None, *, needs_vision: bool = False) -> list[str]:
@@ -200,6 +215,7 @@ def resolve_chain(explicit: Optional[str] = None, *, needs_vision: bool = False)
     the saved default leads and remaining ready providers back it up,
     local first among fallbacks (privacy default). Vision-incapable
     providers are dropped when an image is in play."""
+    global _warned_skipped_default
     if explicit and explicit != "auto":
         return [explicit]
     ready = _ready_names()
@@ -211,6 +227,15 @@ def resolve_chain(explicit: Optional[str] = None, *, needs_vision: bool = False)
     if configured and configured in chain:
         chain.remove(configured)
         chain.insert(0, configured)
+    elif configured and not _warned_skipped_default:
+        # The user's chosen provider is unavailable — degrading silently
+        # would let them believe their model is doing the work.
+        _warned_skipped_default = True
+        print(
+            f"[file_memory] configured provider '{configured}' is unavailable "
+            f"(run: models); falling back to: {', '.join(chain) or 'filename heuristics'}",
+            file=sys.stderr,
+        )
     return chain
 
 
@@ -353,7 +378,7 @@ def _anthropic_api(
         "https://api.anthropic.com/v1/messages",
         data=json.dumps({
             "model": model or ANTHROPIC_DEFAULT_MODEL,
-            "max_tokens": 1024,
+            "max_tokens": 4096,
             "messages": [{"role": "user", "content": content}],
         }).encode("utf-8"),
         headers={
@@ -377,6 +402,28 @@ def _anthropic_api(
 # ---------------------------------------------------------------------------
 # Unified entry points
 
+def _model_for(
+    name: str, chain_index: int, explicit_provider: Optional[str], explicit_model: Optional[str]
+) -> Optional[str]:
+    """Bind a model name to the ONE provider it belongs to.
+
+    An explicit model applies to an explicitly chosen provider, or to the
+    head of the auto chain — never to fallbacks (an Ollama model name fed
+    to the claude CLI would poison every provider down the line). The
+    saved `models use <provider> <model>` choice applies whenever its own
+    provider is the one being tried."""
+    if explicit_model:
+        if explicit_provider and explicit_provider != "auto":
+            return explicit_model
+        if chain_index == 0:
+            return explicit_model
+        return None
+    config = load_config()
+    if name == config.get("ai_provider"):
+        return config.get("ai_model") or None
+    return None
+
+
 def complete_text(
     prompt: str,
     *,
@@ -395,10 +442,11 @@ def complete_text(
         _pick_local_metadata_model,
     )
 
-    for name in resolve_chain(provider, needs_vision=image_b64 is not None):
+    for index, name in enumerate(resolve_chain(provider, needs_vision=image_b64 is not None)):
+        bound_model = _model_for(name, index, provider, model)
         text: Optional[str] = None
         if name == "local":
-            local_model = model or _pick_local_metadata_model(
+            local_model = bound_model or _pick_local_metadata_model(
                 _ollama_list_models(), needs_vision=image_b64 is not None
             )
             if local_model:
@@ -406,18 +454,21 @@ def complete_text(
                     local_model, prompt, [image_b64] if image_b64 else []
                 )
         elif name == "claude":
-            text = _claude_cli(prompt, image_path, model)
-        elif name == "openai" and _has_cli("codex"):
-            text = _codex_cli(prompt, image_path, model)
+            text = _claude_cli(prompt, image_path, bound_model)
+        elif name == "openai":
+            if _has_cli("codex"):
+                text = _codex_cli(prompt, image_path, bound_model)
+            if text is None and os.environ.get("OPENAI_API_KEY"):
+                text = _compat_complete(name, prompt, image_b64, image_mime, bound_model)
         elif name in OPENAI_COMPAT:
-            text = _compat_complete(name, prompt, image_b64, image_mime, model)
+            text = _compat_complete(name, prompt, image_b64, image_mime, bound_model)
         elif name == "gemini":
             parts: list[dict] = [{"text": prompt}]
             if image_b64:
                 parts.append({"inlineData": {"mimeType": image_mime, "data": image_b64}})
-            text = _call_gemini(parts, model=model)
+            text = _call_gemini(parts, model=bound_model)
         elif name == "anthropic":
-            text = _anthropic_api(prompt, image_b64, image_mime, model)
+            text = _anthropic_api(prompt, image_b64, image_mime, bound_model)
         if text:
             return text, name
     return None, None
@@ -437,20 +488,24 @@ def chat_complete(
             f"[{m.get('role', 'user')}]\n{m.get('content', '')}" for m in msgs
         )
 
-    for name in resolve_chain(provider):
+    for index, name in enumerate(resolve_chain(provider)):
+        bound_model = _model_for(name, index, provider, model)
         reply: Optional[str] = None
         if name == "local":
-            reply = _ollama_chat(messages, model=model)
+            reply = _ollama_chat(messages, model=bound_model)
         elif name == "claude":
-            reply = _claude_cli(flatten(messages), None, model)
-        elif name == "openai" and _has_cli("codex"):
-            reply = _codex_cli(flatten(messages), None, model)
+            reply = _claude_cli(flatten(messages), None, bound_model)
+        elif name == "openai":
+            if _has_cli("codex"):
+                reply = _codex_cli(flatten(messages), None, bound_model)
+            if reply is None and os.environ.get("OPENAI_API_KEY"):
+                reply = _compat_chat(name, messages, bound_model)
         elif name in OPENAI_COMPAT:
-            reply = _compat_chat(name, messages, model)
+            reply = _compat_chat(name, messages, bound_model)
         elif name == "gemini":
-            reply = _call_gemini([{"text": flatten(messages)}], model=model)
+            reply = _call_gemini([{"text": flatten(messages)}], model=bound_model)
         elif name == "anthropic":
-            reply = _anthropic_api(flatten(messages), None, "image/png", model)
+            reply = _anthropic_api(flatten(messages), None, "image/png", bound_model)
         if reply:
             return reply, name
     return None, None

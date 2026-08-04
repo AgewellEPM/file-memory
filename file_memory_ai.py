@@ -323,35 +323,8 @@ def _file_facts(path: Path) -> Optional[tuple[str, int, str]]:
     return mime, size, _read_file_text_preview(path)
 
 
-def _infer_file_metadata_with_ai(
-    path: Path,
-    *,
-    origin_hint: str,
-    model: Optional[str],
-) -> Optional[AutoMetadata]:
-    facts = _file_facts(path)
-    if facts is None:
-        return None
-    mime, size, preview = facts
-
-    parts: list[dict] = [{"text": _build_metadata_prompt(path, mime, size, preview, origin_hint)}]
-    image_b64 = _image_b64_or_none(path, mime, size)
-    if image_b64:
-        parts.append({"inlineData": {"mimeType": mime, "data": image_b64}})
-
-    response_text = _call_gemini(parts, model=model)
-    if not response_text:
-        return None
-
-    data = _extract_json(response_text)
-    if not isinstance(data, dict):
-        return None
-    return _metadata_from_json(data, path, origin_hint)
-
-
 OLLAMA_URL = "http://localhost:11434"
 _LOCAL_VISION_HINTS = ("vl", "llava", "vision", "moondream", "bakllava", "minicpm-v", "gemma3")
-_announced_local_model: Optional[str] = None
 
 
 def _ollama_list_models() -> list[dict]:
@@ -449,41 +422,6 @@ def _ollama_chat(
         return None
     content = (data.get("message") or {}).get("content")
     return content.strip() if isinstance(content, str) and content.strip() else None
-
-
-def _infer_file_metadata_with_local(
-    path: Path,
-    *,
-    origin_hint: str,
-    model: Optional[str] = None,
-) -> Optional[AutoMetadata]:
-    """Metadata inference that never leaves the machine (Ollama)."""
-    global _announced_local_model
-    facts = _file_facts(path)
-    if facts is None:
-        return None
-    mime, size, preview = facts
-    image_b64 = _image_b64_or_none(path, mime, size)
-
-    model_name = model
-    if not model_name:
-        models = _ollama_list_models()
-        model_name = _pick_local_metadata_model(models, needs_vision=image_b64 is not None)
-    if not model_name:
-        return None
-
-    if model_name != _announced_local_model:
-        print(f"[file_memory] local AI metadata via Ollama model {model_name}", file=sys.stderr)
-        _announced_local_model = model_name
-
-    prompt = _build_metadata_prompt(path, mime, size, preview, origin_hint)
-    response_text = _call_ollama_generate(model_name, prompt, [image_b64] if image_b64 else [])
-    if not response_text:
-        return None
-    data = _extract_json(response_text)
-    if not isinstance(data, dict):
-        return None
-    return _metadata_from_json(data, path, origin_hint)
 
 
 def _infer_file_metadata_fallback(path: Path, *, origin_hint: str) -> AutoMetadata:

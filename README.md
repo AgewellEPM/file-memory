@@ -54,6 +54,11 @@ saved default, else local-first. Vision is required for image capture, so
 text-only providers are skipped automatically when a screenshot needs
 describing.
 
+`--ai-model` (and the model saved by `models use <provider> <model>`) binds
+to **one** provider only — the one you chose, or the head of the auto
+chain. Fallback providers always use their own defaults, so a bad model
+name can never poison the whole chain.
+
 ## Install / run
 
 Requirements: macOS with Xcode Command Line Tools (`xcode-select --install`)
