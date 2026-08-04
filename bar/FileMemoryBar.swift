@@ -471,8 +471,14 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     private var compactRows = false
     private var toolbarButtons: [NSButton] = []
 
-    // Days
-    private let daysListStack = NSStackView()
+    // Persistent calendar sidebar (always visible, slides in/out)
+    private let daysListStack = NSStackView()   // holds calendar + day cards
+    private var calendarSidebar = NSView()
+    private var calendarWidth: NSLayoutConstraint!
+    private var calendarVisible = true
+    private let calendarToggle = NSButton()
+
+    // Days (journal reader content)
     private var daysView = NSView()
     private var journalText = NSTextView()
     private let writeTodayButton = NSButton()
@@ -552,8 +558,9 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         contentContainer.heightAnchor.constraint(equalToConstant: 540).isActive = true
 
         let sidebar = buildSidebar()
+        let calendar = buildCalendarSidebar()
 
-        let split = NSStackView(views: [sidebar, mainColumn])
+        let split = NSStackView(views: [sidebar, calendar, mainColumn])
         split.orientation = .horizontal
         split.alignment = .top
         split.spacing = 0
@@ -567,8 +574,9 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
             split.bottomAnchor.constraint(equalTo: container.bottomAnchor),
             split.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             split.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            container.widthAnchor.constraint(equalToConstant: 1040),
+            container.widthAnchor.constraint(equalToConstant: 1180),
             sidebar.heightAnchor.constraint(equalTo: split.heightAnchor),
+            calendar.heightAnchor.constraint(equalTo: split.heightAnchor),
         ])
 
         // Only the main column carries the black stage; the sidebar's
@@ -1002,11 +1010,16 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         titleLabel.font = .boldSystemFont(ofSize: 15)
         titleLabel.textColor = Neon.text
 
-        // Toolbar is just: back/forward · title · search · gear. The old
-        // View/Group/Share/Edit Tags/Action buttons moved to a right-click
-        // menu on file rows (more native).
+        // Calendar slide-in/out toggle.
+        calendarToggle.image = NSImage(systemSymbolName: "calendar", accessibilityDescription: "Calendar")
+        calendarToggle.bezelStyle = .texturedRounded
+        calendarToggle.target = self
+        calendarToggle.action = #selector(toggleCalendar)
+        calendarToggle.contentTintColor = Neon.cyan
+
+        // Toolbar is just: calendar-toggle · back/forward · title · search · gear.
         toolbarButtons = []
-        let row = NSStackView(views: [backButton, forwardButton, titleLabel, NSView(),
+        let row = NSStackView(views: [calendarToggle, backButton, forwardButton, titleLabel, NSView(),
                                       searchField, gearButton])
         row.orientation = .horizontal
         row.alignment = .centerY
@@ -1842,7 +1855,13 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         case .days:
             daysView.isHidden = false
             searchField.placeholderString = "Filter days…"
-            reloadDays(filter: searchField.stringValue)
+            // Calendar is the sticky sidebar; content is the journal reader.
+            // Default to today's journal unless a specific day is being shown.
+            if let base = baseDir {
+                let today = ISO8601DateFormatter.string(from: Date(), timeZone: .current,
+                    formatOptions: [.withFullDate, .withDashSeparatorInDate])
+                showJournal(url: base.appendingPathComponent("journal/\(today).md"))
+            }
         case .chat:
             chatView.isHidden = false
             searchField.placeholderString = "Search files…  (chat lives below)"
@@ -1857,10 +1876,25 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
 
     @objc private func searchSubmitted() {
         switch mode {
-        case .days: reloadDays(filter: searchField.stringValue)
+        case .days: reloadDays(filter: searchField.stringValue)   // filters the sticky calendar
         case .chat, .home, .graph: showMode(.files); runSearch()
         case .files: runSearch()
         }
+    }
+
+    // Open a specific day's journal in the content (from the sticky calendar),
+    // switching to Logs mode if needed.
+    private func openDay(_ iso: String) {
+        guard let base = baseDir else { return }
+        if mode != .days {
+            mode = .days
+            highlightSidebar()
+            scopeRow.isHidden = true
+            titleLabel.stringValue = "Logs"
+            for sub in contentContainer.subviews { sub.isHidden = true }
+            daysView.isHidden = false
+        }
+        showJournal(url: base.appendingPathComponent("journal/\(iso).md"))
     }
 
     private func setStatus(_ text: String, busy: Bool = false) {
@@ -2002,25 +2036,56 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
 
     // MARK: days mode
 
-    private func buildDaysView() {
-        // Left: calendar + SELECT DAY cards. Right: journal reader.
+    // The sticky calendar sidebar — always visible (between nav + content),
+    // slides in/out via the toolbar calendar toggle.
+    private func buildCalendarSidebar() -> NSView {
         daysListStack.orientation = .vertical
         daysListStack.alignment = .leading
         daysListStack.spacing = 8
-        daysListStack.edgeInsets = NSEdgeInsets(top: 0, left: 2, bottom: 8, right: 4)
+        daysListStack.edgeInsets = NSEdgeInsets(top: 30, left: 14, bottom: 10, right: 12)
         daysListStack.translatesAutoresizingMaskIntoConstraints = false
         let listScroll = NSScrollView()
         listScroll.hasVerticalScroller = true
         listScroll.drawsBackground = false
         listScroll.documentView = daysListStack
         listScroll.translatesAutoresizingMaskIntoConstraints = false
-        listScroll.widthAnchor.constraint(equalToConstant: 250).isActive = true
         daysListStack.widthAnchor.constraint(equalTo: listScroll.widthAnchor).isActive = true
 
+        let column = NSView()
+        column.wantsLayer = true
+        column.layer?.backgroundColor = Neon.bg.blended(withFraction: 0.35, of: .black)?.cgColor
+        column.translatesAutoresizingMaskIntoConstraints = false
+        column.addSubview(listScroll)
+        NSLayoutConstraint.activate([
+            listScroll.topAnchor.constraint(equalTo: column.topAnchor),
+            listScroll.bottomAnchor.constraint(equalTo: column.bottomAnchor),
+            listScroll.leadingAnchor.constraint(equalTo: column.leadingAnchor),
+            listScroll.trailingAnchor.constraint(equalTo: column.trailingAnchor),
+        ])
+        calendarWidth = column.widthAnchor.constraint(equalToConstant: 260)
+        calendarWidth.isActive = true
+        column.clipsToBounds = true
+        calendarSidebar = column
+        reloadDays(filter: "")
+        return column
+    }
+
+    @objc private func toggleCalendar() {
+        calendarVisible.toggle()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.22
+            calendarWidth.animator().constant = calendarVisible ? 260 : 0
+        }
+        calendarToggle.contentTintColor = calendarVisible ? Neon.cyan : Neon.dim
+    }
+
+    private func buildDaysView() {
+        // Logs content is now just the journal reader (the calendar lives in
+        // the sticky sidebar). 'Write today' button on top.
         let readerScroll = NSTextView.scrollableTextView()
         journalText = readerScroll.documentView as! NSTextView
         journalText.isEditable = false
-        journalText.textContainerInset = NSSize(width: 14, height: 14)
+        journalText.textContainerInset = NSSize(width: 16, height: 16)
         journalText.backgroundColor = Neon.panel
         journalText.textColor = Neon.text
         let readerCard = NSView()
@@ -2039,19 +2104,13 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         writeTodayButton.target = self
         writeTodayButton.action = #selector(writeTodayJournal)
 
-        let right = NSStackView(views: [writeTodayButton, readerCard])
-        right.orientation = .vertical
-        right.alignment = .leading
-        right.spacing = 8
-        readerCard.widthAnchor.constraint(equalTo: right.widthAnchor).isActive = true
-
-        let split = NSStackView(views: [listScroll, right])
-        split.orientation = .horizontal
-        split.alignment = .top
-        split.spacing = 14
-        right.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        daysView = split
-        pinToContainer(split)
+        let column = NSStackView(views: [writeTodayButton, readerCard])
+        column.orientation = .vertical
+        column.alignment = .leading
+        column.spacing = 8
+        readerCard.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        daysView = column
+        pinToContainer(column)
     }
 
     // Month calendar: weekday headers + day cells; today = filled blue
@@ -2147,8 +2206,8 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     }
 
     @objc private func calendarDayClicked(_ g: NSClickGestureRecognizer) {
-        guard let iso = g.view?.identifier?.rawValue, let base = baseDir else { return }
-        showJournal(url: base.appendingPathComponent("journal/\(iso).md"))
+        guard let iso = g.view?.identifier?.rawValue else { return }
+        openDay(iso)
     }
 
     // Bordered day card: label + pretty date + count badge; Today = blue border.
@@ -2192,9 +2251,8 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     }
 
     @objc private func dayCardClicked(_ g: NSClickGestureRecognizer) {
-        guard let id = g.view?.identifier?.rawValue, let base = baseDir else { return }
-        let iso = String(id.dropFirst("day:".count))
-        showJournal(url: base.appendingPathComponent("journal/\(iso).md"))
+        guard let id = g.view?.identifier?.rawValue else { return }
+        openDay(String(id.dropFirst("day:".count)))
     }
 
     private func journalFiles() -> [URL] {
