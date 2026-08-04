@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Optional
 
 from file_memory_config import _resolve_base_dir, parse_datetime
-from file_memory_providers import chat_complete
 
 JOURNAL_AGENT_LABEL = "com.filememory.journal"
 
@@ -55,46 +54,136 @@ def _group_label(row) -> str:
     return tags[0].strip() if tags and tags[0].strip() else "misc"
 
 
-def _narrative(day: date, rows: list) -> Optional[str]:
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".heic", ".webp", ".tiff", ".bmp"}
+
+
+def _bar(share: float, width: int = 18) -> str:
+    filled = max(1, round(share * width)) if share > 0 else 0
+    return "\u2588" * filled + "\u2591" * (width - filled)
+
+
+def _collect_learned(conn, day: date) -> list:
+    rows = conn.execute(
+        """
+        SELECT label FROM memory_nodes
+        WHERE node_type='context' AND status='active' AND date(created_at)=?
+        ORDER BY datetime(created_at) ASC
+        """,
+        (day.isoformat(),),
+    ).fetchall()
+    return [r["label"] for r in rows]
+
+
+def _capsule_ai(day: date, rows: list, learned: list) -> dict:
+    """One model call -> {theme, mission, status, decisions[], next[], lessons[]}.
+    Sections are skipped honestly when no provider answers."""
+    from file_memory_providers import complete_text
+    from file_memory_ai import _extract_json
+
     lines = [
-        f"- {Path(r['file_path']).name}: {r['summary'] or ''}"
+        f"- {(r['saved_at'] or '')[11:16]} {Path(r['file_path']).name} "
+        f"[{_group_label(r)}]: {r['summary'] or ''}"
         + (f" (why: {r['why']})" if r["why"] else "")
         for r in rows[:60]
     ]
     prompt = (
-        "You are writing the user's private daily journal from their computer "
-        f"activity on {day.isoformat()}. Below are the files captured today with "
-        "what they are and why they mattered. Write 2 short first-person "
-        "paragraphs: what I worked on and looked into today, and the themes "
-        "connecting it. Plain, warm, specific. No headings, no bullet lists.\n\n"
+        f"You are compiling the user's private DAY CAPSULE for {day.isoformat()}. "
+        "Below: every file captured today (time, project, what, why) and facts "
+        "learned from conversations. Return ONLY a JSON object with keys:\n"
+        '  "theme": short punchy title for the day (max 6 words),\n'
+        '  "mission": one sentence, what the day was driving at,\n'
+        '  "status": one of "productive", "exploratory", "quiet", "grinding",\n'
+        '  "decisions": array of short decision statements evident from the data (max 4, [] if none),\n'
+        '  "next": array of up to 3 concrete next priorities implied by the data,\n'
+        '  "lessons": array of up to 3 short lessons (may echo learned facts).\n'
+        "Be direct and specific to the data. No markdown.\n\nCAPTURES:\n"
         + "\n".join(lines)
+        + ("\n\nLEARNED:\n" + "\n".join(f"- {l}" for l in learned) if learned else "")
     )
-    reply, _used = chat_complete([{"role": "user", "content": prompt}])
-    return reply
+    text, _used = complete_text(prompt)
+    data = _extract_json(text) if text else None
+    return data if isinstance(data, dict) else {}
 
 
-def compose_markdown(day: date, rows: list, narrative: Optional[str]) -> str:
-    parts = [f"# Journal — {day.isoformat()}", ""]
-    if narrative:
-        parts += [narrative, ""]
-    parts.append(f"**Captured:** {len(rows)} item(s)")
-    important = [r for r in rows if (r["importance"] or 0) >= 4]
-    if important:
-        parts.append(f"**High importance:** {len(important)}")
+def compose_markdown(day: date, rows: list, capsule: dict, learned: list, conversations: int) -> str:
+    status_icon = {"productive": "\U0001F7E2", "exploratory": "\U0001F50E",
+                   "quiet": "\U0001F319", "grinding": "\U0001F9F1"}
+    parts = [
+        f"# \U0001F4C5 DAY CAPSULE \u2014 {day.isoformat()} ({day.strftime('%A')})",
+        "",
+    ]
+    if capsule.get("theme"):
+        parts.append(f"**Theme:** {capsule['theme']}")
+    if capsule.get("mission"):
+        parts.append(f"**Mission:** {capsule['mission']}")
+    if capsule.get("status"):
+        icon = status_icon.get(str(capsule["status"]).lower(), "")
+        parts.append(f"**Status:** {icon} {str(capsule['status']).title()}")
     parts.append("")
 
     groups: dict = defaultdict(list)
     for row in rows:
         groups[_group_label(row)].append(row)
+    total = max(1, len(rows))
+
+    parts.append("## \U0001F4C2 PROJECTS")
     for label in sorted(groups, key=lambda k: -len(groups[k])):
-        parts.append(f"## {label}")
+        share = len(groups[label]) / total
+        parts.append(f"### {label}  {_bar(share)}  {len(groups[label])} item(s)")
         for row in groups[label]:
             time_part = (row["saved_at"] or "")[11:16]
-            line = f"- {time_part} — **{Path(row['file_path']).name}**: {row['summary'] or ''}"
+            parts.append(f"- {time_part} \u2014 **{Path(row['file_path']).name}**: {row['summary'] or ''}")
             if row["why"]:
-                line += f"\n  - why: {row['why']}"
-            parts.append(line)
+                parts.append(f"  - why: {row['why']}")
         parts.append("")
+
+    captured = [r for r in rows if Path(r["file_path"]).suffix.lower() in IMAGE_EXTS]
+    if captured:
+        parts.append("## \U0001F4F8 CAPTURED")
+        for row in captured:
+            time_part = (row["saved_at"] or "")[11:16]
+            parts.append(f"- {time_part} \u2014 **{Path(row['file_path']).name}**: {row['summary'] or ''}")
+            if row["why"]:
+                parts.append(f"  - why: {row['why']}")
+            parts.append(f"![capture]({row['file_path']})")
+        parts.append("")
+
+    if capsule.get("decisions"):
+        parts.append("## \U0001F9E0 DECISIONS")
+        for item in capsule["decisions"][:4]:
+            parts.append(f"- \u2713 {item}")
+        parts.append("")
+
+    lessons = capsule.get("lessons") or []
+    if learned or lessons:
+        parts.append("## \U0001F9E0 LEARNED TODAY")
+        for fact in learned:
+            parts.append(f"- {fact}")
+        for lesson in lessons[:3]:
+            if lesson not in learned:
+                parts.append(f"- {lesson}")
+        parts.append("")
+
+    parts.append("## \U0001F552 TIMELINE")
+    for row in rows:
+        time_part = (row["saved_at"] or "")[11:16]
+        parts.append(f"- {time_part}  {Path(row['file_path']).name}  [{_group_label(row)}]")
+    parts.append("")
+
+    parts.append("## \U0001F4CA OUTPUT")
+    parts.append(
+        f"Captures: {len(rows)} \u00b7 Projects: {len(groups)} \u00b7 "
+        f"Screenshots: {len(captured)} \u00b7 Conversations: {conversations} \u00b7 "
+        f"Learned: {len(learned)}"
+    )
+    parts.append("")
+
+    if capsule.get("next"):
+        parts.append("## \U0001F3AF NEXT")
+        for idx, item in enumerate(capsule["next"][:3], 1):
+            parts.append(f"{idx}. {item}")
+        parts.append("")
+
     return "\n".join(parts)
 
 
@@ -103,11 +192,21 @@ def write_journal(conn, day: date, *, use_ai: bool = True) -> tuple[Path, Option
     from file_memory_storage import add_entry_relation, remember_file
 
     rows = collect_day_entries(conn, day)
-    narrative = _narrative(day, rows) if (use_ai and rows) else None
+    learned = _collect_learned(conn, day)
+    conversations = conn.execute(
+        """
+        SELECT COUNT(DISTINCT file_path) AS c FROM entries
+        WHERE date(saved_at)=? AND COALESCE(tags,'') LIKE '%conversation%'
+        """,
+        (day.isoformat(),),
+    ).fetchone()["c"]
+    capsule = _capsule_ai(day, rows, learned) if (use_ai and rows) else {}
 
     path = journal_path_for(day)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(compose_markdown(day, rows, narrative), encoding="utf-8")
+    path.write_text(
+        compose_markdown(day, rows, capsule, learned, conversations), encoding="utf-8"
+    )
 
     if not rows:
         return path, None

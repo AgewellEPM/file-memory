@@ -36,6 +36,8 @@ struct FMEntry: Decodable {
     let file_path: String
     let summary: String?
     let why: String?
+    let linked_to: String?
+    let origin: String?
     let tags: String?
     let importance: Int?
     let saved_at: String?
@@ -69,6 +71,20 @@ struct FMChatResponse: Decodable {
 struct FMInfo: Decodable {
     let version: String
     let base_dir: String
+}
+
+struct FMViewRelation: Decodable {
+    let relation: String
+    let from: String?
+    let to: String?
+    let from_file: String?
+    let to_file: String?
+}
+
+struct FMViewResponse: Decodable {
+    let file_path: String
+    let entries: [FMEntry]
+    let relations: [FMViewRelation]
 }
 
 enum Backend {
@@ -135,12 +151,24 @@ enum Backend {
             completion(try? JSONDecoder().decode(FMInfo.self, from: data))
         }
     }
+
+    static func view(_ path: String, completion: @escaping (FMViewResponse?, String?) -> Void) {
+        runData(["view", path, "--json"]) { data, err in
+            guard err == nil, let data = data,
+                  let response = try? JSONDecoder().decode(FMViewResponse.self, from: data) else {
+                completion(nil, err ?? "could not load details")
+                return
+            }
+            completion(response, nil)
+        }
+    }
 }
 
 // MARK: - File result row
 
 final class ResultRow: NSStackView {
     let path: String
+    var onSelect: ((String) -> Void)?
 
     init(path: String, title: String, subtitle: String, exists: Bool) {
         self.path = path
@@ -191,13 +219,18 @@ final class ResultRow: NSStackView {
         reveal.contentTintColor = Neon.cyan
         addArrangedSubview(reveal)
 
-        let click = NSClickGestureRecognizer(target: self, action: #selector(openFile))
-        click.numberOfClicksRequired = 2
-        addGestureRecognizer(click)
+        // Click-to-drill-down on the content area only (buttons keep their
+        // own clicks). Open moves into the detail pane per the UX plan.
+        for target in [thumb, text] {
+            let click = NSClickGestureRecognizer(target: self, action: #selector(rowSelected))
+            click.numberOfClicksRequired = 1
+            target.addGestureRecognizer(click)
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("unused") }
 
+    @objc func rowSelected() { onSelect?(path) }
     @objc func openFile() { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
     @objc func revealInFinder() {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
@@ -233,6 +266,11 @@ final class MainViewController: NSViewController {
     private var daysView = NSView()
     private var journalText = NSTextView()
     private let writeTodayButton = NSButton()
+
+    // Detail drill-down
+    private var detailView = NSView()
+    private var detailText = NSTextView()
+    private var detailPath: String?
 
     // Chat mode
     private var chatView = NSView()
@@ -277,6 +315,7 @@ final class MainViewController: NSViewController {
         buildFilesView()
         buildDaysView()
         buildChatView()
+        buildDetailView()
 
         // Status row (NN/g #1: always-on system status)
         spinner.style = .spinning
@@ -449,6 +488,37 @@ final class MainViewController: NSViewController {
         pinToContainer(column)
     }
 
+    private func buildDetailView() {
+        let back = NSButton(title: "← Back", target: self, action: #selector(detailBack))
+        back.bezelStyle = .rounded
+        back.contentTintColor = Neon.cyan
+        let open = NSButton(title: "Open", target: self, action: #selector(detailOpen))
+        open.bezelStyle = .rounded
+        open.bezelColor = Neon.pink
+        let reveal = NSButton(title: "Reveal in Finder", target: self, action: #selector(detailReveal))
+        reveal.bezelStyle = .rounded
+        reveal.contentTintColor = Neon.purple
+        let buttonRow = NSStackView(views: [back, NSView(), open, reveal])
+        buttonRow.orientation = .horizontal
+        buttonRow.spacing = 8
+
+        let scroll = NSTextView.scrollableTextView()
+        detailText = scroll.documentView as! NSTextView
+        detailText.isEditable = false
+        detailText.textContainerInset = NSSize(width: 10, height: 10)
+        detailText.backgroundColor = Neon.panel
+        detailText.textColor = Neon.text
+
+        let column = NSStackView(views: [buttonRow, scroll])
+        column.orientation = .vertical
+        column.alignment = .leading
+        column.spacing = 6
+        buttonRow.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        scroll.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        detailView = column
+        pinToContainer(column)
+    }
+
     // MARK: mode switching
 
     @objc private func modeChanged() {
@@ -515,20 +585,24 @@ final class MainViewController: NSViewController {
             let exists = fm.fileExists(atPath: entry.file_path)
             let subtitle = [entry.summary, entry.why, (entry.saved_at ?? "").isEmpty ? nil : String(entry.saved_at!.prefix(10))]
                 .compactMap { $0 }.first { !$0.isEmpty } ?? ""
-            filesStack.addArrangedSubview(ResultRow(
+            let row = ResultRow(
                 path: entry.file_path,
                 title: (entry.file_path as NSString).lastPathComponent,
                 subtitle: subtitle, exists: exists
-            ))
+            )
+            row.onSelect = { [weak self] path in self?.showDetail(path) }
+            filesStack.addArrangedSubview(row)
             if exists { currentPaths.append(entry.file_path) }
         }
         for file in response.files ?? [] {
             let exists = fm.fileExists(atPath: file.file_path)
-            filesStack.addArrangedSubview(ResultRow(
+            let row = ResultRow(
                 path: file.file_path,
                 title: (file.file_path as NSString).lastPathComponent,
                 subtitle: "indexed — not yet remembered", exists: exists
-            ))
+            )
+            row.onSelect = { [weak self] path in self?.showDetail(path) }
+            filesStack.addArrangedSubview(row)
             if exists { currentPaths.append(file.file_path) }
         }
         let total = response.entries.count + (response.files?.count ?? 0)
@@ -543,6 +617,120 @@ final class MainViewController: NSViewController {
         let urls = currentPaths.prefix(25).map { URL(fileURLWithPath: $0) }
         guard !urls.isEmpty else { return }
         NSWorkspace.shared.activateFileViewerSelecting(Array(urls))
+    }
+
+    // MARK: detail drill-down (NN/g: recognition — when, what, why, and how
+    // it maps to the bigger project/goal, all one click deep)
+
+    func showDetail(_ path: String) {
+        detailPath = path
+        for sub in contentContainer.subviews { sub.isHidden = true }
+        detailView.isHidden = false
+        setStatus("loading details…", busy: true)
+        detailText.string = ""
+        Backend.view(path) { [weak self] response, error in
+            guard let self = self else { return }
+            guard let response = response else {
+                self.setStatus("details failed — \(error?.prefix(70) ?? "unknown")", busy: false)
+                return
+            }
+            self.detailText.textStorage?.setAttributedString(self.renderDetail(response))
+            self.setStatus("details · ← Back returns to results", busy: false)
+        }
+    }
+
+    private func attr(_ text: String, _ color: NSColor, size: CGFloat = 13,
+                      bold: Bool = false) -> NSAttributedString {
+        NSAttributedString(string: text, attributes: [
+            .foregroundColor: color,
+            .font: bold ? NSFont.boldSystemFont(ofSize: size) : NSFont.systemFont(ofSize: size),
+        ])
+    }
+
+    private func renderDetail(_ response: FMViewResponse) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        let name = (response.file_path as NSString).lastPathComponent
+        out.append(attr("\(name)\n", Neon.cyan, size: 18, bold: true))
+        out.append(attr("\(response.file_path)\n\n", Neon.dim, size: 11))
+
+        // Large preview when the file is an image.
+        let ext = (response.file_path as NSString).pathExtension.lowercased()
+        if ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp"].contains(ext),
+           let img = NSImage(contentsOfFile: response.file_path) {
+            let attachment = NSTextAttachment()
+            attachment.image = img
+            let maxW: CGFloat = 460
+            let ratio = min(1, maxW / max(img.size.width, 1))
+            attachment.bounds = CGRect(x: 0, y: 0, width: img.size.width * ratio,
+                                       height: img.size.height * ratio)
+            out.append(NSAttributedString(attachment: attachment))
+            out.append(attr("\n\n", Neon.text))
+        }
+
+        if let latest = response.entries.first {
+            out.append(attr("WHAT  ", Neon.pink, size: 11, bold: true))
+            out.append(attr("\(latest.summary ?? "—")\n", Neon.text))
+            if let why = latest.why, !why.isEmpty {
+                out.append(attr("WHY   ", Neon.pink, size: 11, bold: true))
+                out.append(attr("\(why)\n", Neon.text))
+            }
+            out.append(attr("WHEN  ", Neon.pink, size: 11, bold: true))
+            out.append(attr("\(latest.saved_at ?? "—")\n", Neon.text))
+            out.append(attr("PROJECT  ", Neon.pink, size: 11, bold: true))
+            let project = (latest.linked_to?.isEmpty == false) ? latest.linked_to! : projectLabel(latest)
+            out.append(attr(project, Neon.cyan))
+            out.append(attr("   importance \(latest.importance ?? 3)", Neon.dim, size: 11))
+            if let tags = latest.tags, !tags.isEmpty {
+                out.append(attr("   tags: \(tags)", Neon.dim, size: 11))
+            }
+            out.append(attr("\n\n", Neon.text))
+        } else {
+            out.append(attr("Indexed only — not yet remembered.\n\n", Neon.dim))
+        }
+
+        if response.entries.count > 1 {
+            out.append(attr("TIMELINE (every version remembered)\n", Neon.cyan, bold: true))
+            for entry in response.entries {
+                out.append(attr("• \(entry.saved_at ?? "?")  ", Neon.purple, size: 12))
+                out.append(attr("\(entry.summary ?? "")\n", Neon.text, size: 12))
+            }
+            out.append(attr("\n", Neon.text))
+        }
+
+        if !response.relations.isEmpty {
+            out.append(attr("GRAPH — how this maps to the bigger picture\n", Neon.cyan, bold: true))
+            for relation in response.relations.prefix(12) {
+                let from = relation.from ?? "?"
+                let to = relation.to ?? "?"
+                out.append(attr("⌁ ", Neon.pink, size: 12))
+                out.append(attr("\(from) ", Neon.text, size: 12))
+                out.append(attr("—\(relation.relation)→ ", Neon.purple, size: 12))
+                out.append(attr("\(to)\n", Neon.text, size: 12))
+            }
+        }
+        return out
+    }
+
+    private func projectLabel(_ entry: FMEntry) -> String {
+        if let tags = entry.tags, let first = tags.split(separator: ",").first, !first.isEmpty {
+            return String(first)
+        }
+        return "misc"
+    }
+
+    @objc private func detailBack() {
+        detailPath = nil
+        showMode(.files)
+    }
+
+    @objc private func detailOpen() {
+        guard let path = detailPath else { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: path))
+    }
+
+    @objc private func detailReveal() {
+        guard let path = detailPath else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
     // MARK: days mode
@@ -597,8 +785,48 @@ final class MainViewController: NSViewController {
     }
 
     private func showJournal(url: URL) {
-        journalText.string = (try? String(contentsOf: url, encoding: .utf8))
+        let raw = (try? String(contentsOf: url, encoding: .utf8))
             ?? "Could not read \(url.lastPathComponent)"
+        journalText.textStorage?.setAttributedString(renderJournal(raw))
+        journalText.scrollToBeginningOfDocument(nil)
+    }
+
+    /// Capsule renderer: neon-styled headings, and ![capture](path) markers
+    /// become real inline images so the journal SHOWS what it's talking
+    /// about while it talks about it.
+    private func renderJournal(_ raw: String) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        for line in raw.components(separatedBy: "\n") {
+            if line.hasPrefix("![capture](") && line.hasSuffix(")") {
+                let path = String(line.dropFirst("![capture](".count).dropLast(1))
+                if let img = NSImage(contentsOfFile: path) {
+                    let attachment = NSTextAttachment()
+                    attachment.image = img
+                    let maxW: CGFloat = 440
+                    let ratio = min(1, maxW / max(img.size.width, 1))
+                    attachment.bounds = CGRect(x: 0, y: 0, width: img.size.width * ratio,
+                                               height: img.size.height * ratio)
+                    out.append(NSAttributedString(attachment: attachment))
+                    out.append(attr("\n", Neon.text))
+                }
+                continue
+            }
+            var color = Neon.text
+            var size: CGFloat = 13
+            var bold = false
+            var text = line
+            if line.hasPrefix("# ") {
+                color = Neon.cyan; size = 17; bold = true; text = String(line.dropFirst(2))
+            } else if line.hasPrefix("## ") {
+                color = Neon.pink; size = 15; bold = true; text = String(line.dropFirst(3))
+            } else if line.hasPrefix("### ") {
+                color = Neon.purple; size = 13; bold = true; text = String(line.dropFirst(4))
+            } else if line.hasPrefix("**") {
+                color = Neon.cyan
+            }
+            out.append(attr(text + "\n", color, size: size, bold: bold))
+        }
+        return out
     }
 
     @objc private func writeTodayJournal() {

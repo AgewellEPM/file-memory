@@ -497,6 +497,26 @@ def cmd_ask(args: argparse.Namespace) -> None:
         print(f"  importance: {row['importance']}  tags: {row['tags'] or 'none'}")
 
 
+def _view_relations(conn, target: str) -> list:
+    """Friendly relation list for a path: how this file maps to journals,
+    projects, and goals in the graph."""
+    try:
+        rows = get_entry_relations(conn, target)
+    except ValueError:
+        return []
+    relations = []
+    for row in rows:
+        relations.append({
+            "relation": row["relation"],
+            "from": row["from_label"],
+            "to": row["to_label"],
+            "from_file": row["from_file"],
+            "to_file": row["to_file"],
+            "confidence": row["confidence"],
+        })
+    return relations
+
+
 def cmd_view(args: argparse.Namespace) -> None:
     conn = ensure_db()
     path_arg = args.path
@@ -538,6 +558,21 @@ def cmd_view(args: argparse.Namespace) -> None:
         """,
         (target,),
     ).fetchall()
+
+    if getattr(args, "json", False):
+        import json as _json
+
+        indexed_row = conn.execute(
+            "SELECT indexed_at, last_seen_at, size, inode FROM files WHERE file_path = ?",
+            (target,),
+        ).fetchone()
+        print(_json.dumps({
+            "file_path": target,
+            "entries": _rows_to_dicts(entries),
+            "indexed": {k: indexed_row[k] for k in indexed_row.keys()} if indexed_row else None,
+            "relations": _view_relations(conn, target) if entries else [],
+        }, ensure_ascii=False, default=str))
+        return
 
     if not entries:
         print(f"No saved memory entries for {target}")
@@ -862,6 +897,7 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
 
     p_view = subparsers.add_parser("view", help="View memory timeline for a file path or entry ID.")
     p_view.add_argument("path")
+    p_view.add_argument("--json", action="store_true", help="Machine-readable output (for UIs).")
     p_view.set_defaults(func=cmd_view)
 
     p_show = subparsers.add_parser("status", help="Show database stats.")

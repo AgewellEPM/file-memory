@@ -819,6 +819,29 @@ class TestJsonCliOutput(BaseDirTestCase):
         self.assertEqual(len(data["entries"]), 1)
         self.assertIn("files", data)
 
+    def test_view_json_drilldown_shape(self) -> None:
+        # The bar's detail pane contract: timeline + graph mapping per file.
+        # (Resolved path: every production capture flow normalizes first.)
+        path = self.make_file("report.pdf").resolve()
+        conn = ensure_db()
+        remember_file(conn, path, "quarterly report", "board prep", "acme", "", 4, "work", "")
+        with mock.patch("file_memory_providers.complete_text", return_value=(None, None)):
+            file_memory_journal.write_journal(conn, _date.today())
+
+        data = self._run_cli(["view", str(path), "--json"])
+        self.assertEqual(data["file_path"], str(path.resolve()))
+        self.assertEqual(len(data["entries"]), 1)
+        entry = data["entries"][0]
+        self.assertEqual(entry["linked_to"], "acme")
+        self.assertEqual(entry["why"], "board prep")
+        # Graph mapping: the file is evidence for today's journal claim.
+        relations = {r["relation"] for r in data["relations"]}
+        self.assertIn("evidence_for", relations)
+        journal_side = " ".join(
+            str(r.get("to") or "") + str(r.get("from") or "") for r in data["relations"]
+        )
+        self.assertIn("Daily journal", journal_side)
+
 
 # ---------------------------------------------------------------------------
 # TCC observability — unreadable watch roots must be loud, never silent
@@ -942,14 +965,21 @@ class TestJournal(BaseDirTestCase):
     def test_journal_writes_remembers_and_links(self) -> None:
         conn = ensure_db()
         entry_ids = self._seed_day(conn)
-        with mock.patch.object(
-            file_memory_journal, "chat_complete", return_value=("Today I reviewed finances.", "local")
-        ):
+        capsule = json.dumps({"theme": "Finance day", "mission": "Close the books",
+                              "status": "productive", "decisions": ["Keep receipts"],
+                              "next": ["File taxes"], "lessons": []})
+        with mock.patch("file_memory_providers.complete_text", return_value=(capsule, "local")):
             path, journal_id = file_memory_journal.write_journal(conn, _date.today())
         self.assertTrue(path.exists())
         text = path.read_text()
+        self.assertIn("DAY CAPSULE", text)
         self.assertIn("quarterly report", text)
-        self.assertIn("Today I reviewed finances.", text)
+        self.assertIn("Finance day", text)
+        self.assertIn("Keep receipts", text)
+        self.assertIn("File taxes", text)
+        # Image entries emit inline-render markers for the bar.
+        self.assertIn("![capture](", text)
+        self.assertIn("b.png", text)
         self.assertIsNotNone(journal_id)
         # Graph: each day entry is evidence for the journal claim.
         from file_memory_storage import get_entry_relations
@@ -960,7 +990,7 @@ class TestJournal(BaseDirTestCase):
 
     def test_journal_no_captures_writes_empty_no_entry(self) -> None:
         conn = ensure_db()
-        with mock.patch.object(file_memory_journal, "chat_complete", return_value=(None, None)):
+        with mock.patch("file_memory_providers.complete_text", return_value=(None, None)):
             path, journal_id = file_memory_journal.write_journal(conn, _date(2001, 1, 1))
         self.assertTrue(path.exists())
         self.assertIsNone(journal_id)
@@ -968,7 +998,7 @@ class TestJournal(BaseDirTestCase):
     def test_journal_rerun_supersedes_previous_version(self) -> None:
         conn = ensure_db()
         self._seed_day(conn)
-        with mock.patch.object(file_memory_journal, "chat_complete", return_value=(None, None)):
+        with mock.patch("file_memory_providers.complete_text", return_value=(None, None)):
             _path, first_id = file_memory_journal.write_journal(conn, _date.today())
             _path, second_id = file_memory_journal.write_journal(conn, _date.today())
         self.assertNotEqual(first_id, second_id)
@@ -981,7 +1011,7 @@ class TestJournal(BaseDirTestCase):
     def test_journal_survives_no_local_model(self) -> None:
         conn = ensure_db()
         self._seed_day(conn)
-        with mock.patch.object(file_memory_journal, "chat_complete", return_value=(None, None)):
+        with mock.patch("file_memory_providers.complete_text", return_value=(None, None)):
             path, journal_id = file_memory_journal.write_journal(conn, _date.today())
         self.assertTrue(path.exists())
         self.assertIsNotNone(journal_id)
