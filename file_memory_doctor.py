@@ -21,9 +21,16 @@ from file_memory_config import (
     _resolve_base_dir,
 )
 
-OK = "✓"
-BAD = "✗"
-WARN = "!"
+_TTY = sys.stdout.isatty()
+
+
+def _neon(code: str, text: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if _TTY else text
+
+
+OK = _neon("96", "✓")    # neon cyan
+BAD = _neon("91", "✗")   # hot red
+WARN = _neon("95", "!")  # neon pink
 
 
 class _Report:

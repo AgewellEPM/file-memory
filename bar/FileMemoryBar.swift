@@ -8,6 +8,27 @@ import Foundation
 
 weak var gAppDelegate: AppDelegate?
 
+// MARK: - Synthwave palette
+
+enum Neon {
+    static let bg = NSColor(srgbRed: 0.030, green: 0.030, blue: 0.070, alpha: 1)       // near-black
+    static let panel = NSColor(srgbRed: 0.060, green: 0.055, blue: 0.110, alpha: 1)
+    static let cyan = NSColor(srgbRed: 0.00, green: 0.78, blue: 1.00, alpha: 1)
+    static let pink = NSColor(srgbRed: 1.00, green: 0.18, blue: 0.63, alpha: 1)
+    static let purple = NSColor(srgbRed: 0.71, green: 0.35, blue: 1.00, alpha: 1)
+    static let text = NSColor(srgbRed: 0.92, green: 0.92, blue: 0.98, alpha: 1)
+    static let dim = NSColor(srgbRed: 0.60, green: 0.62, blue: 0.75, alpha: 1)
+
+    static func glow(_ view: NSView, _ color: NSColor, radius: CGFloat = 8, opacity: Float = 0.8) {
+        view.wantsLayer = true
+        view.layer?.shadowColor = color.cgColor
+        view.layer?.shadowRadius = radius
+        view.layer?.shadowOpacity = opacity
+        view.layer?.shadowOffset = .zero
+        view.layer?.masksToBounds = false
+    }
+}
+
 // MARK: - Backend bridge
 
 struct FMEntry: Decodable {
@@ -147,13 +168,14 @@ final class ResultRow: NSStackView {
         text.orientation = .vertical
         text.alignment = .leading
         text.spacing = 1
+        Neon.glow(thumb, Neon.pink, radius: 6, opacity: 0.55)
         let name = NSTextField(labelWithString: title)
         name.font = .systemFont(ofSize: 13, weight: .semibold)
-        name.textColor = exists ? .labelColor : .tertiaryLabelColor
+        name.textColor = exists ? Neon.text : Neon.dim.withAlphaComponent(0.5)
         name.lineBreakMode = .byTruncatingMiddle
         let sub = NSTextField(labelWithString: subtitle)
         sub.font = .systemFont(ofSize: 11)
-        sub.textColor = .secondaryLabelColor
+        sub.textColor = Neon.dim
         sub.lineBreakMode = .byTruncatingTail
         text.addArrangedSubview(name)
         text.addArrangedSubview(sub)
@@ -166,6 +188,7 @@ final class ResultRow: NSStackView {
         let reveal = NSButton(title: "Finder", target: self, action: #selector(revealInFinder))
         reveal.bezelStyle = .rounded
         reveal.controlSize = .small
+        reveal.contentTintColor = Neon.cyan
         addArrangedSubview(reveal)
 
         let click = NSClickGestureRecognizer(target: self, action: #selector(openFile))
@@ -283,6 +306,25 @@ final class MainViewController: NSViewController {
             root.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             container.widthAnchor.constraint(equalToConstant: 640),
         ])
+
+        // Synthwave: black stage, neon accents, glow on the signal elements.
+        container.wantsLayer = true
+        container.layer?.backgroundColor = Neon.bg.cgColor
+        segmented.selectedSegmentBezelColor = Neon.pink
+        statusLabel.textColor = Neon.cyan
+        Neon.glow(statusLabel, Neon.cyan, radius: 6, opacity: 0.7)
+        Neon.glow(searchField, Neon.cyan, radius: 7, opacity: 0.35)
+        Neon.glow(composer, Neon.pink, radius: 7, opacity: 0.35)
+        sendButton.bezelColor = Neon.pink
+        revealAllButton.contentTintColor = Neon.purple
+        writeTodayButton.contentTintColor = Neon.pink
+        gearButton.contentTintColor = Neon.pink
+        journalText.backgroundColor = Neon.panel
+        journalText.textColor = Neon.text
+        journalText.insertionPointColor = Neon.pink
+        transcript.backgroundColor = Neon.panel
+        transcript.textColor = Neon.text
+
         view = container
 
         showMode(.files)
@@ -534,6 +576,7 @@ final class MainViewController: NSViewController {
             let title = day == today ? "Today" : day
             let button = NSButton(title: title, target: self, action: #selector(dayPicked(_:)))
             button.bezelStyle = .inline
+            button.contentTintColor = day == today ? Neon.pink : Neon.cyan
             button.identifier = NSUserInterfaceItemIdentifier(url.path)
             daysListStack.addArrangedSubview(button)
         }
@@ -612,7 +655,8 @@ final class MainViewController: NSViewController {
         composer.stringValue = ""
         composer.isEnabled = false
         sendButton.isEnabled = false
-        appendChat("you: \(message)\n")
+        appendChat("you: ", color: Neon.pink)
+        appendChat("\(message)\n")
         setStatus("thinking…", busy: true)
         Backend.chat(message) { [weak self] response, error in
             guard let self = self else { return }
@@ -621,28 +665,30 @@ final class MainViewController: NSViewController {
             self.view.window?.makeFirstResponder(self.composer)
             guard let response = response, let reply = response.reply else {
                 let detail = response?.error ?? error ?? "unknown"
-                self.appendChat("⚠ \(detail) — start Ollama, then retry.\n\n")
-                self.setStatus("local model unavailable — ⚙ → Doctor", busy: false)
+                self.appendChat("⚠ \(detail) — check ⚙ → Doctor, then retry.\n\n", color: Neon.pink)
+                self.setStatus("model unavailable — ⚙ → Doctor", busy: false)
                 return
             }
-            self.appendChat("memory: \(reply)\n")
+            self.appendChat("memory: ", color: Neon.cyan)
+            self.appendChat("\(reply)\n")
             if !response.grounded_on.isEmpty {
                 let names = response.grounded_on.prefix(4).map { $0.name }.joined(separator: ", ")
-                self.appendChat("  ⌁ grounded on: \(names)\n")
+                self.appendChat("  ⌁ grounded on: \(names)\n", color: Neon.purple)
             }
             if !response.learned.isEmpty {
-                self.appendChat("  ✦ learned: \(response.learned.joined(separator: " · "))\n")
+                self.appendChat("  ✦ learned: \(response.learned.joined(separator: " · "))\n",
+                                color: Neon.purple)
             }
             self.appendChat("\n")
             self.setStatus("remembered", busy: false)
         }
     }
 
-    private func appendChat(_ text: String) {
+    private func appendChat(_ text: String, color: NSColor = Neon.text) {
         transcript.textStorage?.append(NSAttributedString(
             string: text,
             attributes: [.font: NSFont.systemFont(ofSize: 13),
-                         .foregroundColor: NSColor.labelColor]
+                         .foregroundColor: color]
         ))
         transcript.scrollToEndOfDocument(nil)
     }
@@ -746,6 +792,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         popover.contentViewController = MainViewController()
         popover.behavior = .transient
+        popover.appearance = NSAppearance(named: .darkAqua)
     }
 
     @objc func togglePopover() {

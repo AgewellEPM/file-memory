@@ -33,11 +33,35 @@ def open_in_finder(path: str) -> None:
 
 
 class FileMemoryUI:
+    NEON_BG = "#0a0a12"
+    NEON_PANEL = "#101020"
+    NEON_CYAN = "#00c8ff"
+    NEON_PINK = "#ff2da0"
+    NEON_TEXT = "#e6e8f5"
+
     def __init__(self) -> None:
         self.conn = ensure_db()
         self.root = tk.Tk()
         self.root.title("File Memory Search")
         self.root.geometry("980x560")
+        self.root.configure(bg=self.NEON_BG)
+
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        style.configure(
+            "Treeview",
+            background=self.NEON_PANEL,
+            fieldbackground=self.NEON_PANEL,
+            foreground=self.NEON_TEXT,
+            bordercolor=self.NEON_BG,
+        )
+        style.configure(
+            "Treeview.Heading",
+            background="#170a2e",
+            foreground=self.NEON_CYAN,
+            bordercolor=self.NEON_BG,
+        )
+        style.map("Treeview", background=[("selected", self.NEON_PINK)])
 
         self.query_var = tk.StringVar()
         self.limit_var = tk.IntVar(value=40)
@@ -47,33 +71,50 @@ class FileMemoryUI:
         self.do_search("")
 
     def _build_ui(self) -> None:
-        header = tk.Frame(self.root, relief=tk.RIDGE, bd=1, pady=8, padx=10)
+        header = tk.Frame(self.root, bg=self.NEON_BG, pady=8, padx=10)
         header.pack(fill=tk.X)
 
-        tk.Label(header, text="File Memory", font=("SF Pro Text", 16, "bold")).pack(side=tk.LEFT, padx=(0, 10))
+        tk.Label(
+            header, text="File Memory", font=("SF Pro Text", 16, "bold"),
+            bg=self.NEON_BG, fg=self.NEON_CYAN,
+        ).pack(side=tk.LEFT, padx=(0, 10))
 
-        tk.Label(header, text="Search").pack(side=tk.LEFT, padx=(10, 4))
-        search_entry = tk.Entry(header, textvariable=self.query_var, width=52)
+        tk.Label(header, text="Search", bg=self.NEON_BG, fg=self.NEON_TEXT).pack(side=tk.LEFT, padx=(10, 4))
+        search_entry = tk.Entry(
+            header, textvariable=self.query_var, width=52,
+            bg=self.NEON_PANEL, fg=self.NEON_TEXT,
+            insertbackground=self.NEON_PINK, highlightthickness=1,
+            highlightbackground=self.NEON_CYAN, highlightcolor=self.NEON_PINK, relief=tk.FLAT,
+        )
         search_entry.pack(side=tk.LEFT)
         search_entry.bind("<Return>", lambda _event: self.do_search(self.query_var.get().strip()))
 
-        tk.Button(header, text="Search", command=lambda: self.do_search(self.query_var.get().strip())).pack(side=tk.LEFT, padx=6)
+        tk.Button(
+            header, text="Search", highlightbackground=self.NEON_BG,
+            command=lambda: self.do_search(self.query_var.get().strip()),
+        ).pack(side=tk.LEFT, padx=6)
         tk.Button(
             header,
             text="Search Everything",
-            bg="#1d4ed8",
+            bg=self.NEON_PINK,
             fg="white",
+            highlightbackground=self.NEON_BG,
             command=lambda: self.do_search(""),
         ).pack(side=tk.LEFT, padx=(0, 6))
 
-        tk.Label(header, text="Limit").pack(side=tk.LEFT, padx=(8, 4))
-        tk.Spinbox(header, textvariable=self.limit_var, from_=1, to=200, width=5).pack(side=tk.LEFT)
+        tk.Label(header, text="Limit", bg=self.NEON_BG, fg=self.NEON_TEXT).pack(side=tk.LEFT, padx=(8, 4))
+        tk.Spinbox(
+            header, textvariable=self.limit_var, from_=1, to=200, width=5,
+            bg=self.NEON_PANEL, fg=self.NEON_TEXT, highlightthickness=0, relief=tk.FLAT,
+        ).pack(side=tk.LEFT)
 
-
-        self.status = tk.Label(self.root, textvariable=self.status_var, anchor=tk.W, padx=8, pady=4)
+        self.status = tk.Label(
+            self.root, textvariable=self.status_var, anchor=tk.W, padx=8, pady=4,
+            bg=self.NEON_BG, fg=self.NEON_CYAN,
+        )
         self.status.pack(fill=tk.X)
 
-        container = tk.Frame(self.root)
+        container = tk.Frame(self.root, bg=self.NEON_BG)
         container.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
 
         cols = ("Type", "Saved", "Path", "Summary", "Why", "Linked To", "Origin", "Importance", "Tags")
@@ -95,6 +136,8 @@ class FileMemoryUI:
             anchor=tk.W,
             padx=10,
             pady=4,
+            bg=self.NEON_BG,
+            fg="#9aa3bd",
         )
         hint.pack(fill=tk.X)
 
