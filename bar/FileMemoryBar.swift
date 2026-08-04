@@ -728,10 +728,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
-            button.image = NSImage(
-                systemSymbolName: "doc.text.magnifyingglass",
-                accessibilityDescription: "File Memory"
-            )
+            // Brand icon (neon magnifier, alpha-processed); SF symbol fallback.
+            let iconURL = Backend.projectDir.appendingPathComponent("bar/assets/menubar-icon.png")
+            if let icon = NSImage(contentsOf: iconURL) {
+                icon.size = NSSize(width: 20, height: 20)
+                icon.isTemplate = false
+                button.image = icon
+            } else {
+                button.image = NSImage(
+                    systemSymbolName: "doc.text.magnifyingglass",
+                    accessibilityDescription: "File Memory"
+                )
+            }
             button.action = #selector(togglePopover)
             button.target = self
         }
