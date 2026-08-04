@@ -20,6 +20,7 @@ from file_memory_config import (
     _resolve_base_dir,
     pick_base_dir_interactively,
     parse_datetime,
+    parse_datetime_end,
     set_base_dir,
     normalize_path,
 )
@@ -365,7 +366,7 @@ def cmd_organize(args: argparse.Namespace) -> None:
 def cmd_search(args: argparse.Namespace) -> None:
     conn = ensure_db()
     start = parse_datetime(args.since)
-    end = parse_datetime(args.until)
+    end = parse_datetime_end(args.until)
 
     filters = SearchFilters(
         query=args.query,

@@ -10,9 +10,10 @@ the refactored codebase.
 
 import hashlib
 import os
+import re
 import sys
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -163,6 +164,24 @@ def parse_datetime(raw: Optional[str]) -> Optional[datetime]:
                     raw=raw
                 )
             )
+
+
+_BARE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def parse_datetime_end(raw: Optional[str]) -> Optional[datetime]:
+    """Parse an UPPER-bound datetime.
+
+    A bare date means "through the end of that day": filters compare with
+    saved_at < end, so '--until 2026-08-03' must yield Aug 4 00:00, not
+    Aug 3 00:00 (which would exclude the entire named day).
+    """
+    parsed = parse_datetime(raw)
+    if parsed is None:
+        return None
+    if raw is not None and _BARE_DATE_RE.match(raw.strip()):
+        return parsed + timedelta(days=1)
+    return parsed
 
 
 def input_text(prompt: str, *, default: str = "", allow_empty: bool = True) -> str:

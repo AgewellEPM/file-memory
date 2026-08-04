@@ -22,6 +22,7 @@ from file_memory_config import (
     XATTR_META,
     _resolve_base_dir,
     parse_datetime,
+    parse_datetime_end,
     normalize_path,
     set_base_dir,
 )
@@ -133,7 +134,7 @@ def _mcp_ask(arguments: dict) -> dict[str, Any]:
         query,
         limit=args_limit,
         since=parse_datetime(_optional_str(arguments, "since", "")),
-        until=parse_datetime(_optional_str(arguments, "until", "")),
+        until=parse_datetime_end(_optional_str(arguments, "until", "")),
         min_importance=_safe_int(arguments.get("min_importance"), None, minimum=1, maximum=5),
         max_importance=_safe_int(arguments.get("max_importance"), None, minimum=1, maximum=5),
     )
@@ -171,7 +172,7 @@ def _mcp_search(arguments: dict) -> dict[str, Any]:
     filters = SearchFilters(
         query=_optional_str(arguments, "query", ""),
         start=parse_datetime(_optional_str(arguments, "since", "")),
-        end=parse_datetime(_optional_str(arguments, "until", "")),
+        end=parse_datetime_end(_optional_str(arguments, "until", "")),
         min_importance=_safe_int(arguments.get("min_importance"), None, minimum=1, maximum=5),
         max_importance=_safe_int(arguments.get("max_importance"), None, minimum=1, maximum=5),
         limit=_safe_int(arguments.get("limit"), 25, minimum=1, maximum=500) or 25,

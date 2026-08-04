@@ -5,6 +5,7 @@ from pathlib import Path
 import json
 import sqlite3
 import subprocess
+import sys
 import math
 from collections import defaultdict, deque
 from datetime import datetime
@@ -186,6 +187,11 @@ def ensure_db() -> sqlite3.Connection:
 
     conn = sqlite3.connect(metadata_db)
     conn.row_factory = sqlite3.Row
+    # UI, watch, and MCP server run concurrently against this DB — and search
+    # paths write (touch_node warmness). WAL lets readers and one writer
+    # coexist; busy_timeout rides out short lock contention.
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.executescript(
         """
         PRAGMA foreign_keys = ON;
@@ -371,8 +377,13 @@ def _write_metadata_sidecar(
         sidecar.parent.mkdir(parents=True, exist_ok=True)
         with open(sidecar, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False, indent=2)
-    except OSError:
-        pass
+    except OSError as exc:
+        # The sidecar is the DB-independent recovery copy — losing it must
+        # be visible, not silent. The DB entry itself already committed.
+        print(
+            f"[file_memory] WARNING: could not write metadata sidecar for {path}: {exc}",
+            file=sys.stderr,
+        )
 
 
 def _ensure_file_node(conn: sqlite3.Connection, path: Path, now: str) -> int:
@@ -1165,16 +1176,17 @@ def search_entries(conn: sqlite3.Connection, filters: SearchFilters) -> list[sql
     seed_nodes: dict[int, float] = {}
 
     for row in direct_rows:
-        row_score = _entry_score(row, terms)
-        claim_node = _claim_node_for_entry(conn, int(row["id"]))
+        # Register the row as a candidate; its _entry_score is added exactly
+        # once in the final ranking pass below (previously added twice for
+        # direct rows, skewing ranking against graph-derived hits).
+        entry_key = int(row["id"])
+        scores[entry_key] += 0.0
+        claim_node = _claim_node_for_entry(conn, entry_key)
         if claim_node is not None:
             node_score = _node_term_score(conn, claim_node, terms)
-            row_score += node_score
-            scores[int(row["id"])] += row_score
+            scores[entry_key] += node_score
             touch_node(conn, int(claim_node["id"]), bump=0.1)
             seed_nodes[int(claim_node["id"])] = max(seed_nodes.get(int(claim_node["id"]), 0.0), node_score)
-        else:
-            scores[int(row["id"])] += row_score
 
     # Seed with nodes that match query terms directly; this allows recall by context.
     for node in _search_nodes_for_terms(conn, terms, any_term=filters.any_term):

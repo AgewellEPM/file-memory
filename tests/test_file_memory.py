@@ -216,7 +216,10 @@ class TestWatcherHardening(BaseDirTestCase):
             origin="", importance=None, tags="", notes="", ai_model=None,
         )
         # Must not raise even though the file no longer exists.
-        _watch_capture_one(conn, Path(self.tmp / "vanished.txt"), args, [str(self.tmp)])
+        import io as _io
+
+        with mock.patch("sys.stdout", _io.StringIO()), mock.patch("sys.stderr", _io.StringIO()):
+            _watch_capture_one(conn, Path(self.tmp / "vanished.txt"), args, [str(self.tmp)])
 
 
 # ---------------------------------------------------------------------------
@@ -276,6 +279,73 @@ class TestAiMetadataRobustness(BaseDirTestCase):
         path = self.make_file("doc.txt")
         meta = infer_file_metadata(path, origin_hint="test", use_gemini=False)
         self.assertNotIn("ai-fallback", meta.tags)
+
+
+# ---------------------------------------------------------------------------
+# Task 6 — storage correctness: until end-of-day, WAL, loud sidecar failure
+# ---------------------------------------------------------------------------
+
+import os  # noqa: E402
+from datetime import date, datetime, timedelta  # noqa: E402
+
+from file_memory_config import parse_datetime_end  # noqa: E402
+from file_memory_config import SearchFilters, _metadata_sidecar_dir  # noqa: E402
+from file_memory_storage import search_entries  # noqa: E402
+
+
+class TestStorageCorrectness(BaseDirTestCase):
+    def test_parse_datetime_end_bare_date_includes_that_day(self) -> None:
+        self.assertEqual(parse_datetime_end("2026-08-03"), datetime(2026, 8, 4, 0, 0))
+        # Explicit timestamps are honored verbatim.
+        self.assertEqual(
+            parse_datetime_end("2026-08-03T15:30:00"), datetime(2026, 8, 3, 15, 30)
+        )
+        self.assertIsNone(parse_datetime_end(None))
+        self.assertIsNone(parse_datetime_end(""))
+
+    def test_until_today_returns_entries_saved_today(self) -> None:
+        path = self.make_file()
+        conn = ensure_db()
+        remember_file(conn, path, "quarterly report", "review", "", "", 3, "", "")
+        today_str = date.today().isoformat()
+        filters = SearchFilters(query="", end=parse_datetime_end(today_str))
+        rows = search_entries(conn, filters)
+        self.assertEqual(len(rows), 1, "--until <today> must include today's entries")
+
+    def test_all_until_sites_use_end_of_day_parser(self) -> None:
+        # Multi-site pin: every 'until' consumer must route through
+        # parse_datetime_end, named per file.
+        sites = {
+            "file_memory_cli.py": 1,   # cmd_search
+            "file_memory_mcp.py": 2,   # _mcp_search + _mcp_ask
+        }
+        for name, expected in sites.items():
+            with self.subTest(file=name):
+                source = (PROJECT_DIR / name).read_text()
+                self.assertEqual(
+                    source.count("parse_datetime_end("),
+                    expected,
+                    f"{name}: every --until/'until' must use parse_datetime_end",
+                )
+
+    def test_db_uses_wal_journal_mode(self) -> None:
+        conn = ensure_db()
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        self.assertEqual(mode.lower(), "wal")
+
+    def test_sidecar_write_failure_is_loud_not_silent(self) -> None:
+        path = self.make_file()
+        conn = ensure_db()
+        sidecar_dir = _metadata_sidecar_dir()
+        os.chmod(sidecar_dir, 0o500)
+        try:
+            stderr = io.StringIO()
+            with mock.patch("sys.stderr", stderr):
+                entry_id = remember_file(conn, path, "s", "w", "", "", 3, "", "")
+            self.assertIsInstance(entry_id, int)  # DB write still succeeds
+            self.assertIn("could not write metadata sidecar", stderr.getvalue())
+        finally:
+            os.chmod(sidecar_dir, 0o755)
 
 
 if __name__ == "__main__":
