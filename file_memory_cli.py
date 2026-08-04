@@ -493,6 +493,17 @@ def cmd_stats(args: argparse.Namespace) -> None:
         "topics": [{"label": t["label"], "temperature": t["temperature"]} for t in topics],
         "projects": [{"name": p["name"], "count": p["count"]} for p in projects],
     }
+    from collections import Counter
+
+    tag_counter: Counter = Counter()
+    for row in conn.execute("SELECT tags FROM entries WHERE COALESCE(tags,'') != ''").fetchall():
+        for tag in (row["tags"] or "").split(","):
+            tag = tag.strip().lower()
+            if tag:
+                tag_counter[tag] += 1
+    payload["tags"] = [
+        {"name": name, "count": count} for name, count in tag_counter.most_common(8)
+    ]
     if getattr(args, "json", False):
         print(_json.dumps(payload, ensure_ascii=False, default=str))
         return

@@ -91,6 +91,7 @@ struct FMTopic: Decodable { let label: String; let temperature: Double? }
 struct FMProject: Decodable { let name: String; let count: Int }
 
 struct FMStats: Decodable {
+    let tags: [FMProject]?
     let entries: Int
     let files_tracked: Int
     let nodes: Int
@@ -251,10 +252,18 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
     private var mode: Mode = .home
     private var baseDir: URL?
 
-    private let segmented = NSSegmentedControl(
-        labels: ["Home", "Files", "Logs", "Chat"], trackingMode: .selectOne,
-        target: nil, action: nil
-    )
+    // Finder-anatomy shell
+    private let sidebarStack = NSStackView()
+    private var modeButtons: [Mode: NSButton] = [:]
+    private let titleLabel = NSTextField(labelWithString: "Home")
+    private let backButton = NSButton()
+    private let forwardButton = NSButton()
+    private var history: [String] = []      // "mode:N" or "detail:<path>"
+    private var historyIndex = -1
+    private var navigating = false
+    private var scopeButtons: [NSButton] = []
+    private var activeScope = "All Memory"
+    private var scopeRow = NSStackView()
     private let searchField = NSSearchField()
     private let gearButton = NSButton()
     private let statusLabel = NSTextField(labelWithString: "")
@@ -303,32 +312,18 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
     // MARK: layout
 
     override func loadView() {
-        let root = NSStackView()
-        root.orientation = .vertical
-        root.alignment = .leading
-        root.spacing = 10
-        root.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 10, right: 14)
-        root.translatesAutoresizingMaskIntoConstraints = false
-
-        segmented.target = self
-        segmented.action = #selector(modeChanged)
-        segmented.selectedSegment = 0
-
-        searchField.placeholderString = "Search files…"
+        searchField.placeholderString = "Search memory…"
         searchField.delegate = self
         searchField.target = self
         searchField.action = #selector(searchSubmitted)
-        searchField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        searchField.translatesAutoresizingMaskIntoConstraints = false
+        searchField.widthAnchor.constraint(equalToConstant: 210).isActive = true
 
         gearButton.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Menu")
         gearButton.bezelStyle = .texturedRounded
         gearButton.target = self
         gearButton.action = #selector(showGearMenu)
-
-        let topRow = NSStackView(views: [segmented, searchField, gearButton])
-        topRow.orientation = .horizontal
-        topRow.alignment = .centerY
-        topRow.spacing = 10
+        gearButton.contentTintColor = Neon.pink
 
         contentContainer.translatesAutoresizingMaskIntoConstraints = false
         buildHomeView()
@@ -348,29 +343,42 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
         statusRow.orientation = .horizontal
         statusRow.spacing = 6
 
-        root.addArrangedSubview(topRow)
-        root.addArrangedSubview(contentContainer)
-        root.addArrangedSubview(statusRow)
-        for sub in [topRow, contentContainer, statusRow] {
-            sub.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -28).isActive = true
+        let toolbar = buildToolbar()
+        scopeRow = buildScopeRow()
+
+        let mainColumn = NSStackView(views: [toolbar, scopeRow, contentContainer, statusRow])
+        mainColumn.orientation = .vertical
+        mainColumn.alignment = .leading
+        mainColumn.spacing = 8
+        mainColumn.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 10, right: 14)
+        for sub in [toolbar, scopeRow, contentContainer, statusRow] {
+            sub.widthAnchor.constraint(equalTo: mainColumn.widthAnchor, constant: -26).isActive = true
         }
-        contentContainer.heightAnchor.constraint(equalToConstant: 500).isActive = true
+        contentContainer.heightAnchor.constraint(equalToConstant: 470).isActive = true
+
+        let sidebar = buildSidebar()
+
+        let split = NSStackView(views: [sidebar, mainColumn])
+        split.orientation = .horizontal
+        split.alignment = .top
+        split.spacing = 0
+        split.translatesAutoresizingMaskIntoConstraints = false
+        mainColumn.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let container = NSView()
-        container.addSubview(root)
+        container.addSubview(split)
         NSLayoutConstraint.activate([
-            root.topAnchor.constraint(equalTo: container.topAnchor),
-            root.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            root.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            root.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            container.widthAnchor.constraint(equalToConstant: 680),
+            split.topAnchor.constraint(equalTo: container.topAnchor),
+            split.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            split.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            split.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            container.widthAnchor.constraint(equalToConstant: 960),
+            sidebar.heightAnchor.constraint(equalTo: split.heightAnchor),
         ])
 
         container.wantsLayer = true
         container.layer?.backgroundColor = Neon.bg.cgColor
-        segmented.selectedSegmentBezelColor = Neon.pink
         Neon.glow(searchField, Neon.cyan, radius: 7, opacity: 0.35)
-        gearButton.contentTintColor = Neon.pink
 
         view = container
 
@@ -403,6 +411,290 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
             .foregroundColor: color,
             .font: bold ? NSFont.boldSystemFont(ofSize: size) : NSFont.systemFont(ofSize: size),
         ])
+    }
+
+    // MARK: Finder-anatomy shell — sidebar, toolbar, scope bar, history
+
+    private func sidebarHeader(_ text: String) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.font = .boldSystemFont(ofSize: 10)
+        label.textColor = Neon.dim
+        return label
+    }
+
+    private func sidebarButton(_ title: String, symbol: String?, action: Selector,
+                               id: String) -> NSButton {
+        let button = NSButton(title: title, target: self, action: action)
+        button.bezelStyle = .inline
+        button.alignment = .left
+        button.contentTintColor = Neon.text
+        if let symbol = symbol {
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+            button.imagePosition = .imageLeading
+        }
+        button.identifier = NSUserInterfaceItemIdentifier(id)
+        return button
+    }
+
+    private func buildSidebar() -> NSView {
+        sidebarStack.orientation = .vertical
+        sidebarStack.alignment = .leading
+        sidebarStack.spacing = 4
+        sidebarStack.edgeInsets = NSEdgeInsets(top: 16, left: 14, bottom: 12, right: 10)
+        sidebarStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = true
+        scroll.backgroundColor = Neon.panel
+        scroll.documentView = sidebarStack
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.widthAnchor.constraint(equalToConstant: 185).isActive = true
+        sidebarStack.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
+        rebuildSidebar(stats: nil)
+        return scroll
+    }
+
+    private func rebuildSidebar(stats: FMStats?) {
+        sidebarStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        modeButtons.removeAll()
+
+        sidebarStack.addArrangedSubview(sidebarHeader("MEMORY"))
+        let items: [(String, String, Mode)] = [
+            ("Home", "house", .home),
+            ("Files", "doc.on.doc", .files),
+            ("Logs", "calendar", .days),
+            ("Chat", "bubble.left.and.bubble.right", .chat),
+        ]
+        for (title, symbol, target) in items {
+            let button = sidebarButton(title, symbol: symbol,
+                                       action: #selector(sidebarModePicked(_:)),
+                                       id: "mode:\(target.rawValue)")
+            modeButtons[target] = button
+            sidebarStack.addArrangedSubview(button)
+        }
+        let recents = sidebarButton("Recents", symbol: "clock",
+                                    action: #selector(sidebarRecents), id: "recents")
+        sidebarStack.addArrangedSubview(recents)
+
+        let favorites = UserDefaults.standard.stringArray(forKey: "favorites") ?? []
+        if !favorites.isEmpty {
+            sidebarStack.addArrangedSubview(sidebarHeader("FAVORITES"))
+            for favorite in favorites.prefix(6) {
+                let button = sidebarButton(favorite, symbol: "star",
+                                           action: #selector(sidebarFavoritePicked(_:)),
+                                           id: "fav:\(favorite)")
+                button.contentTintColor = Neon.cyan
+                sidebarStack.addArrangedSubview(button)
+            }
+        }
+
+        if let projects = stats?.projects, !projects.isEmpty {
+            sidebarStack.addArrangedSubview(sidebarHeader("PROJECTS"))
+            for project in projects.prefix(6) {
+                let button = sidebarButton("\(project.name) · \(project.count)", symbol: nil,
+                                           action: #selector(sidebarQueryPicked(_:)),
+                                           id: "query:\(project.name)")
+                button.contentTintColor = Neon.purple
+                sidebarStack.addArrangedSubview(button)
+            }
+        }
+
+        if let tags = stats?.tags, !tags.isEmpty {
+            sidebarStack.addArrangedSubview(sidebarHeader("TAGS"))
+            let palette = [Neon.pink, Neon.cyan, Neon.purple,
+                           NSColor.systemGreen, NSColor.systemOrange,
+                           NSColor.systemYellow, NSColor.systemTeal, NSColor.systemRed]
+            for (index, tag) in tags.prefix(8).enumerated() {
+                let button = sidebarButton("● \(tag.name)", symbol: nil,
+                                           action: #selector(sidebarQueryPicked(_:)),
+                                           id: "query:\(tag.name)")
+                button.contentTintColor = palette[index % palette.count]
+                sidebarStack.addArrangedSubview(button)
+            }
+        }
+        highlightSidebar()
+    }
+
+    private func highlightSidebar() {
+        for (buttonMode, button) in modeButtons {
+            button.wantsLayer = true
+            button.layer?.cornerRadius = 6
+            button.layer?.backgroundColor = buttonMode == mode
+                ? Neon.pink.withAlphaComponent(0.30).cgColor
+                : NSColor.clear.cgColor
+        }
+    }
+
+    @objc private func sidebarModePicked(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue.split(separator: ":").last,
+              let raw = Int(id), let target = Mode(rawValue: raw) else { return }
+        showMode(target)
+    }
+
+    @objc private func sidebarRecents() {
+        searchField.stringValue = ""
+        activeScope = "All Memory"
+        refreshScopeChips()
+        showMode(.files)
+        runSearch()
+    }
+
+    @objc private func sidebarQueryPicked(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        searchField.stringValue = String(id.dropFirst("query:".count))
+        showMode(.files)
+        runSearch()
+    }
+
+    @objc private func sidebarFavoritePicked(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        searchField.stringValue = String(id.dropFirst("fav:".count))
+        showMode(.files)
+        runSearch()
+    }
+
+    private func buildToolbar() -> NSView {
+        for (button, symbol) in [(backButton, "chevron.left"), (forwardButton, "chevron.right")] {
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            button.bezelStyle = .texturedRounded
+            button.target = self
+            button.contentTintColor = Neon.dim
+        }
+        backButton.action = #selector(goBack)
+        forwardButton.action = #selector(goForward)
+
+        titleLabel.font = .boldSystemFont(ofSize: 14)
+        titleLabel.textColor = Neon.text
+
+        let viewButton = captionedTool(symbol: "rectangle.split.3x1", caption: "View", action: #selector(toggleViewDensity))
+        let groupButton = captionedTool(symbol: "square.grid.3x1.below.line.grid.1x2", caption: "Group", action: #selector(showGroupMenu(_:)))
+        let shareButton = captionedTool(symbol: "square.and.arrow.up", caption: "Share", action: #selector(shareSelection(_:)))
+        let tagButton = captionedTool(symbol: "tag", caption: "Edit Tags", action: #selector(editTags(_:)))
+        let actionButton = captionedTool(symbol: "ellipsis.circle", caption: "Action", action: #selector(showActionMenu(_:)))
+        toolbarButtons = [viewButton, groupButton, shareButton, tagButton, actionButton].compactMap {
+            $0.arrangedSubviews.first as? NSButton
+        }
+
+        let row = NSStackView(views: [backButton, forwardButton, titleLabel, NSView(),
+                                      viewButton, groupButton, shareButton, tagButton,
+                                      actionButton, searchField, gearButton])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 12
+        return row
+    }
+
+    private func captionedTool(symbol: String, caption: String, action: Selector) -> NSStackView {
+        let button = NSButton()
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: caption)
+        button.bezelStyle = .texturedRounded
+        button.toolTip = caption
+        button.target = self
+        button.action = action
+        button.contentTintColor = Neon.dim
+        let label = NSTextField(labelWithString: caption)
+        label.font = .systemFont(ofSize: 9)
+        label.textColor = Neon.dim
+        let stack = NSStackView(views: [button, label])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 1
+        return stack
+    }
+
+    private func buildScopeRow() -> NSStackView {
+        let label = NSTextField(labelWithString: "Search:")
+        label.font = .systemFont(ofSize: 11)
+        label.textColor = Neon.dim
+        var views: [NSView] = [label]
+        for scope in ["All Memory", "Today", "This Week", "Images"] {
+            let chip = NSButton(title: scope, target: self, action: #selector(scopePicked(_:)))
+            chip.bezelStyle = .recessed
+            chip.setButtonType(.pushOnPushOff)
+            chip.identifier = NSUserInterfaceItemIdentifier(scope)
+            scopeButtons.append(chip)
+            views.append(chip)
+        }
+        let save = NSButton(title: "Save", target: self, action: #selector(saveFavorite))
+        save.bezelStyle = .rounded
+        save.controlSize = .small
+        views.append(NSView())
+        views.append(save)
+        let row = NSStackView(views: views)
+        row.orientation = .horizontal
+        row.spacing = 8
+        refreshScopeChips()
+        return row
+    }
+
+    private func refreshScopeChips() {
+        for chip in scopeButtons {
+            let isActive = chip.identifier?.rawValue == activeScope
+            chip.state = isActive ? .on : .off
+            chip.contentTintColor = isActive ? Neon.pink : Neon.dim
+        }
+    }
+
+    @objc private func scopePicked(_ sender: NSButton) {
+        activeScope = sender.identifier?.rawValue ?? "All Memory"
+        refreshScopeChips()
+        runSearch()
+    }
+
+    @objc private func saveFavorite() {
+        let query = searchField.stringValue.trimmingCharacters(in: .whitespaces)
+        guard !query.isEmpty else { setStatus("type a search to save it", busy: false); return }
+        var favorites = UserDefaults.standard.stringArray(forKey: "favorites") ?? []
+        if !favorites.contains(query) {
+            favorites.insert(query, at: 0)
+            UserDefaults.standard.set(Array(favorites.prefix(6)), forKey: "favorites")
+        }
+        setStatus("saved to sidebar favorites", busy: false)
+        Backend.decode(["stats", "--json"], FMStats.self) { [weak self] stats, _ in
+            self?.rebuildSidebar(stats: stats)
+        }
+    }
+
+    // Navigation history (Finder back/forward)
+    private func pushState(_ state: String) {
+        guard !navigating else { return }
+        if historyIndex < history.count - 1 {
+            history.removeSubrange((historyIndex + 1)...)
+        }
+        history.append(state)
+        historyIndex = history.count - 1
+        updateNavButtons()
+    }
+
+    private func applyState(_ state: String) {
+        navigating = true
+        defer { navigating = false; updateNavButtons() }
+        if state.hasPrefix("detail:") {
+            showDetail(String(state.dropFirst("detail:".count)))
+        } else if let raw = Int(state.dropFirst("mode:".count)),
+                  let target = Mode(rawValue: raw) {
+            showMode(target)
+        }
+    }
+
+    private func updateNavButtons() {
+        backButton.isEnabled = historyIndex > 0
+        forwardButton.isEnabled = historyIndex < history.count - 1
+        backButton.contentTintColor = backButton.isEnabled ? Neon.cyan : Neon.dim
+        forwardButton.contentTintColor = forwardButton.isEnabled ? Neon.cyan : Neon.dim
+    }
+
+    @objc private func goBack() {
+        guard historyIndex > 0 else { return }
+        historyIndex -= 1
+        applyState(history[historyIndex])
+    }
+
+    @objc private func goForward() {
+        guard historyIndex < history.count - 1 else { return }
+        historyIndex += 1
+        applyState(history[historyIndex])
     }
 
     // MARK: Home dashboard
@@ -497,6 +789,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
                 }
             }
             self.setStatus("dashboard · \(stats.nodes) graph nodes live", busy: false)
+            self.rebuildSidebar(stats: stats)
         }
     }
 
@@ -646,9 +939,33 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
 
     @objc func runSearch() {
         let query = searchField.stringValue
-        setStatus(query.isEmpty ? "loading recent…" : "searching…", busy: true)
-        Backend.decode(["search", query, "--json", "--limit", "40"], FMResponse.self) { [weak self] response, error in
-            self?.renderFiles(response: response, error: error)
+        var args = ["search", query, "--json", "--limit", "40"]
+        let dayFormatter = DateFormatter()
+        dayFormatter.dateFormat = "yyyy-MM-dd"
+        if activeScope == "Today" {
+            args += ["--since", dayFormatter.string(from: Date())]
+        } else if activeScope == "This Week" {
+            let monday = Calendar.current.date(
+                from: Calendar.current.dateComponents([.yearForWeekOfYear, .weekOfYear], from: Date())
+            ) ?? Date()
+            args += ["--since", dayFormatter.string(from: monday)]
+        }
+        setStatus(query.isEmpty ? "loading…" : "searching…", busy: true)
+        Backend.decode(args, FMResponse.self) { [weak self] response, error in
+            guard let self = self else { return }
+            var filtered = response
+            if self.activeScope == "Images", let full = response {
+                let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp"]
+                filtered = FMResponse(
+                    entries: full.entries.filter {
+                        imageExts.contains(($0.file_path as NSString).pathExtension.lowercased())
+                    },
+                    files: full.files?.filter {
+                        imageExts.contains(($0.file_path as NSString).pathExtension.lowercased())
+                    }
+                )
+            }
+            self.renderFiles(response: filtered, error: error)
         }
     }
 
@@ -718,13 +1035,12 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
 
     // MARK: mode switching
 
-    @objc private func modeChanged() {
-        showMode(Mode(rawValue: segmented.selectedSegment) ?? .home)
-    }
-
     func showMode(_ newMode: Mode) {
         mode = newMode
-        segmented.selectedSegment = newMode.rawValue
+        pushState("mode:\(newMode.rawValue)")
+        highlightSidebar()
+        scopeRow.isHidden = newMode != .files
+        titleLabel.stringValue = ["Home", "Searching \u{201C}Memory\u{201D}", "Logs", "Chat"][newMode.rawValue]
         for sub in contentContainer.subviews { sub.isHidden = true }
         switch newMode {
         case .home:
@@ -765,6 +1081,9 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
 
     func showDetail(_ path: String) {
         detailPath = path
+        pushState("detail:\(path)")
+        titleLabel.stringValue = (path as NSString).lastPathComponent
+        scopeRow.isHidden = true
         for sub in contentContainer.subviews { sub.isHidden = true }
         detailView.isHidden = false
         setStatus("loading details…", busy: true)
