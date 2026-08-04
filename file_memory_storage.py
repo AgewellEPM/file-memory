@@ -1054,7 +1054,7 @@ def _fetch_entries_by_ids(conn: sqlite3.Connection, entry_ids: list[int]) -> lis
 
 
 def _search_entries_sql(conn: sqlite3.Connection, filters: SearchFilters, *, limit: int) -> list[sqlite3.Row]:
-    terms = tokenize(filters.query or "")
+    terms = tokenize(filters.query or "", stem=filters.stem_terms)
     clauses = ["1=1"]
     args: list[object] = []
 
@@ -1288,7 +1288,7 @@ def migrate_file_path(conn: sqlite3.Connection, old_path: Path, new_path: Path) 
 
 
 def search_entries(conn: sqlite3.Connection, filters: SearchFilters) -> list[sqlite3.Row]:
-    terms = tokenize(filters.query or "")
+    terms = tokenize(filters.query or "", stem=filters.stem_terms)
     if not terms:
         return _search_entries_sql(conn, filters, limit=filters.limit)
 

@@ -249,6 +249,9 @@ class SearchFilters:
     # When True, query terms match with OR semantics instead of requiring
     # every term (recall-first mode used by ask's relaxed retry).
     any_term: bool = False
+    # When True, terms are plural-stemmed before matching. Only ask's
+    # relaxation stages set this — exact matching always runs first.
+    stem_terms: bool = False
 
 
 @dataclass

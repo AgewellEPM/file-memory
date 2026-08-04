@@ -116,12 +116,26 @@ class TestAskQuerySemantics(BaseDirTestCase):
         )
         return path
 
-    def test_tokenize_stems_plurals(self) -> None:
-        self.assertEqual(tokenize("banking screenshots"), ["banking", "screenshot"])
+    def test_tokenize_exact_by_default_stems_only_on_request(self) -> None:
+        # Codex P3: naive s-stripping over-expands ('lens'->'len' substring-
+        # matches 'lent'); stemming must be opt-in for relaxation stages only.
+        self.assertEqual(tokenize("banking screenshots"), ["banking", "screenshots"])
+        self.assertEqual(tokenize("banking screenshots", stem=True), ["banking", "screenshot"])
 
     def test_tokenize_keeps_short_and_ss_words(self) -> None:
-        self.assertEqual(tokenize("less"), ["less"])  # 'ss' endings never stripped
-        self.assertEqual(tokenize("boss"), ["boss"])
+        self.assertEqual(tokenize("less", stem=True), ["less"])  # 'ss' never stripped
+        self.assertEqual(tokenize("boss", stem=True), ["boss"])
+
+    def test_exact_match_wins_before_stemming_widens(self) -> None:
+        conn = ensure_db()
+        lens_file = self.make_file("lens.txt")
+        lent_file = self.make_file("note.txt")
+        remember_file(conn, lens_file, "camera lens attachment", "gear", "", "", 3, "", "")
+        remember_file(conn, lent_file, "money lent to a friend", "finance", "", "", 3, "", "")
+        rows, _filters, mode = ask_entries(conn, "lens")
+        self.assertEqual(mode, "all-terms")
+        self.assertEqual(len(rows), 1, "exact 'lens' hit must not widen to 'lent'")
+        self.assertIn("lens", rows[0]["summary"])
 
     def test_time_window_phrase_removed_from_content(self) -> None:
         _, _, cleaned = parse_time_window("what did i do last week")
@@ -476,9 +490,10 @@ class TestMcpProtocol(BaseDirTestCase):
             parser.parse_args(["--base-dir", "/tmp/y", "mcp"]).base_dir, "/tmp/y"
         )
 
-    def test_launchers_use_absolute_project_dir(self) -> None:
-        # README instructs copying launchers to ~/Desktop: they must not
-        # resolve paths relative to their own location.
+    def test_launchers_run_in_place_and_survive_being_copied(self) -> None:
+        # Codex P2 + README copy-to-Desktop: launchers must locate the
+        # project relative to themselves (portable checkout) AND fall back
+        # to the canonical dir when copied away from it.
         for name in [
             "launch_file_memory_mcp.command",
             "launch_file_memory_repl.command",
@@ -486,8 +501,12 @@ class TestMcpProtocol(BaseDirTestCase):
         ]:
             with self.subTest(launcher=name):
                 source = (PROJECT_DIR / name).read_text()
-                self.assertIn("cd /Users/lukekist/file_memory", source)
-                self.assertNotIn('dirname "$0"', source)
+                self.assertIn('dirname "$0"', source, "must run in place from any checkout")
+                self.assertIn(
+                    'here="/Users/lukekist/file_memory"',
+                    source,
+                    "must fall back when the copied launcher loses the project dir",
+                )
 
     def test_mcp_module_never_prints_to_stdout(self) -> None:
         source = (PROJECT_DIR / "file_memory_mcp.py").read_text()

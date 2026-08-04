@@ -14,17 +14,22 @@ from file_memory_ai import _call_gemini
 
 
 def _stem(token: str) -> str:
-    # Light plural tolerance: "screenshots" and "screenshot" must both match
-    # entries containing either form. Substring LIKE matching means stripping
-    # one trailing 's' only ever widens matches.
+    # Light plural tolerance: "screenshots" matches entries saying
+    # "screenshot". Naive s-stripping over-expands words like "lens"->"len"
+    # under substring LIKE, so stemming is NEVER applied by default — only
+    # as an explicit relaxation stage after exact matching found nothing
+    # (a zero-result query can only gain recall).
     if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
         return token[:-1]
     return token
 
 
-def tokenize(text: str) -> List[str]:
+def tokenize(text: str, *, stem: bool = False) -> List[str]:
     cleaned = re.sub(r"[^a-zA-Z0-9 ]", " ", text.lower())
-    return [_stem(part) for part in cleaned.split() if len(part) > 2 and part not in STOP_WORDS]
+    tokens = [part for part in cleaned.split() if len(part) > 2 and part not in STOP_WORDS]
+    if stem:
+        tokens = [_stem(part) for part in tokens]
+    return tokens
 
 
 # Conversational words that carry no content once ask has extracted time and
@@ -279,6 +284,13 @@ def ask_entries(
     )
     rows = search_entries(conn, filters)
     mode = "all-terms"
+
+    if not rows and tokenize(content):
+        # Relaxation ladder: exact matching found nothing, so widen in
+        # steps — plural-stemmed all-terms, then stemmed any-term.
+        filters = replace(filters, stem_terms=True)
+        rows = search_entries(conn, filters)
+        mode = "all-terms-stemmed"
 
     if not rows and tokenize(content):
         filters = replace(filters, any_term=True)
