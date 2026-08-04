@@ -319,6 +319,24 @@ Tip: if you want a double-click launcher:
 cp /Users/lukekist/file_memory/launch_file_memory_repl.command ~/Desktop/FileMemory-REPL.command
 ```
 
+### Always-on capture (LaunchAgent)
+
+To make capture survive reboots and closed terminals ("install it once, it
+just runs"):
+
+```bash
+python3 file_memory.py agent install                      # watches ~/Desktop + ~/Downloads, local-only
+python3 file_memory.py agent install --path ~/Desktop --path ~/Documents
+python3 file_memory.py agent install --ai                 # OPT-IN: Gemini metadata (sends content to Google)
+python3 file_memory.py agent status
+python3 file_memory.py agent uninstall
+```
+
+The agent runs `watch --auto-capture` under launchd with KeepAlive (auto
+restart), logging to `~/.file_memory/logs/`. AI metadata stays off unless you
+pass `--ai` — an agent watching Desktop would otherwise ship every
+screenshot, bank statements included, to Google.
+
 ### Watch command options
 
 - `--interval` poll interval seconds (default `8`)

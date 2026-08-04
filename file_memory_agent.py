@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+"""LaunchAgent management for always-on file capture.
+
+`file_memory agent install` arms a login-persistent watcher (KeepAlive) so
+capture happens continuously without a terminal window — the "installs like
+Homebrew, then it just runs" leg of the product.
+
+Privacy: --ai is OPT-IN at install time. An agent watching Desktop/Downloads
+with --ai would ship every screenshot (bank statements included) to Google.
+"""
+
+import argparse
+import plistlib
+import subprocess
+import sys
+from pathlib import Path
+from typing import Optional
+
+from file_memory_config import _resolve_base_dir
+
+AGENT_LABEL = "com.filememory.watch"
+PROJECT_DIR = Path(__file__).resolve().parent
+PYTHON_BIN = "/usr/bin/python3"
+DEFAULT_AGENT_PATHS = ["~/Desktop", "~/Downloads"]
+
+
+def _agent_plist_path() -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / f"{AGENT_LABEL}.plist"
+
+
+def _log_dir() -> Path:
+    return _resolve_base_dir() / "logs"
+
+
+def _gui_domain() -> str:
+    import os
+
+    return f"gui/{os.getuid()}"
+
+
+def build_agent_plist(
+    paths: list[str],
+    *,
+    ai: bool,
+    interval: float,
+    min_age: float,
+    base_dir: Optional[str],
+) -> dict:
+    program_args = [
+        PYTHON_BIN,
+        str(PROJECT_DIR / "file_memory.py"),
+        "watch",
+        "--auto-capture",
+        "--interval",
+        str(interval),
+        "--min-age",
+        str(min_age),
+    ]
+    for path in paths:
+        program_args.extend(["--path", path])
+    if ai:
+        program_args.append("--ai")
+
+    log_dir = _log_dir()
+    plist: dict = {
+        "Label": AGENT_LABEL,
+        "ProgramArguments": program_args,
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "ProcessType": "Background",
+        "StandardOutPath": str(log_dir / "watch.out.log"),
+        "StandardErrorPath": str(log_dir / "watch.err.log"),
+    }
+    if base_dir:
+        plist["EnvironmentVariables"] = {"FILE_MEMORY_BASE_DIR": base_dir}
+    return plist
+
+
+def _launchctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["launchctl", *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=15,
+    )
+
+
+def _agent_install(args: argparse.Namespace) -> None:
+    raw_paths = args.path or DEFAULT_AGENT_PATHS
+    paths = []
+    for raw in raw_paths:
+        expanded = Path(raw).expanduser().resolve()
+        if not expanded.is_dir():
+            raise ValueError(f"Watch path is not a directory: {expanded}")
+        paths.append(str(expanded))
+
+    if args.ai:
+        print(
+            "NOTE: --ai sends new files' content (including full images) to "
+            "Google Gemini for metadata. Only enable this for folders you are "
+            "comfortable sharing.",
+            file=sys.stderr,
+        )
+
+    _log_dir().mkdir(parents=True, exist_ok=True)
+    plist_path = _agent_plist_path()
+    plist_path.parent.mkdir(parents=True, exist_ok=True)
+    plist = build_agent_plist(
+        paths,
+        ai=args.ai,
+        interval=args.interval,
+        min_age=args.min_age,
+        base_dir=args.base_dir,
+    )
+    with open(plist_path, "wb") as handle:
+        plistlib.dump(plist, handle)
+
+    # Re-arm cleanly whether or not a previous version was loaded.
+    _launchctl("bootout", f"{_gui_domain()}/{AGENT_LABEL}")
+    result = _launchctl("bootstrap", _gui_domain(), str(plist_path))
+    if result.returncode != 0:
+        raise ValueError(
+            f"launchctl bootstrap failed ({result.returncode}): {result.stdout.strip()}"
+        )
+
+    print(f"Installed and started {AGENT_LABEL}")
+    print(f"  watching: {', '.join(paths)}")
+    print(f"  ai metadata: {'ON (Gemini)' if args.ai else 'off (local only)'}")
+    print(f"  plist: {plist_path}")
+    print(f"  logs: {_log_dir()}/watch.out.log, watch.err.log")
+
+
+def _agent_uninstall(_args: argparse.Namespace) -> None:
+    plist_path = _agent_plist_path()
+    _launchctl("bootout", f"{_gui_domain()}/{AGENT_LABEL}")
+    if plist_path.exists():
+        plist_path.unlink()
+        print(f"Removed {plist_path}")
+    print(f"Stopped {AGENT_LABEL}")
+
+
+def _agent_status(_args: argparse.Namespace) -> None:
+    plist_path = _agent_plist_path()
+    if not plist_path.exists():
+        print("Agent not installed (no plist). Run: file_memory.py agent install")
+        return
+
+    print(f"Plist: {plist_path}")
+    result = _launchctl("print", f"{_gui_domain()}/{AGENT_LABEL}")
+    if result.returncode != 0:
+        print("Agent installed but NOT loaded. Run: file_memory.py agent install")
+        return
+    state = next(
+        (line.strip() for line in result.stdout.splitlines() if "state =" in line),
+        "state = unknown",
+    )
+    pid = next(
+        (line.strip() for line in result.stdout.splitlines() if "pid =" in line),
+        None,
+    )
+    print(f"Loaded: {state}" + (f" | {pid}" if pid else ""))
+
+    err_log = _log_dir() / "watch.err.log"
+    if err_log.exists():
+        tail = err_log.read_text().splitlines()[-5:]
+        if tail:
+            print("Recent stderr:")
+            for line in tail:
+                print(f"  {line}")
+
+
+def cmd_agent(args: argparse.Namespace) -> None:
+    actions = {
+        "install": _agent_install,
+        "uninstall": _agent_uninstall,
+        "status": _agent_status,
+    }
+    actions[args.action](args)

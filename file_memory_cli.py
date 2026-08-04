@@ -10,6 +10,7 @@ import sys
 import time
 from pathlib import Path
 
+from file_memory_agent import cmd_agent
 from file_memory_ai import _sanitize_category, format_tags, infer_file_metadata
 from file_memory_config import (
     DEFAULT_INDEX_ROOTS,
@@ -803,6 +804,24 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
 
     p_ui = subparsers.add_parser("ui", help="Open the simple GUI search app.")
     p_ui.set_defaults(func=cmd_ui)
+
+    p_agent = subparsers.add_parser(
+        "agent", help="Manage the always-on capture LaunchAgent (install/uninstall/status)."
+    )
+    p_agent.add_argument("action", choices=["install", "uninstall", "status"])
+    p_agent.add_argument(
+        "--path",
+        action="append",
+        help="Directory to watch (repeatable; default: ~/Desktop and ~/Downloads).",
+    )
+    p_agent.add_argument(
+        "--ai",
+        action="store_true",
+        help="OPT-IN: auto-fill metadata with Gemini (sends file content to Google).",
+    )
+    p_agent.add_argument("--interval", type=float, default=15.0, help="Poll interval seconds.")
+    p_agent.add_argument("--min-age", type=float, default=10.0, help="Min file age before capture.")
+    p_agent.set_defaults(func=cmd_agent)
 
     p_mcp = subparsers.add_parser("mcp", help="Run File Memory as an MCP stdio server.")
     # README documents `file_memory.py mcp --base-dir <path>` (flag AFTER the
