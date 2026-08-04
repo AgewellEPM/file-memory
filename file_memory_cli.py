@@ -15,6 +15,7 @@ from file_memory_chat import cmd_chat
 from file_memory_config import FILE_MEMORY_VERSION
 from file_memory_doctor import cmd_doctor
 from file_memory_journal import cmd_journal
+from file_memory_providers import PROVIDER_ORDER, cmd_models
 from file_memory_ai import _sanitize_category, format_tags, infer_file_metadata
 from file_memory_config import (
     DEFAULT_INDEX_ROOTS,
@@ -886,7 +887,7 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     )
     p_agent.add_argument(
         "--ai-provider",
-        choices=["auto", "local", "gemini"],
+        choices=["auto"] + PROVIDER_ORDER,
         default="local",
         help="AI backend for the agent (default local: content never leaves the machine).",
     )
@@ -917,6 +918,14 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
 
     p_info = subparsers.add_parser("info", help="Machine-readable install info (for UIs).")
     p_info.set_defaults(func=cmd_info)
+
+    p_models = subparsers.add_parser(
+        "models", help="See, pick, and test AI providers (Claude/OpenAI subscriptions, Grok, DeepSeek, Qwen, any endpoint)."
+    )
+    p_models.add_argument("action", nargs="?", choices=["status", "use", "test"], default="status")
+    p_models.add_argument("provider", nargs="?", default=None)
+    p_models.add_argument("model", nargs="?", default=None)
+    p_models.set_defaults(func=cmd_models)
 
     p_bar = subparsers.add_parser(
         "bar", help="Build (if needed) and launch the FileMemoryBar menu bar app."
@@ -976,9 +985,9 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_watch.add_argument("--ai-model", default=None, help="Explicit model name (Gemini, or Ollama with --ai-provider local).")
     p_watch.add_argument(
         "--ai-provider",
-        choices=["auto", "local", "gemini"],
+        choices=["auto"] + PROVIDER_ORDER,
         default="auto",
-        help="AI backend: local=Ollama only (content never leaves the machine), gemini=Google, auto=local first.",
+        help="AI backend (see `models` for what's available); auto = saved default, else local first.",
     )
     p_watch.add_argument("--once", action="store_true", help="Run one poll cycle then exit.")
     p_watch.add_argument("--summary", default="", help="Default summary for --auto-capture.")
@@ -1006,9 +1015,9 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_organize.add_argument("--ai-model", default=None, help="Explicit model name (Gemini, or Ollama with --ai-provider local).")
     p_organize.add_argument(
         "--ai-provider",
-        choices=["auto", "local", "gemini"],
+        choices=["auto"] + PROVIDER_ORDER,
         default="auto",
-        help="AI backend: local=Ollama only (content never leaves the machine), gemini=Google, auto=local first.",
+        help="AI backend (see `models` for what's available); auto = saved default, else local first.",
     )
     p_organize.add_argument("--summary", default="", help="Optional summary override.")
     p_organize.add_argument("--why", default="", help="Optional 'why' override.")

@@ -19,8 +19,8 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
-from file_memory_ai import _ollama_chat
 from file_memory_config import _resolve_base_dir, parse_datetime
+from file_memory_providers import chat_complete
 
 JOURNAL_AGENT_LABEL = "com.filememory.journal"
 
@@ -69,7 +69,8 @@ def _narrative(day: date, rows: list) -> Optional[str]:
         "connecting it. Plain, warm, specific. No headings, no bullet lists.\n\n"
         + "\n".join(lines)
     )
-    return _ollama_chat([{"role": "user", "content": prompt}])
+    reply, _used = chat_complete([{"role": "user", "content": prompt}])
+    return reply
 
 
 def compose_markdown(day: date, rows: list, narrative: Optional[str]) -> str:

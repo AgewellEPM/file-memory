@@ -94,10 +94,18 @@ def _check_ai(report: _Report) -> None:
                 f"ollama up ({len(models)} models) but none vision-capable",
                 "image metadata will fall back (e.g. `ollama pull qwen3-vl`)",
             )
-    if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
-        report.ok("gemini key present (cloud AI available)")
+    from file_memory_providers import provider_status
+    from file_memory_config import load_config
+
+    ready = [p["name"] for p in provider_status() if p["ready"]]
+    default = load_config().get("ai_provider")
+    if ready:
+        report.ok(
+            f"AI providers ready: {', '.join(ready)}"
+            + (f" (default: {default})" if default else " (auto: local preferred)")
+        )
     else:
-        report.ok("no gemini key — local-only mode")
+        report.warn("no AI providers available", "run: file_memory.py models")
 
 
 def _check_folder_access(report: _Report) -> None:

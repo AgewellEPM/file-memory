@@ -16,8 +16,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
 
-from file_memory_ai import _ollama_chat
 from file_memory_config import _resolve_base_dir
+from file_memory_providers import chat_complete
 
 SYSTEM_PROMPT = (
     "You are the user's personal memory companion running fully locally on "
@@ -90,7 +90,7 @@ def chat_turn(
         grounded = f"[Memory context:\n{context}]\n\n{user_message}"
     messages.append({"role": "user", "content": grounded})
 
-    reply = _ollama_chat(messages)
+    reply, _used = chat_complete(messages)
     if reply is None:
         messages.pop()
         return None, []
@@ -110,7 +110,7 @@ def learn_facts(conn, transcript_tail: str, conversation_entry_id: Optional[int]
     )
     from file_memory_config import iso_now
 
-    raw = _ollama_chat([
+    raw, _used = chat_complete([
         {
             "role": "user",
             "content": (

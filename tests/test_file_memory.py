@@ -281,12 +281,15 @@ class TestAiMetadataRobustness(BaseDirTestCase):
         self.assertIn("doc.txt", meta.summary)
 
     def test_ai_failure_marks_fallback_and_warns(self) -> None:
+        import file_memory_providers
+
         path = self.make_file("doc.txt")
         stderr = io.StringIO()
-        # Isolate from the environment: both backends unavailable (a live
-        # local Ollama on the dev machine must not satisfy this test).
-        with mock.patch.object(file_memory_ai, "_call_gemini", return_value=None), \
-                mock.patch.object(file_memory_ai, "_ollama_list_models", return_value=[]), \
+        # Isolate from the environment: no providers at all (live Ollama or
+        # the dev machine's claude/codex CLIs must not satisfy this test).
+        with mock.patch.object(file_memory_ai, "_ollama_list_models", return_value=[]), \
+                mock.patch.object(file_memory_providers, "_has_cli", return_value=False), \
+                mock.patch.dict(os.environ, _NO_PROVIDER_ENV), \
                 mock.patch("sys.stderr", stderr):
             meta = infer_file_metadata(path, origin_hint="test", use_gemini=True)
         self.assertIn("ai-fallback", meta.tags)
@@ -643,6 +646,16 @@ class TestAgentPlist(BaseDirTestCase):
 # Task 11 — local (Ollama) metadata provider; privacy routing
 # ---------------------------------------------------------------------------
 
+_NO_PROVIDER_ENV = {
+    key: ""
+    for key in [
+        "OPENAI_API_KEY", "XAI_API_KEY", "DEEPSEEK_API_KEY", "DASHSCOPE_API_KEY",
+        "MOONSHOT_API_KEY", "ZHIPUAI_API_KEY", "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY", "GOOGLE_API_KEY", "FILE_MEMORY_CUSTOM_URL",
+    ]
+}
+
+
 class TestLocalAiProvider(BaseDirTestCase):
     GOOD_JSON = json.dumps(
         {"summary": "test doc", "why": "testing", "category": "Documents",
@@ -652,35 +665,38 @@ class TestLocalAiProvider(BaseDirTestCase):
     def test_provider_local_never_calls_gemini(self) -> None:
         path = self.make_file("doc.txt")
         with mock.patch.object(
-            file_memory_ai, "_infer_file_metadata_with_local"
-        ) as local, mock.patch.object(file_memory_ai, "_call_gemini") as gemini:
-            local.return_value = file_memory_ai._infer_file_metadata_fallback(
-                path, origin_hint="t"
-            )
+            file_memory_ai, "_call_ollama_generate", return_value=self.GOOD_JSON
+        ), mock.patch.object(
+            file_memory_ai, "_ollama_list_models",
+            return_value=[{"name": "qwen3-vl:4b-instruct", "details": {"families": ["qwen3vl"]}}],
+        ), mock.patch.object(file_memory_ai, "_call_gemini") as gemini:
             meta = infer_file_metadata(path, origin_hint="t", provider="local")
-        self.assertIsNotNone(meta)
+        self.assertEqual(meta.summary, "test doc")
         gemini.assert_not_called()
 
     def test_auto_without_model_prefers_local(self) -> None:
+        import file_memory_providers
+
         path = self.make_file("doc.txt")
         with mock.patch.object(
             file_memory_ai, "_call_ollama_generate", return_value=self.GOOD_JSON
         ), mock.patch.object(
             file_memory_ai, "_ollama_list_models",
             return_value=[{"name": "qwen3-vl:4b-instruct", "details": {"families": ["qwen3vl"]}}],
-        ), mock.patch.object(file_memory_ai, "_call_gemini") as gemini:
+        ), mock.patch.object(
+            file_memory_providers, "_has_cli", return_value=False
+        ), mock.patch.dict(os.environ, _NO_PROVIDER_ENV), \
+                mock.patch.object(file_memory_ai, "_call_gemini") as gemini:
             meta = infer_file_metadata(path, origin_hint="t", provider="auto")
         self.assertEqual(meta.summary, "test doc")
         gemini.assert_not_called()
 
-    def test_auto_falls_back_to_gemini_when_no_local(self) -> None:
+    def test_explicit_gemini_provider_uses_gemini(self) -> None:
         path = self.make_file("doc.txt")
         with mock.patch.object(
-            file_memory_ai, "_ollama_list_models", return_value=[]
-        ), mock.patch.object(
             file_memory_ai, "_call_gemini", return_value=self.GOOD_JSON
         ) as gemini:
-            meta = infer_file_metadata(path, origin_hint="t", provider="auto")
+            meta = infer_file_metadata(path, origin_hint="t", provider="gemini")
         self.assertEqual(meta.summary, "test doc")
         gemini.assert_called()
 
@@ -924,7 +940,7 @@ class TestJournal(BaseDirTestCase):
         conn = ensure_db()
         entry_ids = self._seed_day(conn)
         with mock.patch.object(
-            file_memory_journal, "_ollama_chat", return_value="Today I reviewed finances."
+            file_memory_journal, "chat_complete", return_value=("Today I reviewed finances.", "local")
         ):
             path, journal_id = file_memory_journal.write_journal(conn, _date.today())
         self.assertTrue(path.exists())
@@ -941,7 +957,7 @@ class TestJournal(BaseDirTestCase):
 
     def test_journal_no_captures_writes_empty_no_entry(self) -> None:
         conn = ensure_db()
-        with mock.patch.object(file_memory_journal, "_ollama_chat", return_value=None):
+        with mock.patch.object(file_memory_journal, "chat_complete", return_value=(None, None)):
             path, journal_id = file_memory_journal.write_journal(conn, _date(2001, 1, 1))
         self.assertTrue(path.exists())
         self.assertIsNone(journal_id)
@@ -949,7 +965,7 @@ class TestJournal(BaseDirTestCase):
     def test_journal_rerun_supersedes_previous_version(self) -> None:
         conn = ensure_db()
         self._seed_day(conn)
-        with mock.patch.object(file_memory_journal, "_ollama_chat", return_value=None):
+        with mock.patch.object(file_memory_journal, "chat_complete", return_value=(None, None)):
             _path, first_id = file_memory_journal.write_journal(conn, _date.today())
             _path, second_id = file_memory_journal.write_journal(conn, _date.today())
         self.assertNotEqual(first_id, second_id)
@@ -962,7 +978,7 @@ class TestJournal(BaseDirTestCase):
     def test_journal_survives_no_local_model(self) -> None:
         conn = ensure_db()
         self._seed_day(conn)
-        with mock.patch.object(file_memory_journal, "_ollama_chat", return_value=None):
+        with mock.patch.object(file_memory_journal, "chat_complete", return_value=(None, None)):
             path, journal_id = file_memory_journal.write_journal(conn, _date.today())
         self.assertTrue(path.exists())
         self.assertIsNotNone(journal_id)
@@ -976,11 +992,11 @@ class TestChat(BaseDirTestCase):
             "perslis", "", 4, "gaming", "",
         )
         replies = iter([
-            "You were debugging Diablo 2 rendering under Wine.",
-            '["User is working on running Diablo 2 on macOS"]',
+            ("You were debugging Diablo 2 rendering under Wine.", "local"),
+            ('["User is working on running Diablo 2 on macOS"]', "local"),
         ])
         with mock.patch.object(
-            file_memory_chat, "_ollama_chat", side_effect=lambda *a, **k: next(replies)
+            file_memory_chat, "chat_complete", side_effect=lambda *a, **k: next(replies)
         ), mock.patch("sys.stdout", io.StringIO()) as stdout:
             file_memory_chat.cmd_chat(argparse.Namespace(message=["what", "about", "diablo"]))
 
@@ -1003,7 +1019,7 @@ class TestChat(BaseDirTestCase):
 
     def test_chat_degrades_when_model_unavailable(self) -> None:
         ensure_db()
-        with mock.patch.object(file_memory_chat, "_ollama_chat", return_value=None), \
+        with mock.patch.object(file_memory_chat, "chat_complete", return_value=(None, None)), \
                 mock.patch("sys.stdout", io.StringIO()) as stdout:
             file_memory_chat.cmd_chat(argparse.Namespace(message=["hello"]))
         self.assertIn("local model unavailable", stdout.getvalue())
@@ -1016,12 +1032,98 @@ class TestChat(BaseDirTestCase):
 
         def fake_chat(messages, **kwargs):
             captured.append([m["content"] for m in messages])
-            return "ok"
+            return ("ok", "local")
 
-        with mock.patch.object(file_memory_chat, "_ollama_chat", side_effect=fake_chat):
+        with mock.patch.object(file_memory_chat, "chat_complete", side_effect=fake_chat):
             messages = [{"role": "system", "content": "s"}]
             file_memory_chat.chat_turn(conn, messages, "taxes")
         self.assertTrue(any("tax documents 2026" in c for c in captured[0]))
+
+
+# ---------------------------------------------------------------------------
+# Universal provider layer — any model, any lab, any country
+# ---------------------------------------------------------------------------
+
+import file_memory_providers as providers  # noqa: E402
+
+
+class TestUniversalProviders(BaseDirTestCase):
+    def test_registry_covers_all_promised_labs(self) -> None:
+        # Per-name pin: the universality promise is these exact providers.
+        promised = ["local", "claude", "openai", "gemini", "grok",
+                    "deepseek", "qwen", "kimi", "glm", "anthropic", "custom"]
+        for name in promised:
+            with self.subTest(provider=name):
+                self.assertIn(name, providers.PROVIDER_ORDER)
+
+    def test_openai_compat_entries_are_complete(self) -> None:
+        for name, spec in providers.OPENAI_COMPAT.items():
+            with self.subTest(provider=name):
+                self.assertTrue("url" in spec or "url_env" in spec)
+                self.assertIn("key_env", spec)
+                self.assertIn("model", spec)
+                self.assertIn("vision", spec)
+
+    def test_explicit_provider_is_honored_alone(self) -> None:
+        self.assertEqual(providers.resolve_chain("grok"), ["grok"])
+        self.assertEqual(providers.resolve_chain("kimi"), ["kimi"])
+
+    def test_vision_need_drops_text_only_providers(self) -> None:
+        env = dict(_NO_PROVIDER_ENV, DEEPSEEK_API_KEY="x", DASHSCOPE_API_KEY="y")
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(providers, "_has_cli", return_value=False), \
+                mock.patch("file_memory_ai._ollama_list_models", return_value=[]):
+            no_vision = providers.resolve_chain(needs_vision=False)
+            with_vision = providers.resolve_chain(needs_vision=True)
+        self.assertEqual(no_vision, ["deepseek", "qwen"])
+        self.assertEqual(with_vision, ["qwen"], "text-only deepseek must be skipped for images")
+
+    def test_saved_default_leads_the_chain(self) -> None:
+        from file_memory_config import save_config_value
+
+        save_config_value("ai_provider", "qwen")
+        env = dict(_NO_PROVIDER_ENV, DEEPSEEK_API_KEY="x", DASHSCOPE_API_KEY="y")
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(providers, "_has_cli", return_value=False), \
+                mock.patch("file_memory_ai._ollama_list_models", return_value=[]):
+            chain = providers.resolve_chain()
+        self.assertEqual(chain[0], "qwen")
+
+    def test_models_use_persists_config(self) -> None:
+        from file_memory_config import load_config
+
+        with mock.patch("sys.stdout", io.StringIO()):
+            providers.cmd_models(argparse.Namespace(action="use", provider="grok", model="grok-4"))
+        config = load_config()
+        self.assertEqual(config["ai_provider"], "grok")
+        self.assertEqual(config["ai_model"], "grok-4")
+
+    def test_models_use_rejects_unknown_provider(self) -> None:
+        with self.assertRaises(ValueError):
+            providers.cmd_models(argparse.Namespace(action="use", provider="skynet", model=None))
+
+    def test_image_payload_uses_data_url(self) -> None:
+        messages = providers._openai_messages_with_image("look", "QUJD", "image/png")
+        image_part = messages[0]["content"][1]
+        self.assertEqual(image_part["image_url"]["url"], "data:image/png;base64,QUJD")
+
+    def test_models_status_renders_without_network_surprises(self) -> None:
+        with mock.patch("file_memory_ai._ollama_list_models", return_value=[]), \
+                mock.patch.object(providers, "_has_cli", return_value=False), \
+                mock.patch.dict(os.environ, _NO_PROVIDER_ENV), \
+                mock.patch("sys.stdout", io.StringIO()) as stdout:
+            providers.cmd_models(argparse.Namespace(action="status", provider=None, model=None))
+        out = stdout.getvalue()
+        for name in providers.PROVIDER_ORDER:
+            self.assertIn(name, out)
+        self.assertIn("no vision", out)  # deepseek honesty marker
+
+    def test_compat_complete_skips_image_for_text_only_provider(self) -> None:
+        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "x"}), \
+                mock.patch.object(providers, "_openai_compat_call") as call:
+            result = providers._compat_complete("deepseek", "p", "IMGB64", "image/png", None)
+        self.assertIsNone(result)
+        call.assert_not_called()
 
 
 if __name__ == "__main__":

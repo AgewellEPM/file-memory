@@ -527,20 +527,28 @@ def infer_file_metadata(
     if not use_gemini:
         return _infer_file_metadata_fallback(path, origin_hint=origin_hint)
 
+    # Universal provider chain (local / claude / openai / gemini / grok /
+    # deepseek / qwen / kimi / glm / anthropic / custom). Late import:
+    # providers builds on this module's primitives.
+    from file_memory_providers import complete_text
+
     meta: Optional[AutoMetadata] = None
-    if provider == "local":
-        meta = _infer_file_metadata_with_local(path, origin_hint=origin_hint, model=model)
-    elif provider == "gemini":
-        meta = _infer_file_metadata_with_ai(path, origin_hint=origin_hint, model=model)
-    else:  # auto
-        if model:
-            meta = _infer_file_metadata_with_ai(path, origin_hint=origin_hint, model=model)
-            if meta is None:
-                meta = _infer_file_metadata_with_local(path, origin_hint=origin_hint)
-        else:
-            meta = _infer_file_metadata_with_local(path, origin_hint=origin_hint)
-            if meta is None:
-                meta = _infer_file_metadata_with_ai(path, origin_hint=origin_hint, model=None)
+    facts = _file_facts(path)
+    if facts is not None:
+        mime, size, preview = facts
+        image_b64 = _image_b64_or_none(path, mime, size)
+        text, _used = complete_text(
+            _build_metadata_prompt(path, mime, size, preview, origin_hint),
+            image_b64=image_b64,
+            image_path=str(path) if image_b64 else None,
+            image_mime=mime,
+            provider=provider,
+            model=model,
+        )
+        if text:
+            data = _extract_json(text)
+            if isinstance(data, dict):
+                meta = _metadata_from_json(data, path, origin_hint)
     if meta is not None:
         return meta
 

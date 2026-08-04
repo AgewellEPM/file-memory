@@ -29,16 +29,30 @@ This keeps metadata in one place instead of writing per-file metadata attributes
 **Privacy:** 100% local by default — no telemetry, no servers, cloud AI only
 by explicit opt-in with your own key. Details: [docs/PRIVACY.md](docs/PRIVACY.md).
 
-AI metadata has two backends, chosen with `--ai-provider` on `watch` and
-`organize`:
+**Bring any model.** The AI layer is universal — see what's detected, pick
+one, done:
 
-- `local` — Ollama on this machine (vision-capable model auto-detected,
-  e.g. `qwen3-vl`). **File content never leaves the machine.**
-- `gemini` — Google Gemini. Set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`);
-  default model `gemini-2.5-flash`. Note: sends file content (including
-  full images) to Google.
-- `auto` (default) — local first when no `--ai-model` is given; an explicit
-  `--ai-model` means Gemini-first.
+```bash
+python3 file_memory.py models            # what's available on this machine
+python3 file_memory.py models use claude # everything now uses it
+python3 file_memory.py models test       # prove it answers
+```
+
+- `local` — Ollama on this machine (vision model auto-detected, e.g.
+  `qwen3-vl`). **Privacy default: content never leaves the machine.**
+- `claude` — your Claude Code subscription via the `claude` CLI, keyless.
+- `openai` — your ChatGPT subscription via the `codex` CLI (keyless), or
+  `OPENAI_API_KEY`.
+- `gemini` / `grok` / `anthropic` — your own API keys.
+- `deepseek` / `qwen` / `kimi` / `glm` — Chinese labs, your own keys
+  (DeepSeek is text-only: chat/journal yes, image capture falls through).
+- `custom` — **any** OpenAI-compatible endpoint (`FILE_MEMORY_CUSTOM_URL`
+  + `_KEY` + `_MODEL`): OpenRouter, llama.cpp, vLLM, whatever ships next.
+
+`--ai-provider` on `watch`/`organize` overrides per run; `auto` = your
+saved default, else local-first. Vision is required for image capture, so
+text-only providers are skipped automatically when a screenshot needs
+describing.
 
 ## Install / run
 

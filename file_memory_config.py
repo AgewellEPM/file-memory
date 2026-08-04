@@ -143,6 +143,32 @@ def _metadata_sidecar_path(path: Path, *, raw_base_dir: Optional[str] = None) ->
     return sidecar_dir / digest[:2] / digest[2:4] / f"{digest}.json"
 
 
+def _config_path() -> Path:
+    return _resolve_base_dir() / "config.json"
+
+
+def load_config() -> dict:
+    try:
+        import json
+
+        with open(_config_path(), "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config_value(key: str, value) -> None:
+    import json
+
+    config = load_config()
+    config[key] = value
+    path = _config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(config, handle, indent=2)
+
+
 def iso_now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
