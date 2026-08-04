@@ -29,8 +29,7 @@ from file_memory_ops import index_paths
 from file_memory_search import (
     _gemini_ask_summary,
     _ollama_summarize,
-    parse_importance_from_query,
-    parse_time_window,
+    ask_entries,
 )
 from file_memory_storage import (
     _load_metadata_sidecar,
@@ -126,23 +125,18 @@ def _mcp_ask(arguments: dict) -> dict[str, Any]:
     conn = ensure_db()
     query = _required_str(arguments, "query")
     args_limit = _safe_int(arguments.get("limit"), 30, minimum=1, maximum=500) or 30
-    start, end = parse_time_window(query)
-    if not start and not end:
-        start = parse_datetime(arguments.get("since", ""))
-        end = parse_datetime(arguments.get("until", ""))
-    min_imp, max_imp = parse_importance_from_query(query)
     ai = _safe_bool(arguments.get("ai", False))
     ai_model = _optional_str(arguments, "ai_model", "")
 
-    filters = SearchFilters(
-        query=query,
-        start=start,
-        end=end,
-        min_importance=min_imp if min_imp is not None else _safe_int(arguments.get("min_importance"), None, minimum=1, maximum=5),
-        max_importance=max_imp if max_imp is not None else _safe_int(arguments.get("max_importance"), None, minimum=1, maximum=5),
+    rows, _filters, _mode = ask_entries(
+        conn,
+        query,
         limit=args_limit,
+        since=parse_datetime(_optional_str(arguments, "since", "")),
+        until=parse_datetime(_optional_str(arguments, "until", "")),
+        min_importance=_safe_int(arguments.get("min_importance"), None, minimum=1, maximum=5),
+        max_importance=_safe_int(arguments.get("max_importance"), None, minimum=1, maximum=5),
     )
-    rows = search_entries(conn, filters)
     if not rows:
         return _tool_result_text(f'No saved memory entries matched "{query}".')
 

@@ -227,6 +227,9 @@ class SearchFilters:
     min_importance: Optional[int] = None
     max_importance: Optional[int] = None
     limit: int = 25
+    # When True, query terms match with OR semantics instead of requiring
+    # every term (recall-first mode used by ask's relaxed retry).
+    any_term: bool = False
 
 
 @dataclass

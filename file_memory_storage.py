@@ -844,7 +844,9 @@ def _claim_entry_ids_for_node(conn: sqlite3.Connection, node_id: int) -> set[int
     return result
 
 
-def _search_nodes_for_terms(conn: sqlite3.Connection, terms: list[str], *, limit: int = 80) -> list[sqlite3.Row]:
+def _search_nodes_for_terms(
+    conn: sqlite3.Connection, terms: list[str], *, limit: int = 80, any_term: bool = False
+) -> list[sqlite3.Row]:
     if not terms:
         return []
 
@@ -862,12 +864,13 @@ def _search_nodes_for_terms(conn: sqlite3.Connection, terms: list[str], *, limit
         )
         args.extend([like, like, like, like])
 
+    joiner = " OR " if any_term else " AND "
     args.append(limit)
     query = f"""
         SELECT *
         FROM memory_nodes
         WHERE status='active'
-          AND ({' AND '.join(clauses)})
+          AND ({joiner.join(clauses)})
         ORDER BY datetime(updated_at) DESC
         LIMIT ?
     """
@@ -998,7 +1001,8 @@ def _search_entries_sql(conn: sqlite3.Connection, filters: SearchFilters, *, lim
                 ")"
             )
             args.extend([like, like, like, like, like, like, like])
-        clauses.append("(" + " AND ".join(sub) + ")")
+        joiner = " OR " if filters.any_term else " AND "
+        clauses.append("(" + joiner.join(sub) + ")")
 
     if filters.start:
         clauses.append("datetime(saved_at) >= datetime(?)")
@@ -1162,7 +1166,7 @@ def search_entries(conn: sqlite3.Connection, filters: SearchFilters) -> list[sql
             scores[int(row["id"])] += row_score
 
     # Seed with nodes that match query terms directly; this allows recall by context.
-    for node in _search_nodes_for_terms(conn, terms):
+    for node in _search_nodes_for_terms(conn, terms, any_term=filters.any_term):
         node_score = _node_term_score(conn, node, terms)
         if node_score <= 0:
             continue

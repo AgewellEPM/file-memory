@@ -86,5 +86,88 @@ class TestNoLibrarySystemExit(BaseDirTestCase):
                 )
 
 
+# ---------------------------------------------------------------------------
+# Task 3 — ask query semantics (the flagship "what did i do last week" flow)
+# ---------------------------------------------------------------------------
+
+from file_memory_search import (  # noqa: E402
+    ask_entries,
+    parse_importance_from_query,
+    parse_time_window,
+    strip_ask_filler,
+    tokenize,
+)
+
+
+class TestAskQuerySemantics(BaseDirTestCase):
+    def seed_entry(self) -> Path:
+        path = self.make_file("IMG_4649.png")
+        conn = ensure_db()
+        remember_file(
+            conn,
+            path,
+            "Screenshot of Citizens One Deposit Savings balance and transfers",
+            "Tracking account transfers for budget reconciliation",
+            "",
+            "",
+            4,
+            "banking,screenshot,finance",
+            "",
+        )
+        return path
+
+    def test_tokenize_stems_plurals(self) -> None:
+        self.assertEqual(tokenize("banking screenshots"), ["banking", "screenshot"])
+
+    def test_tokenize_keeps_short_and_ss_words(self) -> None:
+        self.assertEqual(tokenize("less"), ["less"])  # 'ss' endings never stripped
+        self.assertEqual(tokenize("boss"), ["boss"])
+
+    def test_time_window_phrase_removed_from_content(self) -> None:
+        _, _, cleaned = parse_time_window("what did i do last week")
+        self.assertNotIn("week", cleaned)
+        _, _, cleaned = parse_time_window("banking today")
+        self.assertNotIn("today", cleaned)
+        self.assertIn("banking", cleaned)
+
+    def test_importance_phrase_removed_and_negation_wins(self) -> None:
+        min_imp, max_imp, cleaned = parse_importance_from_query("important files")
+        self.assertEqual((min_imp, max_imp), (4, None))
+        self.assertNotIn("important", cleaned)
+        # "not important" must hit the LOW branch, not substring-match "important".
+        min_imp, max_imp, _ = parse_importance_from_query("not important stuff")
+        self.assertEqual((min_imp, max_imp), (None, 2))
+
+    def test_strip_ask_filler(self) -> None:
+        self.assertEqual(strip_ask_filler("what did i do"), "what i")
+
+    def test_flagship_queries_return_seeded_entry(self) -> None:
+        self.seed_entry()
+        conn = ensure_db()
+        for query in [
+            "what did i do today",
+            "important files today",
+            "banking screenshots",
+            "what was i working on this week",
+        ]:
+            with self.subTest(query=query):
+                rows, _filters, _mode = ask_entries(conn, query)
+                self.assertEqual(len(rows), 1, f"ask '{query}' found nothing")
+                self.assertIn("Citizens", rows[0]["summary"])
+
+    def test_any_term_fallback_recalls_partial_match(self) -> None:
+        self.seed_entry()
+        conn = ensure_db()
+        rows, _filters, mode = ask_entries(conn, "banking zebra")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(mode, "any-term")
+
+    def test_unrelated_query_still_returns_nothing(self) -> None:
+        self.seed_entry()
+        conn = ensure_db()
+        rows, _filters, _mode = ask_entries(conn, "kubernetes deployment")
+        self.assertEqual(rows, [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -36,9 +36,8 @@ from file_memory_ops import (
 from file_memory_search import (
     _gemini_ask_summary,
     _ollama_summarize,
+    ask_entries,
     display_rows,
-    parse_importance_from_query,
-    parse_time_window,
 )
 from file_memory_storage import (
     _load_metadata_sidecar,
@@ -384,24 +383,16 @@ def cmd_search(args: argparse.Namespace) -> None:
 def cmd_ask(args: argparse.Namespace) -> None:
     conn = ensure_db()
     q = args.query.strip()
-    start, end = parse_time_window(q)
-    min_imp, max_imp = parse_importance_from_query(q)
-    filters = SearchFilters(
-        query=q,
-        start=start,
-        end=end,
-        min_importance=min_imp,
-        max_importance=max_imp,
-        limit=args.limit,
-    )
 
     print(f"Query: {q}")
-    if start and end:
-        print(f"Window: {start.isoformat()} -> {end.isoformat()}")
-    if min_imp is not None or max_imp is not None:
-        print(f"Importance filter: {min_imp or 1}..{max_imp or 5}")
+    entry_rows, filters, mode = ask_entries(conn, q, limit=args.limit)
+    if filters.start and filters.end:
+        print(f"Window: {filters.start.isoformat()} -> {filters.end.isoformat()}")
+    if filters.min_importance is not None or filters.max_importance is not None:
+        print(f"Importance filter: {filters.min_importance or 1}..{filters.max_importance or 5}")
+    if mode == "filter-only" and entry_rows:
+        print("(no text match; showing everything in the window/importance range)")
 
-    entry_rows = search_entries(conn, filters)
     if not entry_rows:
         print("No saved memory entries matched that question.")
         return

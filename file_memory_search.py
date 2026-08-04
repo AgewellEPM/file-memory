@@ -13,56 +13,143 @@ from file_memory_config import DEFAULT_OLLAMA_MODEL, SearchFilters, STOP_WORDS
 from file_memory_ai import _call_gemini
 
 
+def _stem(token: str) -> str:
+    # Light plural tolerance: "screenshots" and "screenshot" must both match
+    # entries containing either form. Substring LIKE matching means stripping
+    # one trailing 's' only ever widens matches.
+    if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
+        return token[:-1]
+    return token
+
+
 def tokenize(text: str) -> List[str]:
     cleaned = re.sub(r"[^a-zA-Z0-9 ]", " ", text.lower())
-    return [part for part in cleaned.split() if len(part) > 2 and part not in STOP_WORDS]
+    return [_stem(part) for part in cleaned.split() if len(part) > 2 and part not in STOP_WORDS]
 
 
-def parse_time_window(query: str) -> tuple[Optional[datetime], Optional[datetime]]:
+# Conversational words that carry no content once ask has extracted time and
+# importance qualifiers. Only ask strips these; explicit `search` terms are
+# honored verbatim.
+ASK_FILLER_WORDS = {
+    "anything",
+    "day",
+    "days",
+    "did",
+    "do",
+    "doing",
+    "done",
+    "everything",
+    "file",
+    "files",
+    "item",
+    "items",
+    "month",
+    "months",
+    "recent",
+    "recently",
+    "remember",
+    "remembered",
+    "saved",
+    "show",
+    "something",
+    "stuff",
+    "tell",
+    "thing",
+    "things",
+    "week",
+    "weeks",
+    "work",
+    "worked",
+    "working",
+}
+
+
+def strip_ask_filler(text: str) -> str:
+    kept = [
+        part
+        for part in re.sub(r"[^a-zA-Z0-9 ]", " ", text.lower()).split()
+        if part not in ASK_FILLER_WORDS
+    ]
+    return " ".join(kept)
+
+
+def parse_time_window(query: str) -> tuple[Optional[datetime], Optional[datetime], str]:
+    """Extract a time window from a natural query.
+
+    Returns (start, end, cleaned_query) where cleaned_query has the consumed
+    time phrase removed so it is not also demanded as a content match.
+    """
     q = query.lower()
     now = datetime.now()
+
+    def consumed(*phrases: str) -> str:
+        cleaned = q
+        for phrase in phrases:
+            cleaned = cleaned.replace(phrase, " ")
+        return cleaned
 
     if "last week" in q or "previous week" in q:
         today = now.date()
         # Start Monday (previous week), end Sunday (previous week)
         start_date = today - timedelta(days=today.weekday() + 7)
         end_date = start_date + timedelta(days=7)
-        return datetime.combine(start_date, datetime.min.time()), datetime.combine(end_date, datetime.min.time())
+        return (
+            datetime.combine(start_date, datetime.min.time()),
+            datetime.combine(end_date, datetime.min.time()),
+            consumed("last week", "previous week"),
+        )
 
     if "this week" in q:
         today = now.date()
         start_date = today - timedelta(days=today.weekday())
         end_date = now + timedelta(days=1)
-        return datetime.combine(start_date, datetime.min.time()), end_date
+        return datetime.combine(start_date, datetime.min.time()), end_date, consumed("this week")
 
     if "yesterday" in q:
         today = date.today()
-        return datetime.combine(today - timedelta(days=1), datetime.min.time()), datetime.combine(today, datetime.min.time())
+        return (
+            datetime.combine(today - timedelta(days=1), datetime.min.time()),
+            datetime.combine(today, datetime.min.time()),
+            consumed("yesterday"),
+        )
 
     if "today" in q:
         today = date.today()
-        return datetime.combine(today, datetime.min.time()), datetime.combine(today + timedelta(days=1), datetime.min.time())
+        return (
+            datetime.combine(today, datetime.min.time()),
+            datetime.combine(today + timedelta(days=1), datetime.min.time()),
+            consumed("today"),
+        )
 
-    match = re.search(r"last (\d+) days", q)
+    match = re.search(r"last (\d+) days?", q)
     if match:
         days = int(match.group(1))
-        return now - timedelta(days=days), now
+        return now - timedelta(days=days), now, consumed(match.group(0))
 
-    match = re.search(r"last (\d+) weeks", q)
+    match = re.search(r"last (\d+) weeks?", q)
     if match:
         weeks = int(match.group(1))
-        return now - timedelta(weeks=weeks), now
+        return now - timedelta(weeks=weeks), now, consumed(match.group(0))
 
-    return None, None
+    return None, None, q
 
 
-def parse_importance_from_query(query: str) -> tuple[Optional[int], Optional[int]]:
+def parse_importance_from_query(query: str) -> tuple[Optional[int], Optional[int], str]:
+    """Extract an importance filter; returns (min, max, cleaned_query)."""
     q = query.lower()
-    if "critical" in q or "high priority" in q or "important" in q:
-        return 4, None
+
+    def consumed(*phrases: str) -> str:
+        cleaned = q
+        for phrase in phrases:
+            cleaned = cleaned.replace(phrase, " ")
+        return cleaned
+
+    # Negated forms first: "not important" must not match the "important" branch.
     if "low priority" in q or "not important" in q:
-        return None, 2
-    return None, None
+        return None, 2, consumed("low priority", "not important")
+    if "critical" in q or "high priority" in q or "important" in q:
+        return 4, None, consumed("critical", "high priority", "important")
+    return None, None, q
 
 
 def _build_ask_prompt(query: str, entries: list[sqlite3.Row]) -> str:
@@ -142,6 +229,71 @@ def _gemini_ask_summary(query: str, entries: list[sqlite3.Row], model: Optional[
     if not response_text:
         return None
     return response_text.strip()
+
+
+def ask_entries(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    limit: int = 30,
+    since: Optional[datetime] = None,
+    until: Optional[datetime] = None,
+    min_importance: Optional[int] = None,
+    max_importance: Optional[int] = None,
+) -> tuple[list[sqlite3.Row], SearchFilters, str]:
+    """Natural-language ask pipeline shared by the CLI and the MCP server.
+
+    Extracts time/importance qualifiers (removing the consumed phrases from
+    the content terms), strips conversational filler, then searches with
+    progressively relaxed matching so a phrasing like "what did i do last
+    week" returns the week's entries instead of demanding the literal word
+    "did" in every row:
+
+      1. all remaining content terms must match (precise)
+      2. any content term may match (recall)
+      3. structured filters only (window/importance carried the whole intent)
+
+    Returns (rows, effective_filters, mode) where mode names the strategy
+    that produced the rows: "all-terms", "any-term", or "filter-only".
+    """
+    # Late import: storage imports tokenize() from this module.
+    from dataclasses import replace
+
+    from file_memory_storage import search_entries
+
+    start, end, cleaned = parse_time_window(query)
+    min_q, max_q, cleaned = parse_importance_from_query(cleaned)
+    if start is None and end is None:
+        start, end = since, until
+    min_imp = min_q if min_q is not None else min_importance
+    max_imp = max_q if max_q is not None else max_importance
+    content = strip_ask_filler(cleaned)
+
+    filters = SearchFilters(
+        query=content,
+        start=start,
+        end=end,
+        min_importance=min_imp,
+        max_importance=max_imp,
+        limit=limit,
+    )
+    rows = search_entries(conn, filters)
+    mode = "all-terms"
+
+    if not rows and tokenize(content):
+        filters = replace(filters, any_term=True)
+        rows = search_entries(conn, filters)
+        mode = "any-term"
+
+    has_structured_filter = (
+        start is not None or end is not None or min_imp is not None or max_imp is not None
+    )
+    if not rows and has_structured_filter:
+        filters = replace(filters, query=None, any_term=False)
+        rows = search_entries(conn, filters)
+        mode = "filter-only"
+
+    return rows, filters, mode
 
 
 def display_rows(title: str, rows: list[sqlite3.Row], include_importance: bool = True) -> None:
