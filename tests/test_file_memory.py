@@ -625,5 +625,63 @@ class TestLocalAiProvider(BaseDirTestCase):
         self.assertEqual(parser.parse_args(["agent", "install"]).ai_provider, "local")
 
 
+# ---------------------------------------------------------------------------
+# Task 13 — AI tags published as native Finder/Spotlight tags
+# ---------------------------------------------------------------------------
+
+from file_memory_storage import (  # noqa: E402
+    _read_finder_tags,
+    publish_finder_tags,
+)
+
+
+class TestFinderTags(BaseDirTestCase):
+    def test_publish_and_read_back(self) -> None:
+        path = self.make_file("tagged.txt")
+        self.assertTrue(publish_finder_tags(path, "banking,screenshot"))
+        self.assertEqual(_read_finder_tags(path), ["banking", "screenshot"])
+
+    def test_merge_preserves_existing_user_tags(self) -> None:
+        path = self.make_file("tagged.txt")
+        publish_finder_tags(path, "Red\n6")  # user tag with Finder color suffix
+        publish_finder_tags(path, "banking,red")  # 'red' dupes case-insensitively
+        tags = _read_finder_tags(path)
+        self.assertIn("Red\n6", tags)
+        self.assertIn("banking", tags)
+        self.assertEqual(len([t for t in tags if t.lower().startswith("red")]), 1)
+
+    def test_remember_file_writes_finder_tags_by_default(self) -> None:
+        path = self.make_file("doc.txt")
+        conn = ensure_db()
+        remember_file(conn, path, "s", "w", "", "", 3, "banking,finance", "")
+        self.assertEqual(_read_finder_tags(path), ["banking", "finance"])
+
+    def test_remember_file_finder_tags_opt_out(self) -> None:
+        path = self.make_file("doc.txt")
+        conn = ensure_db()
+        remember_file(conn, path, "s", "w", "", "", 3, "banking", "", finder_tags=False)
+        self.assertEqual(_read_finder_tags(path), [])
+
+    def test_no_finder_tags_flag_wired_on_all_capture_commands(self) -> None:
+        from file_memory_cli import build_parser
+
+        parser = build_parser()
+        # Per-site pin: every capture flow must expose the opt-out.
+        for argv in (
+            ["remember", "x", "--no-finder-tags"],
+            ["capture", "x", "--no-finder-tags"],
+            ["watch", "--no-finder-tags"],
+            ["organize", "--no-finder-tags"],
+        ):
+            with self.subTest(command=argv[0]):
+                self.assertFalse(parser.parse_args(argv).finder_tags)
+
+    def test_publish_failure_never_raises(self) -> None:
+        # Nonexistent file: xattr fails; capture must not care.
+        self.assertFalse(
+            publish_finder_tags(Path("/nonexistent/nope.txt"), "banking")
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

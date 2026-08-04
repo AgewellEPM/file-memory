@@ -280,6 +280,63 @@ def ensure_graph_schema(conn: sqlite3.Connection) -> None:
     conn.execute("UPDATE memory_nodes SET touch_count=COALESCE(touch_count, 0) WHERE touch_count IS NULL")
 
 
+FINDER_TAGS_XATTR = "com.apple.metadata:_kMDItemUserTags"
+
+
+def _read_finder_tags(path: Path) -> list[str]:
+    try:
+        out = subprocess.run(
+            ["xattr", "-px", FINDER_TAGS_XATTR, str(path)],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        ).stdout
+        import plistlib
+
+        data = bytes.fromhex("".join(out.split()))
+        tags = plistlib.loads(data)
+        return [str(t) for t in tags] if isinstance(tags, list) else []
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError, ValueError):
+        return []
+
+
+def publish_finder_tags(path: Path, tags_csv: str) -> bool:
+    """Merge our tags into the file's native Finder tags.
+
+    This is the bridge to macOS-native search: Spotlight indexes
+    _kMDItemUserTags, so AI-generated tags become findable from Cmd+Space /
+    Finder and visible in Get Info. Existing user tags (which may carry
+    "Name\\ncolor" suffixes) are preserved; comparison is on the name part,
+    case-insensitively. Never raises — capture must not fail over cosmetics.
+    """
+    new_tags = [t.strip() for t in (tags_csv or "").split(",") if t.strip()]
+    if not new_tags:
+        return False
+    try:
+        existing = _read_finder_tags(path)
+        seen = {tag.split("\n", 1)[0].lower() for tag in existing}
+        merged = existing + [t for t in new_tags if t.lower() not in seen]
+        if merged == existing:
+            return True
+
+        import plistlib
+
+        blob = plistlib.dumps(merged, fmt=plistlib.FMT_BINARY)
+        subprocess.run(
+            ["xattr", "-wx", FINDER_TAGS_XATTR, blob.hex(), str(path)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=5,
+        )
+        return True
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
+        print(f"[file_memory] WARNING: could not write Finder tags on {path}: {exc}", file=sys.stderr)
+        return False
+
+
 def xattr_get(path: Path, attr: str) -> Optional[str]:
     try:
         out = subprocess.run(
@@ -1052,6 +1109,7 @@ def remember_file(
     *,
     supersedes: Optional[str] = None,
     contradicts: Optional[str] = None,
+    finder_tags: bool = True,
 ) -> int:
     if not path.exists():
         raise FileNotFoundError(f"Path does not exist: {path}")
@@ -1161,6 +1219,8 @@ def remember_file(
         notes=notes or "",
         saved_at=now,
     )
+    if finder_tags:
+        publish_finder_tags(path, tags)
     return entry_id
 
 

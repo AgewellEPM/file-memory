@@ -95,6 +95,7 @@ def cmd_remember(args: argparse.Namespace) -> None:
         notes=notes,
         supersedes=args.supersedes,
         contradicts=args.contradicts,
+        finder_tags=getattr(args, "finder_tags", True),
     )
     print(f"Saved memory entry {entry_id} for {path}")
     print(f"  summary: {summary}")
@@ -135,6 +136,7 @@ def cmd_capture(args: argparse.Namespace) -> None:
         notes=notes,
         supersedes=args.supersedes,
         contradicts=args.contradicts,
+        finder_tags=getattr(args, "finder_tags", True),
     )
     print(f"Captured memory entry {entry_id} for {path}")
 
@@ -248,6 +250,7 @@ def _watch_capture_one(conn, path: Path, args: argparse.Namespace, roots: list) 
             notes=notes,
             supersedes=None,
             contradicts=None,
+            finder_tags=getattr(args, "finder_tags", True),
         )
         print(f"Captured memory entry for {path}")
     except Exception as err:
@@ -360,6 +363,7 @@ def cmd_organize(args: argparse.Namespace) -> None:
                     notes=notes,
                     supersedes=args.supersedes,
                     contradicts=args.contradicts,
+                    finder_tags=getattr(args, "finder_tags", True),
                 )
                 remembered += 1
             except Exception as exc:
@@ -748,6 +752,7 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_rem.add_argument("--notes", default="", help="Longer notes.")
     p_rem.add_argument("--supersedes", default="", help="Entry ID or path that this memory supersedes.")
     p_rem.add_argument("--contradicts", default="", help="Entry ID or path that this memory contradicts.")
+    p_rem.add_argument("--no-finder-tags", action="store_false", dest="finder_tags", help="Skip writing native Finder tags (Spotlight) on capture.")
     p_rem.set_defaults(func=cmd_remember)
 
     p_capture = subparsers.add_parser("capture", help="Interactive prompt to capture why/linkage metadata for a file.")
@@ -761,6 +766,7 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_capture.add_argument("--notes", default="", help="Longer notes.")
     p_capture.add_argument("--supersedes", default="", help="Entry ID or path that this memory supersedes.")
     p_capture.add_argument("--contradicts", default="", help="Entry ID or path that this memory contradicts.")
+    p_capture.add_argument("--no-finder-tags", action="store_false", dest="finder_tags", help="Skip writing native Finder tags (Spotlight) on capture.")
     p_capture.set_defaults(func=cmd_capture)
 
     p_relate = subparsers.add_parser("relate", help="Create a typed relation between two existing entries.")
@@ -885,6 +891,7 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_watch.add_argument("--importance", type=int, default=None, choices=range(1, 6), help="Default importance for --auto-capture.")
     p_watch.add_argument("--tags", default="", help="Default tags for --auto-capture.")
     p_watch.add_argument("--notes", default="", help="Default notes for --auto-capture.")
+    p_watch.add_argument("--no-finder-tags", action="store_false", dest="finder_tags", help="Skip writing native Finder tags (Spotlight) on capture.")
     p_watch.set_defaults(func=cmd_watch)
 
     p_organize = subparsers.add_parser("organize", help="Auto-tag and sort files into category folders.")
@@ -915,6 +922,7 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_organize.add_argument("--notes", default="", help="Optional notes.")
     p_organize.add_argument("--supersedes", default="", help="Apply same supersedes relation to each remembered item.")
     p_organize.add_argument("--contradicts", default="", help="Apply same contradicts relation to each remembered item.")
+    p_organize.add_argument("--no-finder-tags", action="store_false", dest="finder_tags", help="Skip writing native Finder tags (Spotlight) on capture.")
     p_organize.set_defaults(func=cmd_organize, move=True, remember=True)
 
     if include_repl:

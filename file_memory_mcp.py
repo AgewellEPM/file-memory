@@ -227,6 +227,7 @@ def _mcp_remember(arguments: dict) -> dict[str, Any]:
         notes=_optional_str(arguments, "notes", ""),
         supersedes=_optional_str(arguments, "supersedes", ""),
         contradicts=_optional_str(arguments, "contradicts", ""),
+        finder_tags=_safe_bool(arguments.get("finder_tags", True), fallback=True),
     )
     return _tool_result_text(f"Saved memory entry {entry_id} for {path}")
 
@@ -522,6 +523,7 @@ def _list_tools() -> list[dict[str, Any]]:
                     "notes": {"type": "string"},
                     "supersedes": {"type": "string", "description": "Entry id or path that this memory supersedes."},
                     "contradicts": {"type": "string", "description": "Entry id or path that this memory contradicts."},
+                    "finder_tags": {"type": "boolean", "description": "Also write tags as native Finder/Spotlight tags (default true)."},
                     "base_dir": {"type": "string"},
                 },
                 "required": ["path", "summary"],
