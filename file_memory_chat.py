@@ -35,20 +35,27 @@ def _conversation_path(day: date) -> Path:
     return _resolve_base_dir() / "conversations" / f"{day.isoformat()}.md"
 
 
-def _memory_context(conn, message: str) -> str:
+def _memory_context(conn, message: str) -> tuple[str, list[dict]]:
+    """Returns (context block for the model, source rows for the UI)."""
     from file_memory_search import ask_entries
 
     try:
         rows, _filters, _mode = ask_entries(conn, message, limit=MAX_CONTEXT_ENTRIES)
     except Exception:
-        return ""
+        return "", []
     lines = []
+    sources = []
     for row in rows:
         line = f"- {Path(row['file_path']).name} ({(row['saved_at'] or '')[:10]}): {row['summary'] or ''}"
         if row["why"]:
             line += f" | why: {row['why']}"
         lines.append(line)
-    return "\n".join(lines)
+        sources.append({
+            "file_path": row["file_path"],
+            "name": Path(row["file_path"]).name,
+            "summary": row["summary"] or "",
+        })
+    return "\n".join(lines), sources
 
 
 def _todays_journal_snippet() -> str:
@@ -69,9 +76,15 @@ def _append_transcript(path: Path, role: str, text: str) -> None:
         handle.write(f"**{role} {stamp}:** {text}\n\n")
 
 
-def chat_turn(conn, messages: list[dict], user_message: str) -> Optional[str]:
-    """One grounded exchange; mutates `messages` with the new turn."""
-    context = _memory_context(conn, user_message)
+def chat_turn(
+    conn, messages: list[dict], user_message: str
+) -> tuple[Optional[str], list[dict]]:
+    """One grounded exchange; mutates `messages` with the new turn.
+
+    Returns (reply, source_rows) — sources power the UI's "grounded on"
+    chips (NN/g: recognition over recall; show why the answer exists).
+    """
+    context, sources = _memory_context(conn, user_message)
     grounded = user_message
     if context:
         grounded = f"[Memory context:\n{context}]\n\n{user_message}"
@@ -80,12 +93,12 @@ def chat_turn(conn, messages: list[dict], user_message: str) -> Optional[str]:
     reply = _ollama_chat(messages)
     if reply is None:
         messages.pop()
-        return None
+        return None, []
     messages.append({"role": "assistant", "content": reply})
     # Bound the rolling window (keep system prompt + recent turns).
     if len(messages) > MAX_HISTORY_MESSAGES + 1:
         del messages[1:len(messages) - MAX_HISTORY_MESSAGES]
-    return reply
+    return reply, sources
 
 
 def learn_facts(conn, transcript_tail: str, conversation_entry_id: Optional[int]) -> list[str]:
@@ -168,20 +181,38 @@ def cmd_chat(args: argparse.Namespace) -> None:
         messages.append({"role": "system", "content": f"Today's journal so far:\n{journal}"})
 
     one_shot = " ".join(getattr(args, "message", []) or []).strip()
+    as_json = getattr(args, "json", False)
     first_message = ""
+    last_sources: list[dict] = []
 
-    def exchange(user_message: str) -> bool:
-        nonlocal first_message
+    def exchange(user_message: str) -> Optional[str]:
+        nonlocal first_message, last_sources
         if not first_message:
             first_message = user_message
         _append_transcript(conv_path, "you", user_message)
-        reply = chat_turn(conn, messages, user_message)
+        reply, sources = chat_turn(conn, messages, user_message)
+        last_sources = sources
         if reply is None:
-            print("(local model unavailable — is Ollama running? try: file_memory.py doctor)")
-            return False
+            if not as_json:
+                print("(local model unavailable — is Ollama running? try: file_memory.py doctor)")
+            return None
         _append_transcript(conv_path, "memory", reply)
-        print(f"\n{reply}\n")
-        return True
+        if not as_json:
+            print(f"\n{reply}\n")
+        return reply
+
+    if one_shot and as_json:
+        reply = exchange(one_shot)
+        entry_id = _remember_conversation(conn, conv_path, first_message) if reply else None
+        tail = conv_path.read_text(encoding="utf-8", errors="ignore") if conv_path.exists() else ""
+        facts = learn_facts(conn, tail, entry_id) if reply else []
+        print(json.dumps({
+            "reply": reply,
+            "grounded_on": last_sources,
+            "learned": facts,
+            "error": None if reply else "local model unavailable",
+        }, ensure_ascii=False))
+        return
 
     if one_shot:
         exchange(one_shot)

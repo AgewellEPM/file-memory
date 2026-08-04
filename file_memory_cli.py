@@ -391,6 +391,15 @@ def _rows_to_dicts(rows) -> list:
     return [{key: row[key] for key in row.keys()} for row in rows]
 
 
+def cmd_info(args: argparse.Namespace) -> None:
+    import json as _json
+
+    print(_json.dumps({
+        "version": FILE_MEMORY_VERSION,
+        "base_dir": str(_resolve_base_dir()),
+    }))
+
+
 def cmd_search(args: argparse.Namespace) -> None:
     conn = ensure_db()
     start = parse_datetime(args.since)
@@ -903,7 +912,11 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
         "chat", help="Talk to your local memory companion (remembers the conversation)."
     )
     p_chat.add_argument("message", nargs="*", help="One-shot message; omit for interactive chat.")
+    p_chat.add_argument("--json", action="store_true", help="Machine-readable one-shot output (for UIs).")
     p_chat.set_defaults(func=cmd_chat)
+
+    p_info = subparsers.add_parser("info", help="Machine-readable install info (for UIs).")
+    p_info.set_defaults(func=cmd_info)
 
     p_bar = subparsers.add_parser(
         "bar", help="Build (if needed) and launch the FileMemoryBar menu bar app."
