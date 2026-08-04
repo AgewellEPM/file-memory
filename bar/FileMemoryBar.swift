@@ -999,21 +999,15 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         backButton.action = #selector(goBack)
         forwardButton.action = #selector(goForward)
 
-        titleLabel.font = .boldSystemFont(ofSize: 14)
+        titleLabel.font = .boldSystemFont(ofSize: 15)
         titleLabel.textColor = Neon.text
 
-        let viewButton = captionedTool(symbol: "rectangle.split.3x1", caption: "View", action: #selector(toggleViewDensity))
-        let groupButton = captionedTool(symbol: "square.grid.3x1.below.line.grid.1x2", caption: "Group", action: #selector(showGroupMenu(_:)))
-        let shareButton = captionedTool(symbol: "square.and.arrow.up", caption: "Share", action: #selector(shareSelection(_:)))
-        let tagButton = captionedTool(symbol: "tag", caption: "Edit Tags", action: #selector(editTags(_:)))
-        let actionButton = captionedTool(symbol: "ellipsis.circle", caption: "Action", action: #selector(showActionMenu(_:)))
-        toolbarButtons = [viewButton, groupButton, shareButton, tagButton, actionButton].compactMap {
-            $0.arrangedSubviews.first as? NSButton
-        }
-
+        // Toolbar is just: back/forward · title · search · gear. The old
+        // View/Group/Share/Edit Tags/Action buttons moved to a right-click
+        // menu on file rows (more native).
+        toolbarButtons = []
         let row = NSStackView(views: [backButton, forwardButton, titleLabel, NSView(),
-                                      viewButton, groupButton, shareButton, tagButton,
-                                      actionButton, searchField, gearButton])
+                                      searchField, gearButton])
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 12
@@ -1172,6 +1166,24 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         return label
     }
 
+    // Pull the human prose out of a Day Capsule (theme/mission + narrative
+    // paragraphs), skipping the markdown scaffolding.
+    private func extractSummary(_ raw: String) -> String {
+        var parts: [String] = []
+        for line in raw.components(separatedBy: "\n") {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("**Theme:**") || t.hasPrefix("**Mission:**") {
+                parts.append(t.replacingOccurrences(of: "**", with: ""))
+            } else if !t.isEmpty && !t.hasPrefix("#") && !t.hasPrefix("-")
+                        && !t.hasPrefix("![") && !t.hasPrefix("**")
+                        && !t.hasPrefix("Captures:") && !t.hasPrefix("Commits:") {
+                parts.append(t)
+            }
+            if parts.joined(separator: " ").count > 600 { break }
+        }
+        return parts.prefix(6).joined(separator: "\n\n")
+    }
+
     // A KIST-style captured-item card: thumbnail + name + why + category tag.
     private func captureCard(_ entry: FMEntry) -> NSView {
         let thumb = NSImageView()
@@ -1295,6 +1307,36 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
             cards.trailingAnchor.constraint(equalTo: self.homeStack.trailingAnchor, constant: -8).isActive = true
             self.homeStack.setCustomSpacing(20, after: cards)
 
+            // DAY SUMMARY — today's journal narrative in a card.
+            if let base = self.baseDir {
+                let today = ISO8601DateFormatter.string(from: Date(), timeZone: .current,
+                    formatOptions: [.withFullDate, .withDashSeparatorInDate])
+                let url = base.appendingPathComponent("journal/\(today).md")
+                if let raw = try? String(contentsOf: url, encoding: .utf8) {
+                    let summary = self.extractSummary(raw)
+                    if !summary.isEmpty {
+                        self.homeStack.addArrangedSubview(self.homeHeader("DAY SUMMARY"))
+                        let body = NSTextField(wrappingLabelWithString: summary)
+                        body.font = .systemFont(ofSize: 13)
+                        body.textColor = Neon.text
+                        let card = NSView()
+                        body.translatesAutoresizingMaskIntoConstraints = false
+                        card.addSubview(body)
+                        NSLayoutConstraint.activate([
+                            body.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
+                            body.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
+                            body.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
+                            body.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
+                        ])
+                        Neon.card(card, radius: 12)
+                        self.homeStack.addArrangedSubview(card)
+                        card.leadingAnchor.constraint(equalTo: self.homeStack.leadingAnchor).isActive = true
+                        card.trailingAnchor.constraint(equalTo: self.homeStack.trailingAnchor, constant: -8).isActive = true
+                        self.homeStack.setCustomSpacing(20, after: card)
+                    }
+                }
+            }
+
             // TOP TOPICS as chips inside a card.
             if !stats.topics.isEmpty {
                 self.homeStack.addArrangedSubview(self.homeHeader("TOP TOPICS"))
@@ -1372,6 +1414,23 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         filesTable.target = self
         filesTable.doubleAction = #selector(tableDoubleClicked)
         filesTable.usesAutomaticRowHeights = false
+
+        // Right-click menu carries the actions that used to be toolbar buttons.
+        let menu = NSMenu()
+        for (title, sel) in [
+            ("Show Details", #selector(ctxDetails)),
+            ("Open", #selector(ctxOpen)),
+            ("Reveal in Finder", #selector(ctxReveal)),
+            ("Edit Tags…", #selector(ctxEditTags)),
+            ("Share…", #selector(ctxShare)),
+            ("Copy Path", #selector(ctxCopyPath)),
+        ] {
+            let item = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+            if title == "Reveal in Finder" || title == "Share…" { menu.addItem(.separator()) }
+        }
+        filesTable.menu = menu
 
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
@@ -1473,6 +1532,53 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         let index = filesTable.clickedRow
         guard index >= 0, index < filesData.count, !filesData[index].isHeader else { return }
         showDetail(filesData[index].path)
+    }
+
+    // Right-click menu actions operate on the clicked (or selected) row.
+    private func contextPath() -> (String, FMEntry?)? {
+        let index = filesTable.clickedRow >= 0 ? filesTable.clickedRow : filesTable.selectedRow
+        guard index >= 0, index < filesData.count, !filesData[index].isHeader else { return nil }
+        return (filesData[index].path, filesData[index].entry)
+    }
+    @objc private func ctxDetails() { if let (p, _) = contextPath() { showDetail(p) } }
+    @objc private func ctxOpen() { if let (p, _) = contextPath() { NSWorkspace.shared.open(URL(fileURLWithPath: p)) } }
+    @objc private func ctxReveal() {
+        if let (p, _) = contextPath() {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)])
+        }
+    }
+    @objc private func ctxCopyPath() {
+        if let (p, _) = contextPath() {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(p, forType: .string)
+            setStatus("path copied", busy: false)
+        }
+    }
+    @objc private func ctxShare() {
+        guard let (p, _) = contextPath() else { return }
+        let picker = NSSharingServicePicker(items: [URL(fileURLWithPath: p)])
+        if let cell = filesTable.rowView(atRow: filesTable.clickedRow, makeIfNecessary: false) {
+            picker.show(relativeTo: cell.bounds, of: cell, preferredEdge: .minY)
+        }
+    }
+    @objc private func ctxEditTags() {
+        guard let (p, entry) = contextPath() else { return }
+        let alert = NSAlert()
+        alert.messageText = "Edit Tags"
+        alert.informativeText = (p as NSString).lastPathComponent
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = entry?.tags ?? ""
+        field.placeholderString = "comma,separated,tags"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            setStatus("saving tags…", busy: true)
+            Backend.runData(["tag", p, "--tags", field.stringValue]) { [weak self] _, error in
+                self?.setStatus(error == nil ? "tags saved (Finder too)" : "tag failed", busy: false)
+                self?.runSearch()
+            }
+        }
     }
 
     @objc private func toggleViewDensity() {
