@@ -11,8 +11,10 @@ import time
 from pathlib import Path
 
 from file_memory_agent import cmd_agent, cmd_bar, cmd_launcher
+from file_memory_chat import cmd_chat
 from file_memory_config import FILE_MEMORY_VERSION
 from file_memory_doctor import cmd_doctor
+from file_memory_journal import cmd_journal
 from file_memory_ai import _sanitize_category, format_tags, infer_file_metadata
 from file_memory_config import (
     DEFAULT_INDEX_ROOTS,
@@ -885,6 +887,23 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
 
     p_doctor = subparsers.add_parser("doctor", help="Run health checks (paste output into bug reports).")
     p_doctor.set_defaults(func=cmd_doctor)
+
+    p_journal = subparsers.add_parser(
+        "journal", help="Write today's auto-journal from captures into the memory graph."
+    )
+    p_journal.add_argument("--date", default=None, help="Day to journal (YYYY-MM-DD, default today).")
+    p_journal.add_argument("--no-ai", action="store_true", help="Skip the local-AI narrative paragraphs.")
+    p_journal.add_argument("--install-daily", action="store_true", help="Arm a daily LaunchAgent that writes the journal.")
+    p_journal.add_argument("--uninstall-daily", action="store_true", help="Remove the daily journal LaunchAgent.")
+    p_journal.add_argument("--at-hour", type=int, default=21, help="Daily run hour (default 21).")
+    p_journal.add_argument("--at-minute", type=int, default=30, help="Daily run minute (default 30).")
+    p_journal.set_defaults(func=cmd_journal)
+
+    p_chat = subparsers.add_parser(
+        "chat", help="Talk to your local memory companion (remembers the conversation)."
+    )
+    p_chat.add_argument("message", nargs="*", help="One-shot message; omit for interactive chat.")
+    p_chat.set_defaults(func=cmd_chat)
 
     p_bar = subparsers.add_parser(
         "bar", help="Build (if needed) and launch the FileMemoryBar menu bar app."

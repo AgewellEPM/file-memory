@@ -415,6 +415,42 @@ def _call_ollama_generate(model: str, prompt: str, images_b64: list[str]) -> Opt
     return text.strip() if isinstance(text, str) and text.strip() else None
 
 
+def _ollama_chat(
+    messages: list[dict],
+    *,
+    model: Optional[str] = None,
+    timeout: float = 180.0,
+) -> Optional[str]:
+    """Free-form local chat turn (journal narrative, conversation).
+
+    Unlike _call_ollama_generate this does NOT force JSON output.
+    Returns None when no local model/server is available — callers must
+    degrade gracefully.
+    """
+    model_name = model
+    if not model_name:
+        model_name = _pick_local_metadata_model(_ollama_list_models(), needs_vision=False)
+    if not model_name:
+        return None
+
+    payload = {"model": model_name, "messages": messages, "stream": False,
+               "options": {"num_ctx": 8192}}
+    req = urllib.request.Request(
+        f"{OLLAMA_URL}/api/chat",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        print(f"[file_memory] local chat failed: {exc}", file=sys.stderr)
+        return None
+    content = (data.get("message") or {}).get("content")
+    return content.strip() if isinstance(content, str) and content.strip() else None
+
+
 def _infer_file_metadata_with_local(
     path: Path,
     *,

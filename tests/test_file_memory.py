@@ -899,5 +899,117 @@ class TestShippability(BaseDirTestCase):
         self.assertNotIn('"version": "0.', source, "no hardcoded version strings")
 
 
+# ---------------------------------------------------------------------------
+# Journal + chat: days and conversations enter the graph
+# ---------------------------------------------------------------------------
+
+import file_memory_journal  # noqa: E402
+import file_memory_chat  # noqa: E402
+from datetime import date as _date  # noqa: E402
+
+
+class TestJournal(BaseDirTestCase):
+    def _seed_day(self, conn) -> list:
+        ids = []
+        for name, summary, linked in [
+            ("a.pdf", "quarterly report", "acme"),
+            ("b.png", "bank screenshot", "finance"),
+        ]:
+            ids.append(
+                remember_file(conn, self.make_file(name), summary, "w", linked, "", 3, "", "")
+            )
+        return ids
+
+    def test_journal_writes_remembers_and_links(self) -> None:
+        conn = ensure_db()
+        entry_ids = self._seed_day(conn)
+        with mock.patch.object(
+            file_memory_journal, "_ollama_chat", return_value="Today I reviewed finances."
+        ):
+            path, journal_id = file_memory_journal.write_journal(conn, _date.today())
+        self.assertTrue(path.exists())
+        text = path.read_text()
+        self.assertIn("quarterly report", text)
+        self.assertIn("Today I reviewed finances.", text)
+        self.assertIsNotNone(journal_id)
+        # Graph: each day entry is evidence for the journal claim.
+        from file_memory_storage import get_entry_relations
+
+        relations = get_entry_relations(conn, str(journal_id))
+        related_ids = {r["from_node"] for r in relations} | {r["to_node"] for r in relations}
+        self.assertGreaterEqual(len(relations), len(entry_ids))
+
+    def test_journal_no_captures_writes_empty_no_entry(self) -> None:
+        conn = ensure_db()
+        with mock.patch.object(file_memory_journal, "_ollama_chat", return_value=None):
+            path, journal_id = file_memory_journal.write_journal(conn, _date(2001, 1, 1))
+        self.assertTrue(path.exists())
+        self.assertIsNone(journal_id)
+
+    def test_journal_survives_no_local_model(self) -> None:
+        conn = ensure_db()
+        self._seed_day(conn)
+        with mock.patch.object(file_memory_journal, "_ollama_chat", return_value=None):
+            path, journal_id = file_memory_journal.write_journal(conn, _date.today())
+        self.assertTrue(path.exists())
+        self.assertIsNotNone(journal_id)
+
+
+class TestChat(BaseDirTestCase):
+    def test_one_shot_chat_grounds_persists_and_learns(self) -> None:
+        conn = ensure_db()
+        remember_file(
+            conn, self.make_file("d2.txt"), "Diablo 2 render notes", "wine debugging",
+            "perslis", "", 4, "gaming", "",
+        )
+        replies = iter([
+            "You were debugging Diablo 2 rendering under Wine.",
+            '["User is working on running Diablo 2 on macOS"]',
+        ])
+        with mock.patch.object(
+            file_memory_chat, "_ollama_chat", side_effect=lambda *a, **k: next(replies)
+        ), mock.patch("sys.stdout", io.StringIO()) as stdout:
+            file_memory_chat.cmd_chat(argparse.Namespace(message=["what", "about", "diablo"]))
+
+        conv = file_memory_chat._conversation_path(_date.today())
+        self.assertTrue(conv.exists())
+        text = conv.read_text()
+        self.assertIn("what about diablo", text)
+        self.assertIn("debugging Diablo 2", text)
+        # Conversation remembered into the catalog.
+        row = conn.execute(
+            "SELECT COUNT(*) AS c FROM entries WHERE file_path=?", (str(conv),)
+        ).fetchone()
+        self.assertEqual(row["c"], 1)
+        # Learned fact became a context node.
+        node = conn.execute(
+            "SELECT COUNT(*) AS c FROM memory_nodes WHERE node_type='context' AND label LIKE '%Diablo 2%'"
+        ).fetchone()
+        self.assertEqual(node["c"], 1)
+        self.assertIn("learned about you", stdout.getvalue())
+
+    def test_chat_degrades_when_model_unavailable(self) -> None:
+        ensure_db()
+        with mock.patch.object(file_memory_chat, "_ollama_chat", return_value=None), \
+                mock.patch("sys.stdout", io.StringIO()) as stdout:
+            file_memory_chat.cmd_chat(argparse.Namespace(message=["hello"]))
+        self.assertIn("local model unavailable", stdout.getvalue())
+
+    def test_memory_context_injected_into_model_messages(self) -> None:
+        conn = ensure_db()
+        remember_file(conn, self.make_file("x.txt"), "tax documents 2026", "filing",
+                      "", "", 3, "taxes", "")
+        captured: list = []
+
+        def fake_chat(messages, **kwargs):
+            captured.append([m["content"] for m in messages])
+            return "ok"
+
+        with mock.patch.object(file_memory_chat, "_ollama_chat", side_effect=fake_chat):
+            messages = [{"role": "system", "content": "s"}]
+            file_memory_chat.chat_turn(conn, messages, "taxes")
+        self.assertTrue(any("tax documents 2026" in c for c in captured[0]))
+
+
 if __name__ == "__main__":
     unittest.main()
