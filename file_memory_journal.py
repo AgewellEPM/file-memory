@@ -35,7 +35,8 @@ def journal_path_for(day: date) -> Path:
 def collect_day_entries(conn, day: date) -> list:
     start = datetime.combine(day, datetime.min.time())
     end = start + timedelta(days=1)
-    return conn.execute(
+    base = str(_resolve_base_dir())
+    rows = conn.execute(
         """
         SELECT id, file_path, summary, why, linked_to, origin, importance, tags, saved_at
         FROM entries
@@ -44,6 +45,9 @@ def collect_day_entries(conn, day: date) -> list:
         """,
         (start.isoformat(), end.isoformat()),
     ).fetchall()
+    # The capsule reports the user's files; the memory system's own
+    # artifacts (previous journal versions, conversation logs) are meta.
+    return [r for r in rows if not str(r["file_path"]).startswith(base)]
 
 
 def _group_label(row) -> str:

@@ -454,6 +454,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
     private var detailView = NSView()
     private var detailText = NSTextView()
     private var detailPath: String?
+    private var detailReturnMode: Mode = .files
 
     // Chat
     private var chatView = NSView()
@@ -1289,6 +1290,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
     // MARK: detail drill-down
 
     func showDetail(_ path: String) {
+        if detailPath == nil { detailReturnMode = mode }
         detailPath = path
         pushState("detail:\(path)")
         titleLabel.stringValue = (path as NSString).lastPathComponent
@@ -1407,7 +1409,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
         return out
     }
 
-    @objc private func detailBack() { detailPath = nil; showMode(.files) }
+    @objc private func detailBack() { detailPath = nil; showMode(detailReturnMode) }
     @objc private func detailOpen() {
         guard let path = detailPath else { return }
         NSWorkspace.shared.open(URL(fileURLWithPath: path))
@@ -1754,7 +1756,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
 
     private func requestPlan(for path: String, label: String) {
         setStatus("mapping strategy for \(label)…", busy: true)
-        Backend.decode(["organize", "--path", path, "--plan"], FMPlan.self) { [weak self] plan, error in
+        Backend.decode(["organize", "--path", path, "--plan", "--no-recursive"], FMPlan.self) { [weak self] plan, error in
             guard let self = self else { return }
             guard let plan = plan else {
                 self.appendChat("⚠ couldn't plan: \(error ?? "unknown")\n\n", color: Neon.pink)
@@ -1785,7 +1787,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
         appendChat("approved ✓\n")
         setStatus("organizing — this can take a while…", busy: true)
         composer.isEnabled = false
-        Backend.runData(["organize", "--path", path, "--no-ai"]) { [weak self] data, error in
+        Backend.runData(["organize", "--path", path, "--no-ai", "--no-recursive"]) { [weak self] data, error in
             guard let self = self else { return }
             self.composer.isEnabled = true
             if let error = error {

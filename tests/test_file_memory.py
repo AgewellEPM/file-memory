@@ -1049,6 +1049,27 @@ class TestJournal(BaseDirTestCase):
         ).fetchone()
         self.assertEqual(first_claim["status"], "superseded")
 
+    def test_capsule_excludes_memory_systems_own_files(self) -> None:
+        conn = ensure_db()
+        self._seed_day(conn)
+        with mock.patch("file_memory_providers.complete_text", return_value=(None, None)):
+            path1, _ = file_memory_journal.write_journal(conn, _date.today())
+            # Second run: the first journal file is now itself an entry of
+            # today — it must NOT appear as a captured item.
+            path2, _ = file_memory_journal.write_journal(conn, _date.today())
+        text = path2.read_text()
+        self.assertNotIn("Daily journal", text.split("TIMELINE")[-1])
+        self.assertEqual(path1, path2)
+
+    def test_bar_cleanup_actions_are_top_level_only(self) -> None:
+        # Approving "clean my desktop" must never flatten files out of
+        # subfolders: plan and execute both pin --no-recursive.
+        source = (PROJECT_DIR / "bar" / "FileMemoryBar.swift").read_text()
+        self.assertEqual(
+            source.count('"--no-recursive"'), 2,
+            "both the plan call and the execute call must be top-level only",
+        )
+
     def test_journal_survives_no_local_model(self) -> None:
         conn = ensure_db()
         self._seed_day(conn)
