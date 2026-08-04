@@ -27,7 +27,12 @@ def collect_capture_input(
         why = input_text("Why did you save this?", default=args.why or "", allow_empty=True)
         linked_to = input_text("Linked to (project, task, person, etc.)", default=args.linked_to or "", allow_empty=True)
         origin = input_text("Origin (download source / URL / ref)", default=args.origin or "", allow_empty=True)
-        importance = input_int("Importance (1-5)", default=args.importance)
+        # watch leaves --importance unset (None); pressing Enter must yield a
+        # real default, not None.
+        importance = input_int(
+            "Importance (1-5)",
+            default=args.importance if args.importance is not None else 3,
+        )
         tags = format_tags(input_text("Tags (comma-separated)", default=args.tags or "", allow_empty=True))
         notes = input_text("Notes", default=args.notes or "", allow_empty=True)
     else:

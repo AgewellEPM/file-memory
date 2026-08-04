@@ -1045,18 +1045,98 @@ def remember_file(
     if not path.exists():
         raise FileNotFoundError(f"Path does not exist: {path}")
 
-    now = iso_now()
-    upsert_file_record(conn, path, indexed_at=now)
-    cur = conn.execute(
-        """
-        INSERT INTO entries(file_path, summary, why, linked_to, origin, importance, tags, notes, saved_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (str(path), summary, why, linked_to or "", origin or "", importance, tags, notes or "", now),
-    )
-    conn.commit()
+    # Interactive callers can hand us None when the user accepts an absent
+    # default; a NULL importance would crash the graph layer downstream.
+    if importance is None:
+        importance = 3
 
-    entry_id = int(cur.lastrowid)
+    now = iso_now()
+    # Entry + graph writes are one transaction: a failure mid-way (bad
+    # supersedes reference, crash in the graph layer) must not leave a
+    # committed entry row with no claim node behind.
+    try:
+        upsert_file_record(conn, path, indexed_at=now)
+        cur = conn.execute(
+            """
+            INSERT INTO entries(file_path, summary, why, linked_to, origin, importance, tags, notes, saved_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (str(path), summary, why, linked_to or "", origin or "", importance, tags, notes or "", now),
+        )
+
+        entry_id = int(cur.lastrowid)
+
+        file_node_id = _ensure_file_node(conn, path, now)
+        claim_node_id = _ensure_claim_node(
+            conn=conn,
+            entry_id=entry_id,
+            path=path,
+            summary=summary,
+            why=why,
+            linked_to=linked_to or "",
+            origin=origin or "",
+            tags=tags,
+            notes=notes or "",
+            importance=importance,
+            now=now,
+        )
+
+        add_relation(
+            conn,
+            claim_node_id,
+            file_node_id,
+            "about",
+            confidence=_coalesce_temp(float(importance)),
+            evidence="self-link",
+        )
+
+        link_node = _ensure_context_node(conn, linked_to or "", now)
+        if link_node is not None:
+            add_relation(
+                conn,
+                claim_node_id,
+                link_node,
+                "supports",
+                confidence=3.0,
+                evidence="linked_to-context",
+            )
+
+        origin_node = _ensure_context_node(conn, origin or "", now)
+        if origin_node is not None:
+            add_relation(
+                conn,
+                claim_node_id,
+                origin_node,
+                "related_to",
+                confidence=2.6,
+                evidence="origin-context",
+            )
+
+        if supersedes:
+            add_entry_relation(
+                conn,
+                str(entry_id),
+                supersedes,
+                "supersedes",
+                confidence=4.2,
+                evidence="superseded_by_new_claim",
+            )
+
+        if contradicts:
+            add_entry_relation(
+                conn,
+                str(entry_id),
+                contradicts,
+                "contradicts",
+                confidence=4.0,
+                evidence="contradiction_claimed",
+            )
+
+        touch_node(conn, claim_node_id, bump=0.4)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
     _write_metadata_sidecar(
         path,
@@ -1070,75 +1150,6 @@ def remember_file(
         notes=notes or "",
         saved_at=now,
     )
-
-    file_node_id = _ensure_file_node(conn, path, now)
-    claim_node_id = _ensure_claim_node(
-        conn=conn,
-        entry_id=entry_id,
-        path=path,
-        summary=summary,
-        why=why,
-        linked_to=linked_to or "",
-        origin=origin or "",
-        tags=tags,
-        notes=notes or "",
-        importance=importance,
-        now=now,
-    )
-
-    add_relation(
-        conn,
-        claim_node_id,
-        file_node_id,
-        "about",
-        confidence=_coalesce_temp(float(importance)),
-        evidence="self-link",
-    )
-
-    link_node = _ensure_context_node(conn, linked_to or "", now)
-    if link_node is not None:
-        add_relation(
-            conn,
-            claim_node_id,
-            link_node,
-            "supports",
-            confidence=3.0,
-            evidence="linked_to-context",
-        )
-
-    origin_node = _ensure_context_node(conn, origin or "", now)
-    if origin_node is not None:
-        add_relation(
-            conn,
-            claim_node_id,
-            origin_node,
-            "related_to",
-            confidence=2.6,
-            evidence="origin-context",
-        )
-
-    if supersedes:
-        add_entry_relation(
-            conn,
-            str(entry_id),
-            supersedes,
-            "supersedes",
-            confidence=4.2,
-            evidence="superseded_by_new_claim",
-        )
-
-    if contradicts:
-        add_entry_relation(
-            conn,
-            str(entry_id),
-            contradicts,
-            "contradicts",
-            confidence=4.0,
-            evidence="contradiction_claimed",
-        )
-
-    touch_node(conn, claim_node_id, bump=0.4)
-    conn.commit()
     return entry_id
 
 

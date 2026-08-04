@@ -174,70 +174,80 @@ def cmd_watch(args: argparse.Namespace) -> None:
             )
 
             for path in new_files:
-                print(f"\nDetected new file: {path.name}")
-                has_entry = conn.execute(
-                    "SELECT 1 FROM entries WHERE file_path = ? LIMIT 1",
-                    (str(path),),
-                ).fetchone()
-                if has_entry is not None:
-                    print("  already remembered; skipping")
-                    continue
-
-                if args.auto_capture:
-                    if args.ai:
-                        metadata = infer_file_metadata(
-                            path,
-                            origin_hint=_default_watch_origin(path, roots) or str(path.parent),
-                            model=args.ai_model,
-                            use_gemini=True,
-                        )
-                        summary = args.summary.strip() or metadata.summary
-                        why = args.why.strip() or metadata.why
-                        linked_to = args.linked_to.strip() or metadata.linked_to
-                        origin = args.origin.strip() or metadata.origin
-                        importance = metadata.importance if args.importance is None else args.importance
-                        tags = format_tags(args.tags) or metadata.tags
-                        notes = args.notes
-                    else:
-                        interactive = False
-                else:
-                    if not sys.stdin.isatty():
-                        print("  non-interactive mode: pass --auto-capture to capture with current flags")
-                        continue
-                    confirm = input(f"Capture metadata for {path.name}? [y/N]: ").strip().lower()
-                    if confirm not in {"y", "yes"}:
-                        continue
-                    interactive = True
-
-                if not args.auto_capture or not args.ai:
-                    summary, why, linked_to, origin, importance, tags, notes = collect_capture_input(
-                        path,
-                        args,
-                        interactive=interactive,
-                    )
-                if not origin:
-                    origin = _default_watch_origin(path, roots) or str(path.parent)
-
-                remember_file(
-                    conn=conn,
-                    path=path,
-                    summary=summary,
-                    why=why,
-                    linked_to=linked_to,
-                    origin=origin,
-                    importance=importance,
-                    tags=tags,
-                    notes=notes,
-                    supersedes=None,
-                    contradicts=None,
-                )
-                print(f"Captured memory entry for {path}")
+                _watch_capture_one(conn, path, args, roots)
 
             if args.once:
                 return
             time.sleep(args.interval)
     except KeyboardInterrupt:
         print("\nStopped.")
+
+
+def _watch_capture_one(conn, path: Path, args: argparse.Namespace, roots: list) -> None:
+    """Capture one discovered file. Never raises: a vanished file or a bad
+    AI response must skip this file, not kill a watcher that has been
+    running for weeks. (KeyboardInterrupt still propagates.)"""
+    try:
+        print(f"\nDetected new file: {path.name}")
+        has_entry = conn.execute(
+            "SELECT 1 FROM entries WHERE file_path = ? LIMIT 1",
+            (str(path),),
+        ).fetchone()
+        if has_entry is not None:
+            print("  already remembered; skipping")
+            return
+
+        if args.auto_capture:
+            if args.ai:
+                metadata = infer_file_metadata(
+                    path,
+                    origin_hint=_default_watch_origin(path, roots) or str(path.parent),
+                    model=args.ai_model,
+                    use_gemini=True,
+                )
+                summary = args.summary.strip() or metadata.summary
+                why = args.why.strip() or metadata.why
+                linked_to = args.linked_to.strip() or metadata.linked_to
+                origin = args.origin.strip() or metadata.origin
+                importance = metadata.importance if args.importance is None else args.importance
+                tags = format_tags(args.tags) or metadata.tags
+                notes = args.notes
+            else:
+                interactive = False
+        else:
+            if not sys.stdin.isatty():
+                print("  non-interactive mode: pass --auto-capture to capture with current flags")
+                return
+            confirm = input(f"Capture metadata for {path.name}? [y/N]: ").strip().lower()
+            if confirm not in {"y", "yes"}:
+                return
+            interactive = True
+
+        if not args.auto_capture or not args.ai:
+            summary, why, linked_to, origin, importance, tags, notes = collect_capture_input(
+                path,
+                args,
+                interactive=interactive,
+            )
+        if not origin:
+            origin = _default_watch_origin(path, roots) or str(path.parent)
+
+        remember_file(
+            conn=conn,
+            path=path,
+            summary=summary,
+            why=why,
+            linked_to=linked_to,
+            origin=origin,
+            importance=importance,
+            tags=tags,
+            notes=notes,
+            supersedes=None,
+            contradicts=None,
+        )
+        print(f"Captured memory entry for {path}")
+    except Exception as err:
+        print(f"  skipped {path.name}: {type(err).__name__}: {err}", file=sys.stderr)
 
 
 def cmd_organize(args: argparse.Namespace) -> None:
