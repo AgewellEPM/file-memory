@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from file_memory_agent import cmd_agent
+from file_memory_agent import cmd_agent, cmd_launcher
 from file_memory_ai import _sanitize_category, format_tags, infer_file_metadata
 from file_memory_config import (
     DEFAULT_INDEX_ROOTS,
@@ -34,6 +34,7 @@ from file_memory_ops import (
     collect_capture_input,
     discover_new_files,
     index_paths,
+    warn_unreadable_roots,
 )
 from file_memory_search import (
     _gemini_ask_summary,
@@ -150,6 +151,13 @@ def cmd_watch(args: argparse.Namespace) -> None:
     print("Watching paths:")
     for raw_root in roots:
         print(f"  - {raw_root}")
+    unreadable = warn_unreadable_roots(roots)
+    if unreadable and len(unreadable) == len(roots):
+        print(
+            "[file_memory] WARNING: NO watched root is readable — watching will "
+            "capture nothing until access is granted.",
+            file=sys.stderr,
+        )
     print(
         f"Recursive: {'yes' if args.recursive else 'no'} | include_hidden: {'yes' if args.include_hidden else 'no'} | "
         f"min_age: {args.min_age}"
@@ -836,6 +844,16 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_agent.add_argument("--interval", type=float, default=15.0, help="Poll interval seconds.")
     p_agent.add_argument("--min-age", type=float, default=10.0, help="Min file age before capture.")
     p_agent.set_defaults(func=cmd_agent)
+
+    p_launcher = subparsers.add_parser(
+        "launcher", help="Generate double-click .command launchers with this checkout's path baked in."
+    )
+    p_launcher.add_argument(
+        "kind", nargs="*",
+        help="Which launchers to generate: mcp, repl, ui (default: all).",
+    )
+    p_launcher.add_argument("--dest", default="~/Desktop", help="Destination directory (default ~/Desktop).")
+    p_launcher.set_defaults(func=cmd_launcher)
 
     p_mcp = subparsers.add_parser("mcp", help="Run File Memory as an MCP stdio server.")
     # README documents `file_memory.py mcp --base-dir <path>` (flag AFTER the

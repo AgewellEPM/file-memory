@@ -490,10 +490,10 @@ class TestMcpProtocol(BaseDirTestCase):
             parser.parse_args(["--base-dir", "/tmp/y", "mcp"]).base_dir, "/tmp/y"
         )
 
-    def test_launchers_run_in_place_and_survive_being_copied(self) -> None:
-        # Codex P2 + README copy-to-Desktop: launchers must locate the
-        # project relative to themselves (portable checkout) AND fall back
-        # to the canonical dir when copied away from it.
+    def test_repo_launchers_are_portable_no_user_paths(self) -> None:
+        # Codex P2 (both rounds): repo launchers self-locate and carry NO
+        # user-specific paths; Desktop copies are GENERATED with the path
+        # baked in by `launcher` instead of being cp'd.
         for name in [
             "launch_file_memory_mcp.command",
             "launch_file_memory_repl.command",
@@ -502,11 +502,37 @@ class TestMcpProtocol(BaseDirTestCase):
             with self.subTest(launcher=name):
                 source = (PROJECT_DIR / name).read_text()
                 self.assertIn('dirname "$0"', source, "must run in place from any checkout")
-                self.assertIn(
-                    'here="/Users/lukekist/file_memory"',
-                    source,
-                    "must fall back when the copied launcher loses the project dir",
-                )
+                self.assertNotIn("/Users/", source, "repo launchers must be user-agnostic")
+
+    def test_generated_launcher_bakes_project_dir(self) -> None:
+        from file_memory_agent import LAUNCHER_SPECS, generate_launcher
+
+        for kind in LAUNCHER_SPECS:
+            with self.subTest(kind=kind):
+                text = generate_launcher(kind)
+                self.assertIn(f"cd {PROJECT_DIR}", text)
+                self.assertNotIn('dirname "$0"', text)
+
+    def test_cmd_launcher_writes_executable_files(self) -> None:
+        from file_memory_agent import cmd_launcher
+
+        dest = self.tmp / "launchers"
+        dest.mkdir()
+        with mock.patch("sys.stdout", io.StringIO()):
+            cmd_launcher(argparse.Namespace(kind=[], dest=str(dest)))
+        written = sorted(p.name for p in dest.iterdir())
+        self.assertEqual(
+            written,
+            ["FileMemory-MCP.command", "FileMemory-REPL.command", "FileMemory-Search.command"],
+        )
+        for p in dest.iterdir():
+            self.assertTrue(os.access(p, os.X_OK), f"{p.name} must be executable")
+
+    def test_cmd_launcher_rejects_unknown_kind(self) -> None:
+        from file_memory_agent import cmd_launcher
+
+        with self.assertRaises(ValueError):
+            cmd_launcher(argparse.Namespace(kind=["bogus"], dest=str(self.tmp)))
 
     def test_mcp_module_never_prints_to_stdout(self) -> None:
         source = (PROJECT_DIR / "file_memory_mcp.py").read_text()
@@ -542,7 +568,9 @@ class TestAgentPlist(BaseDirTestCase):
         self.assertIn("/Users/x/Desktop", argv)
         # Privacy default: no Gemini unless explicitly requested.
         self.assertNotIn("--ai", argv)
-        self.assertNotIn("EnvironmentVariables", parsed)
+        # launchd logs are pipes: unbuffered output is mandatory for a daemon.
+        self.assertEqual(parsed["EnvironmentVariables"]["PYTHONUNBUFFERED"], "1")
+        self.assertNotIn("FILE_MEMORY_BASE_DIR", parsed["EnvironmentVariables"])
 
     def test_plist_ai_and_base_dir_opt_ins(self) -> None:
         plist = build_agent_plist(
@@ -699,6 +727,48 @@ class TestFinderTags(BaseDirTestCase):
         # Nonexistent file: xattr fails; capture must not care.
         self.assertFalse(
             publish_finder_tags(Path("/nonexistent/nope.txt"), "banking")
+        )
+
+
+# ---------------------------------------------------------------------------
+# TCC observability — unreadable watch roots must be loud, never silent
+# ---------------------------------------------------------------------------
+
+from file_memory_ops import warn_unreadable_roots  # noqa: E402
+
+
+class TestUnreadableRootsAreLoud(BaseDirTestCase):
+    def test_unreadable_root_is_reported_with_remediation(self) -> None:
+        locked = self.tmp / "locked"
+        locked.mkdir()
+        os.chmod(locked, 0o000)
+        try:
+            stderr = io.StringIO()
+            with mock.patch("sys.stderr", stderr):
+                unreadable = warn_unreadable_roots([str(locked)])
+            self.assertEqual(unreadable, [str(locked)])
+            self.assertIn("denied access", stderr.getvalue())
+            self.assertIn("Full Disk Access", stderr.getvalue())
+        finally:
+            os.chmod(locked, 0o755)
+
+    def test_readable_root_stays_quiet(self) -> None:
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", stderr):
+            unreadable = warn_unreadable_roots([str(self.tmp)])
+        self.assertEqual(unreadable, [])
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_all_walks_surface_errors(self) -> None:
+        # Per-site pin: every os.walk in ops must carry the onerror handler.
+        source = (PROJECT_DIR / "file_memory_ops.py").read_text()
+        walks = source.count("os.walk(")
+        with_handler = source.count("onerror=_walk_error")
+        self.assertEqual(
+            walks,
+            with_handler,
+            f"{walks} os.walk call(s) but only {with_handler} pass onerror=_walk_error — "
+            "a silent walk hides TCC denials",
         )
 
 

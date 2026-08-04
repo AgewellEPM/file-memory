@@ -55,6 +55,47 @@ def collect_capture_input(
     )
 
 
+_warned_unreadable: set[str] = set()
+
+
+def _walk_error(err: OSError) -> None:
+    """os.walk swallows errors by default — on macOS that silently hides
+    TCC denials (launchd-spawned python has no Desktop/Downloads grant),
+    leaving a watcher that reads nothing and says nothing. Warn once per
+    path so the logs tell the truth without spamming every poll."""
+    target = getattr(err, "filename", None) or "?"
+    if target in _warned_unreadable:
+        return
+    _warned_unreadable.add(target)
+    print(f"[file_memory] cannot read {target}: {err}", file=sys.stderr)
+
+
+def warn_unreadable_roots(roots: Iterable[str]) -> list[str]:
+    """Probe each root for readability; returns the unreadable ones and
+    prints remediation for the macOS TCC case."""
+    unreadable: list[str] = []
+    for raw_root in roots:
+        try:
+            with os.scandir(str(raw_root)) as it:
+                next(it, None)
+        except PermissionError as err:
+            unreadable.append(str(raw_root))
+            print(
+                f"[file_memory] ERROR: macOS denied access to {raw_root} ({err}). "
+                "Nothing in this folder can be watched or indexed.",
+                file=sys.stderr,
+            )
+            print(
+                "  Fix: System Settings > Privacy & Security > Full Disk Access "
+                "-> add /usr/bin/python3, then restart the agent: "
+                "launchctl kickstart -k gui/$UID/com.filememory.watch",
+                file=sys.stderr,
+            )
+        except OSError:
+            pass
+    return unreadable
+
+
 def index_paths(conn, roots: Iterable[str], include_hidden: bool, max_depth: Optional[int], dry_run: bool) -> int:
     from file_memory_storage import upsert_file_record
 
@@ -70,7 +111,7 @@ def index_paths(conn, roots: Iterable[str], include_hidden: bool, max_depth: Opt
             print(f"Skipping missing/non-dir root: {root}", file=sys.stderr)
             continue
 
-        for current_root, dirs, files in os.walk(root, followlinks=False):
+        for current_root, dirs, files in os.walk(root, followlinks=False, onerror=_walk_error):
             depth = len(Path(current_root).relative_to(root).parts)
             if max_depth is not None and depth > max_depth:
                 dirs[:] = []
@@ -126,7 +167,7 @@ def discover_new_files(
             continue
 
         if recursive:
-            for current_root, dirs, files in os.walk(directory, followlinks=False):
+            for current_root, dirs, files in os.walk(directory, followlinks=False, onerror=_walk_error):
                 root_path = Path(current_root)
                 try:
                     depth = len(root_path.relative_to(directory).parts)
@@ -216,7 +257,7 @@ def _walk_sort_paths(
             continue
 
         if recursive:
-            for current_root, dirs, files in os.walk(root, followlinks=False):
+            for current_root, dirs, files in os.walk(root, followlinks=False, onerror=_walk_error):
                 root_path = Path(current_root)
                 try:
                     depth = len(root_path.relative_to(root).parts)

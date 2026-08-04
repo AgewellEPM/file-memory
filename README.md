@@ -211,10 +211,10 @@ You can also launch MCP via the existing CLI entrypoint:
 python3 file_memory.py mcp --base-dir /path/to/metadata/root
 ```
 
-Quick one-click launcher:
+Quick one-click launcher (generated with this checkout's path baked in):
 
 ```bash
-cp /Users/lukekist/file_memory/launch_file_memory_mcp.command ~/Desktop/FileMemory-MCP.command
+python3 file_memory.py launcher mcp --dest ~/Desktop
 ```
 
 For an MCP host config, add a server entry similar to:
@@ -319,10 +319,10 @@ In REPL mode, it asks where metadata should be stored, then keeps you inside one
 - `search`, `ask`, `remember`, `capture`, `relate`, `relations`, `view`, `status`, `watch`, `organize`, `ui`
 - `help` (command help), `exit`
 
-Tip: if you want a double-click launcher:
+Tip: if you want a double-click launcher (generated, path baked in):
 
 ```bash
-cp /Users/lukekist/file_memory/launch_file_memory_repl.command ~/Desktop/FileMemory-REPL.command
+python3 file_memory.py launcher repl --dest ~/Desktop
 ```
 
 ### Always-on capture (LaunchAgent)
@@ -368,10 +368,10 @@ python3 file_memory.py ui
 - Type text and click **Search** to filter.
 - Double-click any row to open that file in Finder.
 
-If you want it clickable from Finder/Dock:
+If you want it clickable from Finder/Dock (generated, path baked in):
 
 ```bash
-cp /Users/lukekist/file_memory/launch_file_memory_ui.command ~/Desktop/FileMemory-Search.command
+python3 file_memory.py launcher ui --dest ~/Desktop
 ```
 
 Drag `FileMemory-Search.command` to your Dock or keep it on Desktop for one-click launch.
