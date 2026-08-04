@@ -1338,5 +1338,99 @@ class TestUniversalProviders(BaseDirTestCase):
         call.assert_not_called()
 
 
+# ---------------------------------------------------------------------------
+# Activity tracker — sessions, doc linking, hours, capsule TIME
+# ---------------------------------------------------------------------------
+
+import file_memory_tracker as tracker  # noqa: E402
+from datetime import datetime as _dt, timedelta as _td  # noqa: E402
+
+
+class TestActivityTracker(BaseDirTestCase):
+    def test_coalescer_builds_sessions_and_respects_idle(self) -> None:
+        c = tracker.Coalescer(interval=15, idle_limit=150)
+        t0 = _dt(2026, 8, 4, 10, 0, 0)
+        # 3 samples in Word, then idle, then 2 samples in Xcode
+        for i in range(3):
+            c.feed(tracker.Sample(t0 + _td(seconds=15 * i), "Word", "case.docx — Word", 0))
+        c.feed(tracker.Sample(t0 + _td(seconds=45), "Word", "case.docx — Word", 999))  # idle
+        for i in range(2):
+            c.feed(tracker.Sample(t0 + _td(seconds=60 + 15 * i), "Xcode", "main.swift", 0))
+        c.flush()
+        sessions = c.drain()
+        self.assertEqual(len(sessions), 2)
+        self.assertEqual(sessions[0]["app"], "Word")
+        self.assertEqual(sessions[0]["seconds"], 45)
+        self.assertEqual(sessions[1]["app"], "Xcode")
+        self.assertEqual(sessions[1]["seconds"], 30)
+
+    def test_title_change_splits_sessions(self) -> None:
+        c = tracker.Coalescer(interval=15)
+        t0 = _dt(2026, 8, 4, 10, 0, 0)
+        c.feed(tracker.Sample(t0, "Word", "brief-A.docx", 0))
+        c.feed(tracker.Sample(t0 + _td(seconds=15), "Word", "brief-B.docx", 0))
+        c.flush()
+        self.assertEqual(len(c.drain()), 2)
+
+    def test_doc_matching_links_title_to_remembered_file(self) -> None:
+        conn = ensure_db()
+        path = self.make_file("smith-v-jones-brief.pdf").resolve()
+        remember_file(conn, path, "case brief", "w", "smith-case", "", 4, "", "")
+        matched = tracker.match_doc_path(conn, "smith-v-jones-brief.pdf — Preview")
+        self.assertEqual(matched, str(path))
+        self.assertIsNone(tracker.match_doc_path(conn, "Untitled — TextEdit"))
+
+    def test_store_and_rollup_hours_per_project(self) -> None:
+        conn = ensure_db()
+        path = self.make_file("smith-v-jones-brief.pdf").resolve()
+        remember_file(conn, path, "case brief", "w", "smith-case", "", 4, "", "")
+        t0 = _dt.now().replace(hour=9, minute=0, second=0, microsecond=0)
+        tracker.store_sessions(conn, [
+            {"app": "Preview", "title": "smith-v-jones-brief.pdf — Preview",
+             "started": t0, "ended": t0 + _td(hours=2), "seconds": 7200},
+            {"app": "Safari", "title": None,
+             "started": t0 + _td(hours=2), "ended": t0 + _td(hours=2, minutes=30),
+             "seconds": 1800},
+        ])
+        rollup = tracker.collect_time(conn, _date.today())
+        self.assertEqual(rollup["total_seconds"], 9000)
+        self.assertEqual(rollup["projects"][0], (str("smith-case"), 7200))
+        self.assertEqual(rollup["files"][0][1], 7200)
+        self.assertEqual(dict(rollup["apps"])["Safari"], 1800)
+
+    def test_blip_sessions_are_dropped(self) -> None:
+        conn = ensure_db()
+        t0 = _dt.now()
+        stored = tracker.store_sessions(conn, [
+            {"app": "Finder", "title": None, "started": t0, "ended": t0, "seconds": 5},
+        ])
+        self.assertEqual(stored, 0)
+
+    def test_capsule_gains_time_section(self) -> None:
+        conn = ensure_db()
+        path = self.make_file("smith-v-jones-brief.pdf").resolve()
+        remember_file(conn, path, "case brief", "w", "smith-case", "", 4, "", "")
+        t0 = _dt.now().replace(hour=9, minute=0, second=0, microsecond=0)
+        tracker.store_sessions(conn, [
+            {"app": "Preview", "title": "smith-v-jones-brief.pdf — Preview",
+             "started": t0, "ended": t0 + _td(hours=1), "seconds": 3600},
+        ])
+        with mock.patch("file_memory_providers.complete_text", return_value=(None, None)):
+            journal_path, _ = file_memory_journal.write_journal(conn, _date.today())
+        text = journal_path.read_text()
+        self.assertIn("TIME (tracked)", text)
+        self.assertIn("1h 00m", text)
+        self.assertIn("smith-case", text)
+
+    def test_tracker_plist_shape(self) -> None:
+        import plistlib as _plistlib
+
+        plist = tracker._tracker_plist()
+        parsed = _plistlib.loads(_plistlib.dumps(plist))
+        self.assertEqual(parsed["Label"], tracker.TRACKER_AGENT_LABEL)
+        self.assertTrue(parsed["KeepAlive"])
+        self.assertIn("track", parsed["ProgramArguments"])
+
+
 if __name__ == "__main__":
     unittest.main()

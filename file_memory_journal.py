@@ -165,6 +165,18 @@ def compose_markdown(day: date, rows: list, capsule: dict, learned: list, conver
             parts.append(f"![capture]({row['file_path']})")
         parts.append("")
 
+    time_rollup = capsule.get("_time") or {}
+    if time_rollup.get("total_seconds"):
+        from file_memory_tracker import _fmt_hours
+
+        parts.append("## \u23F1 TIME (tracked)")
+        parts.append(f"Active: {_fmt_hours(time_rollup['total_seconds'])}")
+        for project, secs in time_rollup.get("projects", [])[:6]:
+            parts.append(f"- {_fmt_hours(secs)} \u2014 {project}")
+        for file_path, secs in time_rollup.get("files", [])[:6]:
+            parts.append(f"- {_fmt_hours(secs)} \u2014 {Path(file_path).name}")
+        parts.append("")
+
     if git_activity:
         parts.append("## \U0001F528 BUILT (git)")
         for repo in git_activity:
@@ -239,6 +251,9 @@ def write_journal(conn, day: date, *, use_ai: bool = True) -> tuple[Path, Option
     rows = collect_day_entries(conn, day)
     learned = _collect_learned(conn, day)
     git_activity = collect_git_activity(day)
+    from file_memory_tracker import collect_time
+
+    time_rollup = collect_time(conn, day)
     conversations = conn.execute(
         """
         SELECT COUNT(DISTINCT file_path) AS c FROM entries
@@ -247,6 +262,7 @@ def write_journal(conn, day: date, *, use_ai: bool = True) -> tuple[Path, Option
         (day.isoformat(),),
     ).fetchone()["c"]
     capsule = _capsule_ai(day, rows, learned, git_activity) if (use_ai and (rows or git_activity)) else {}
+    capsule["_time"] = time_rollup
 
     path = journal_path_for(day)
     path.parent.mkdir(parents=True, exist_ok=True)

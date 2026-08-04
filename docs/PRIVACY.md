@@ -31,6 +31,14 @@ terms, because a tool like this deserves scrutiny.
   tags Finder itself uses), so Spotlight can find them. Opt out with
   `--no-finder-tags`.
 
+## Activity tracking (opt-in via `track --install`)
+
+The tracker records which app was frontmost, the window title (only if you
+grant Accessibility), the matched document, and durations — locally, in
+the same SQLite catalog. This powers hours-per-project and the Day
+Capsule's TIME section. It never transmits anything; disarm any time with
+`track --uninstall`.
+
 ## Telemetry
 
 None. No analytics, no crash reporting, no update pings, no phone-home of

@@ -185,6 +185,32 @@ def _check_agent(report: _Report) -> None:
             report.warn(f"agent log has {len(errors)} ERROR line(s)", errors[-1][:110])
 
 
+def _check_tracker(report: _Report) -> None:
+    from file_memory_tracker import TRACKER_AGENT_LABEL
+
+    plist = Path.home() / "Library" / "LaunchAgents" / f"{TRACKER_AGENT_LABEL}.plist"
+    if not plist.exists():
+        report.warn("activity tracker not armed", "run: file_memory.py track --install")
+        return
+    from file_memory_storage import ensure_db
+
+    conn = ensure_db()
+    row = conn.execute(
+        "SELECT COUNT(*) AS c, MAX(ended_at) AS last, "
+        "SUM(CASE WHEN window_title IS NOT NULL THEN 1 ELSE 0 END) AS titled "
+        "FROM activity_sessions"
+    ).fetchone()
+    if row["c"] == 0:
+        report.warn("tracker armed but no sessions yet")
+    elif (row["titled"] or 0) == 0:
+        report.warn(
+            f"tracker: {row['c']} sessions (app-level only)",
+            "grant Accessibility to python3 for per-document hours",
+        )
+    else:
+        report.ok(f"tracker: {row['c']} sessions, last {row['last']}")
+
+
 def _check_bar(report: _Report) -> None:
     if shutil.which("swiftc"):
         report.ok("swiftc available (menu bar app buildable)")
@@ -201,6 +227,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     _check_folder_access(report)
     _check_spotlight(report)
     _check_agent(report)
+    _check_tracker(report)
     _check_bar(report)
 
     print()

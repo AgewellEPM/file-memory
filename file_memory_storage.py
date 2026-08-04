@@ -241,6 +241,18 @@ def ensure_db() -> sqlite3.Connection:
             FOREIGN KEY(entry_id) REFERENCES entries(id) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS activity_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            app TEXT NOT NULL,
+            window_title TEXT,
+            doc_path TEXT,
+            started_at TEXT NOT NULL,
+            ended_at TEXT NOT NULL,
+            seconds INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_activity_started ON activity_sessions(started_at);
+        CREATE INDEX IF NOT EXISTS idx_activity_doc ON activity_sessions(doc_path);
+
         CREATE TABLE IF NOT EXISTS memory_relations (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             from_node INTEGER NOT NULL,

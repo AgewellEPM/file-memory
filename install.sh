@@ -62,6 +62,9 @@ else
   say "Installing the capture agent (watches ~/Desktop and ~/Downloads)"
   /usr/bin/python3 file_memory.py agent install --ai
 
+  say "Arming the activity tracker (silent, local-only time per project/file)"
+  /usr/bin/python3 file_memory.py track --install
+
   say "Building and launching the menu bar app"
   /usr/bin/python3 file_memory.py bar
 fi

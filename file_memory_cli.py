@@ -16,6 +16,7 @@ from file_memory_config import FILE_MEMORY_VERSION
 from file_memory_doctor import cmd_doctor
 from file_memory_journal import cmd_journal
 from file_memory_providers import PROVIDER_ORDER, cmd_models
+from file_memory_tracker import cmd_hours, cmd_track
 from file_memory_ai import _sanitize_category, format_tags, infer_file_metadata
 from file_memory_config import (
     DEFAULT_INDEX_ROOTS,
@@ -486,6 +487,10 @@ def cmd_stats(args: argparse.Namespace) -> None:
         ),
         "today_learned": one(
             "SELECT COUNT(*) FROM memory_nodes WHERE node_type='context' AND date(created_at)=?",
+            today,
+        ),
+        "today_active_seconds": one(
+            "SELECT COALESCE(SUM(seconds),0) FROM activity_sessions WHERE date(started_at)=?",
             today,
         ),
         "storage_bytes": storage_bytes,
@@ -1143,6 +1148,18 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_graph = subparsers.add_parser("graph", help="Memory graph nodes+edges (for the visual canvas).")
     p_graph.add_argument("--json", action="store_true")
     p_graph.set_defaults(func=cmd_graph)
+
+    p_track = subparsers.add_parser(
+        "track", help="Silent activity tracker (apps, documents, hours — all local)."
+    )
+    p_track.add_argument("--install", action="store_true", help="Arm the always-on tracker LaunchAgent.")
+    p_track.add_argument("--uninstall", action="store_true", help="Disarm and remove the tracker.")
+    p_track.set_defaults(func=cmd_track)
+
+    p_hours = subparsers.add_parser("hours", help="Tracked time rollups: per project, app, file.")
+    p_hours.add_argument("--date", default=None, help="Day (YYYY-MM-DD, default today).")
+    p_hours.add_argument("--json", action="store_true")
+    p_hours.set_defaults(func=cmd_hours)
 
     p_bar = subparsers.add_parser(
         "bar", help="Build (if needed) and launch the FileMemoryBar menu bar app."

@@ -513,11 +513,11 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
         mainColumn.orientation = .vertical
         mainColumn.alignment = .leading
         mainColumn.spacing = 8
-        mainColumn.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 10, right: 14)
+        mainColumn.edgeInsets = NSEdgeInsets(top: 30, left: 14, bottom: 10, right: 16)
         for sub in [toolbar, scopeRow, contentContainer, statusRow] {
             sub.widthAnchor.constraint(equalTo: mainColumn.widthAnchor, constant: -26).isActive = true
         }
-        contentContainer.heightAnchor.constraint(equalToConstant: 470).isActive = true
+        contentContainer.heightAnchor.constraint(equalToConstant: 540).isActive = true
 
         let sidebar = buildSidebar()
 
@@ -539,8 +539,10 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
             sidebar.heightAnchor.constraint(equalTo: split.heightAnchor),
         ])
 
-        container.wantsLayer = true
-        container.layer?.backgroundColor = Neon.bg.cgColor
+        // Only the main column carries the black stage; the sidebar's
+        // vibrant material frosts against the desktop for the native look.
+        mainColumn.wantsLayer = true
+        mainColumn.layer?.backgroundColor = Neon.bg.cgColor
         Neon.glow(searchField, Neon.cyan, radius: 7, opacity: 0.35)
 
         view = container
@@ -602,20 +604,33 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
     private func buildSidebar() -> NSView {
         sidebarStack.orientation = .vertical
         sidebarStack.alignment = .leading
-        sidebarStack.spacing = 4
-        sidebarStack.edgeInsets = NSEdgeInsets(top: 16, left: 14, bottom: 12, right: 10)
+        sidebarStack.spacing = 5
+        sidebarStack.edgeInsets = NSEdgeInsets(top: 38, left: 12, bottom: 12, right: 8)
         sidebarStack.translatesAutoresizingMaskIntoConstraints = false
 
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
-        scroll.drawsBackground = true
-        scroll.backgroundColor = Neon.panel
+        scroll.drawsBackground = false
         scroll.documentView = sidebarStack
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.widthAnchor.constraint(equalToConstant: 185).isActive = true
         sidebarStack.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
+
+        // The real macOS sidebar look: vibrant material, not a flat fill.
+        let effect = NSVisualEffectView()
+        effect.material = .sidebar
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        effect.translatesAutoresizingMaskIntoConstraints = false
+        effect.addSubview(scroll)
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: effect.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
+            effect.widthAnchor.constraint(equalToConstant: 190),
+        ])
         rebuildSidebar(stats: nil)
-        return scroll
+        return effect
     }
 
     private func rebuildSidebar(stats: FMStats?) {
@@ -971,17 +986,9 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
     }
 
     private func buildFilesView() {
-        let viewButton = toolbarButton(symbol: "rectangle.split.3x1", tip: "View", action: #selector(toggleViewDensity))
-        let groupButton = toolbarButton(symbol: "square.grid.3x1.below.line.grid.1x2", tip: "Group", action: #selector(showGroupMenu(_:)))
-        let shareButton = toolbarButton(symbol: "square.and.arrow.up", tip: "Share", action: #selector(shareSelection(_:)))
-        let tagButton = toolbarButton(symbol: "tag", tip: "Edit Tags", action: #selector(editTags(_:)))
-        let actionButton = toolbarButton(symbol: "ellipsis.circle", tip: "Action", action: #selector(showActionMenu(_:)))
-        toolbarButtons = [viewButton, groupButton, shareButton, tagButton, actionButton]
-
-        let toolbar = NSStackView(views: toolbarButtons + [NSView()])
-        toolbar.orientation = .horizontal
-        toolbar.spacing = 14
-
+        // The toolbar (View/Group/Share/Edit Tags/Action) lives ONCE in the
+        // top toolbar row (buildToolbar) — Finder-style. This view is just
+        // the results list; no second toolbar.
         filesStack.orientation = .vertical
         filesStack.alignment = .leading
         filesStack.spacing = 3
@@ -992,15 +999,8 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
         scroll.documentView = filesStack
         scroll.translatesAutoresizingMaskIntoConstraints = false
         filesStack.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
-
-        let wrapper = NSStackView(views: [toolbar, scroll])
-        wrapper.orientation = .vertical
-        wrapper.alignment = .leading
-        wrapper.spacing = 8
-        toolbar.widthAnchor.constraint(equalTo: wrapper.widthAnchor).isActive = true
-        scroll.widthAnchor.constraint(equalTo: wrapper.widthAnchor).isActive = true
-        filesView = wrapper
-        pinToContainer(wrapper)
+        filesView = scroll
+        pinToContainer(scroll)
     }
 
     private func select(_ row: ResultRow?) {
@@ -1579,9 +1579,12 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
         let transcriptScroll = NSTextView.scrollableTextView()
         transcript = transcriptScroll.documentView as! NSTextView
         transcript.isEditable = false
-        transcript.textContainerInset = NSSize(width: 10, height: 10)
+        transcript.textContainerInset = NSSize(width: 12, height: 12)
         transcript.backgroundColor = Neon.panel
         transcript.textColor = Neon.text
+        transcript.font = .systemFont(ofSize: 13)
+        transcriptScroll.translatesAutoresizingMaskIntoConstraints = false
+        transcriptScroll.heightAnchor.constraint(equalToConstant: 360).isActive = true
 
         sessionPopup.target = self
         sessionPopup.action = #selector(sessionChanged)
@@ -1648,7 +1651,11 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
         split.orientation = .horizontal
         split.alignment = .top
         split.spacing = 10
-        column.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        split.translatesAutoresizingMaskIntoConstraints = false
+        // The transcript column must FILL the space the rail doesn't — without
+        // this it collapsed to intrinsic width (the sliver in the screenshot).
+        column.translatesAutoresizingMaskIntoConstraints = false
+        column.widthAnchor.constraint(equalTo: split.widthAnchor, constant: -195).isActive = true
         chatView = split
         pinToContainer(split)
     }
