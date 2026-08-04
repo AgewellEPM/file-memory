@@ -55,13 +55,16 @@ if command -v ollama >/dev/null 2>&1; then
   fi
 fi
 
-# 4. Always-on capture agent (local AI provider; macOS will ask for folder access)
-say "Installing the capture agent (watches ~/Desktop and ~/Downloads)"
-/usr/bin/python3 file_memory.py agent install --ai
+# 4+5. Services (skippable for CI/testing: FILE_MEMORY_INSTALL_SKIP_SERVICES=1)
+if [ "${FILE_MEMORY_INSTALL_SKIP_SERVICES:-0}" = "1" ]; then
+  warn "Skipping agent + menu bar install (FILE_MEMORY_INSTALL_SKIP_SERVICES=1)"
+else
+  say "Installing the capture agent (watches ~/Desktop and ~/Downloads)"
+  /usr/bin/python3 file_memory.py agent install --ai
 
-# 5. Menu bar app
-say "Building and launching the menu bar app"
-/usr/bin/python3 file_memory.py bar
+  say "Building and launching the menu bar app"
+  /usr/bin/python3 file_memory.py bar
+fi
 
 # 6. Health report
 say "Health check"
