@@ -1017,6 +1017,66 @@ class TestJournal(BaseDirTestCase):
         self.assertIsNotNone(journal_id)
 
 
+class TestGitCollector(BaseDirTestCase):
+    def _make_repo(self) -> Path:
+        import subprocess as sp
+
+        repo = self.tmp / "proj"
+        repo.mkdir()
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        sp.run(["git", "init", "-q"], cwd=repo, env=env, check=True)
+        (repo / "a.txt").write_text("one")
+        sp.run(["git", "add", "-A"], cwd=repo, env=env, check=True)
+        sp.run(["git", "commit", "-qm", "add a.txt"], cwd=repo, env=env, check=True)
+        (repo / "a.txt").write_text("two")
+        (repo / "b.txt").write_text("new")
+        sp.run(["git", "add", "-A"], cwd=repo, env=env, check=True)
+        sp.run(["git", "commit", "-qm", "modify a, add b"], cwd=repo, env=env, check=True)
+        return repo
+
+    def test_collects_today_commits_and_file_counts(self) -> None:
+        import file_memory_git
+
+        repo = self._make_repo()
+        file_memory_git.add_repo(str(repo))
+        activity = file_memory_git.collect_git_activity(_date.today())
+        self.assertEqual(len(activity), 1)
+        entry = activity[0]
+        self.assertEqual(len(entry["commits"]), 2)
+        self.assertEqual(entry["commits"][0]["subject"], "add a.txt")  # chronological
+        self.assertEqual(entry["created"], 2)   # a.txt + b.txt both born today
+        self.assertEqual(entry["deleted"], 0)
+
+    def test_capsule_includes_built_section_and_totals(self) -> None:
+        import file_memory_git
+
+        repo = self._make_repo()
+        file_memory_git.add_repo(str(repo))
+        conn = ensure_db()
+        remember_file(conn, self.make_file("x.png"), "shot", "w", "p", "", 3, "", "")
+        with mock.patch("file_memory_providers.complete_text", return_value=(None, None)):
+            path, _id = file_memory_journal.write_journal(conn, _date.today())
+        text = path.read_text()
+        self.assertIn("BUILT (git)", text)
+        self.assertIn("modify a, add b", text)
+        self.assertIn("Commits: 2", text)
+        self.assertIn("commit: add a.txt", text)  # merged into TIMELINE
+
+    def test_add_repo_rejects_non_repo(self) -> None:
+        import file_memory_git
+
+        with self.assertRaises(ValueError):
+            file_memory_git.add_repo(str(self.tmp))
+
+    def test_repo_registry_flags_wired(self) -> None:
+        from file_memory_cli import build_parser
+
+        args = build_parser().parse_args(["journal", "--add-repo", "/tmp/x"])
+        self.assertEqual(args.add_repo, "/tmp/x")
+        self.assertTrue(build_parser().parse_args(["journal", "--list-repos"]).list_repos)
+
+
 class TestChat(BaseDirTestCase):
     def test_one_shot_chat_grounds_persists_and_learns(self) -> None:
         conn = ensure_db()

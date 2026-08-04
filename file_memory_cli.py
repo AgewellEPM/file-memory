@@ -943,6 +943,9 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_journal.add_argument("--uninstall-daily", action="store_true", help="Remove the daily journal LaunchAgent.")
     p_journal.add_argument("--at-hour", type=int, default=21, help="Daily run hour (default 21).")
     p_journal.add_argument("--at-minute", type=int, default=30, help="Daily run minute (default 30).")
+    p_journal.add_argument("--add-repo", default=None, help="Register a git repo whose commits feed the Day Capsule.")
+    p_journal.add_argument("--remove-repo", default=None, help="Unregister a git repo.")
+    p_journal.add_argument("--list-repos", action="store_true", help="List registered git repos.")
     p_journal.set_defaults(func=cmd_journal)
 
     p_chat = subparsers.add_parser(

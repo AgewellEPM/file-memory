@@ -154,12 +154,14 @@ enum Backend {
 
     static func view(_ path: String, completion: @escaping (FMViewResponse?, String?) -> Void) {
         runData(["view", path, "--json"]) { data, err in
-            guard err == nil, let data = data,
-                  let response = try? JSONDecoder().decode(FMViewResponse.self, from: data) else {
-                completion(nil, err ?? "could not load details")
+            if err == nil, let data = data,
+               let response = try? JSONDecoder().decode(FMViewResponse.self, from: data) {
+                completion(response, nil)
                 return
             }
-            completion(response, nil)
+            // Diagnosable failure: surface what the backend actually said.
+            let raw = data.flatMap { String(data: $0, encoding: .utf8) } ?? "(no output)"
+            completion(nil, err ?? "unparseable details: \(raw.prefix(200))")
         }
     }
 }
@@ -279,6 +281,9 @@ final class MainViewController: NSViewController {
     private let sendButton = NSButton()
     private let sessionPopup = NSPopUpButton()
     private var lastComposerText = ""
+    // Right rail (Gemini-style): the files this conversation is about.
+    private let railStack = NSStackView()
+    private var railPaths: [String] = []
 
     private var keyMonitor: Any?
 
@@ -484,8 +489,47 @@ final class MainViewController: NSViewController {
         column.spacing = 6
         transcriptScroll.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
         composerRow.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
-        chatView = column
-        pinToContainer(column)
+
+        // Right rail: source cards for the files under discussion, updated
+        // as each grounded reply arrives (Gemini-style sources panel).
+        let railHeader = NSTextField(labelWithString: "FILES IN THIS CHAT")
+        railHeader.font = .boldSystemFont(ofSize: 10)
+        railHeader.textColor = Neon.purple
+        railStack.orientation = .vertical
+        railStack.alignment = .leading
+        railStack.spacing = 4
+        railStack.translatesAutoresizingMaskIntoConstraints = false
+        let railScroll = NSScrollView()
+        railScroll.hasVerticalScroller = true
+        railScroll.drawsBackground = false
+        railScroll.documentView = railStack
+        railScroll.translatesAutoresizingMaskIntoConstraints = false
+        railStack.widthAnchor.constraint(equalTo: railScroll.widthAnchor).isActive = true
+
+        let rail = NSStackView(views: [railHeader, railScroll])
+        rail.orientation = .vertical
+        rail.alignment = .leading
+        rail.spacing = 6
+        rail.translatesAutoresizingMaskIntoConstraints = false
+        rail.widthAnchor.constraint(equalToConstant: 185).isActive = true
+        railScroll.widthAnchor.constraint(equalTo: rail.widthAnchor).isActive = true
+
+        let split = NSStackView(views: [column, rail])
+        split.orientation = .horizontal
+        split.alignment = .top
+        split.spacing = 10
+        column.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        chatView = split
+        pinToContainer(split)
+    }
+
+    private func upsertRailCard(path: String, name: String, summary: String) {
+        if railPaths.contains(path) { return }
+        railPaths.insert(path, at: 0)
+        let card = ResultRow(path: path, title: name, subtitle: summary,
+                             exists: FileManager.default.fileExists(atPath: path))
+        card.onSelect = { [weak self] selected in self?.showDetail(selected) }
+        railStack.insertArrangedSubview(card, at: 0)
     }
 
     private func buildDetailView() {
@@ -631,7 +675,15 @@ final class MainViewController: NSViewController {
         Backend.view(path) { [weak self] response, error in
             guard let self = self else { return }
             guard let response = response else {
-                self.setStatus("details failed — \(error?.prefix(70) ?? "unknown")", busy: false)
+                // NN/g error recovery: the pane itself explains and offers retry.
+                let out = NSMutableAttributedString()
+                out.append(self.attr("Couldn't load details\n\n", Neon.pink, size: 15, bold: true))
+                out.append(self.attr("\(path)\n\n", Neon.dim, size: 11))
+                out.append(self.attr(error ?? "unknown error", Neon.text, size: 12))
+                out.append(self.attr("\n\nClick the row again to retry, or run Doctor from ⚙.",
+                                     Neon.dim, size: 12))
+                self.detailText.textStorage?.setAttributedString(out)
+                self.setStatus("details failed", busy: false)
                 return
             }
             self.detailText.textStorage?.setAttributedString(self.renderDetail(response))
@@ -902,6 +954,10 @@ final class MainViewController: NSViewController {
             if !response.grounded_on.isEmpty {
                 let names = response.grounded_on.prefix(4).map { $0.name }.joined(separator: ", ")
                 self.appendChat("  ⌁ grounded on: \(names)\n", color: Neon.purple)
+                for source in response.grounded_on {
+                    self.upsertRailCard(path: source.file_path, name: source.name,
+                                        summary: source.summary)
+                }
             }
             if !response.learned.isEmpty {
                 self.appendChat("  ✦ learned: \(response.learned.joined(separator: " · "))\n",
@@ -971,8 +1027,8 @@ final class MainViewController: NSViewController {
                 self.showMode(Mode(rawValue: number - 1) ?? .files)
                 return nil
             }
-            if event.keyCode == 53 {  // Esc closes the popover (user freedom)
-                gAppDelegate?.closePopover()
+            if event.keyCode == 53 {  // Esc closes the window (user freedom)
+                gAppDelegate?.closeMain()
                 return nil
             }
             // ↑ in an empty composer recalls the last message
@@ -996,7 +1052,7 @@ final class MainViewController: NSViewController {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
-    private let popover = NSPopover()
+    private var window: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         gAppDelegate = self
@@ -1015,26 +1071,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     accessibilityDescription: "File Memory"
                 )
             }
-            button.action = #selector(togglePopover)
+            button.action = #selector(toggleWindow)
             button.target = self
         }
-        popover.contentViewController = MainViewController()
-        popover.behavior = .transient
-        popover.appearance = NSAppearance(named: .darkAqua)
     }
 
-    @objc func togglePopover() {
-        guard let button = statusItem.button else { return }
-        if popover.isShown {
-            popover.performClose(nil)
-        } else {
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            popover.contentViewController?.view.window?.makeKey()
-            NSApp.activate(ignoringOtherApps: true)
+    @objc func toggleWindow() {
+        if let existing = window, existing.isVisible {
+            existing.orderOut(nil)
+            return
         }
+        if window == nil {
+            // Native, movable window — not a corner-anchored popover.
+            let w = NSWindow(contentViewController: MainViewController())
+            w.title = "File Memory"
+            w.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+            w.titleVisibility = .hidden
+            w.titlebarAppearsTransparent = true
+            w.isMovableByWindowBackground = true
+            w.backgroundColor = Neon.bg
+            w.isReleasedWhenClosed = false
+            w.appearance = NSAppearance(named: .darkAqua)
+            window = w
+        }
+        // Opens dead-center every time, then moves like any native window.
+        window!.center()
+        NSApp.activate(ignoringOtherApps: true)
+        window!.makeKeyAndOrderFront(nil)
     }
 
-    func closePopover() { popover.performClose(nil) }
+    func closeMain() { window?.orderOut(nil) }
 }
 
 let app = NSApplication.shared

@@ -74,7 +74,7 @@ def _collect_learned(conn, day: date) -> list:
     return [r["label"] for r in rows]
 
 
-def _capsule_ai(day: date, rows: list, learned: list) -> dict:
+def _capsule_ai(day: date, rows: list, learned: list, git_activity: list) -> dict:
     """One model call -> {theme, mission, status, decisions[], next[], lessons[]}.
     Sections are skipped honestly when no provider answers."""
     from file_memory_providers import complete_text
@@ -99,13 +99,20 @@ def _capsule_ai(day: date, rows: list, learned: list) -> dict:
         "Be direct and specific to the data. No markdown.\n\nCAPTURES:\n"
         + "\n".join(lines)
         + ("\n\nLEARNED:\n" + "\n".join(f"- {l}" for l in learned) if learned else "")
+        + (
+            "\n\nGIT COMMITS TODAY:\n" + "\n".join(
+                f"- {c['time']} [{repo['name']}] {c['subject']}"
+                for repo in git_activity for c in repo["commits"][:20]
+            )
+            if git_activity else ""
+        )
     )
     text, _used = complete_text(prompt)
     data = _extract_json(text) if text else None
     return data if isinstance(data, dict) else {}
 
 
-def compose_markdown(day: date, rows: list, capsule: dict, learned: list, conversations: int) -> str:
+def compose_markdown(day: date, rows: list, capsule: dict, learned: list, conversations: int, git_activity: list) -> str:
     status_icon = {"productive": "\U0001F7E2", "exploratory": "\U0001F50E",
                    "quiet": "\U0001F319", "grinding": "\U0001F9F1"}
     parts = [
@@ -148,6 +155,17 @@ def compose_markdown(day: date, rows: list, capsule: dict, learned: list, conver
             parts.append(f"![capture]({row['file_path']})")
         parts.append("")
 
+    if git_activity:
+        parts.append("## \U0001F528 BUILT (git)")
+        for repo in git_activity:
+            parts.append(
+                f"### {repo['name']}  \u00b7  {len(repo['commits'])} commit(s)  \u00b7  "
+                f"{repo['modified']} modified / {repo['created']} created / {repo['deleted']} deleted"
+            )
+            for commit in repo["commits"]:
+                parts.append(f"- {commit['time']} \u2014 {commit['subject']}")
+            parts.append("")
+
     if capsule.get("decisions"):
         parts.append("## \U0001F9E0 DECISIONS")
         for item in capsule["decisions"][:4]:
@@ -165,17 +183,32 @@ def compose_markdown(day: date, rows: list, capsule: dict, learned: list, conver
         parts.append("")
 
     parts.append("## \U0001F552 TIMELINE")
-    for row in rows:
-        time_part = (row["saved_at"] or "")[11:16]
-        parts.append(f"- {time_part}  {Path(row['file_path']).name}  [{_group_label(row)}]")
+    events = [
+        ((row["saved_at"] or "")[11:16], f"{Path(row['file_path']).name}  [{_group_label(row)}]")
+        for row in rows
+    ]
+    for repo in git_activity:
+        for commit in repo["commits"]:
+            events.append((commit["time"], f"\u2325 commit: {commit['subject']}  [{repo['name']}]"))
+    for time_part, label in sorted(events, key=lambda e: e[0]):
+        parts.append(f"- {time_part}  {label}")
     parts.append("")
 
     parts.append("## \U0001F4CA OUTPUT")
+    total_commits = sum(len(r["commits"]) for r in git_activity)
+    total_modified = sum(r["modified"] for r in git_activity)
+    total_created = sum(r["created"] for r in git_activity)
+    total_deleted = sum(r["deleted"] for r in git_activity)
     parts.append(
         f"Captures: {len(rows)} \u00b7 Projects: {len(groups)} \u00b7 "
         f"Screenshots: {len(captured)} \u00b7 Conversations: {conversations} \u00b7 "
         f"Learned: {len(learned)}"
     )
+    if total_commits:
+        parts.append(
+            f"Commits: {total_commits} \u00b7 Files modified: {total_modified} \u00b7 "
+            f"Created: {total_created} \u00b7 Deleted: {total_deleted}"
+        )
     parts.append("")
 
     if capsule.get("next"):
@@ -191,8 +224,11 @@ def write_journal(conn, day: date, *, use_ai: bool = True) -> tuple[Path, Option
     """Generate + store the journal; returns (path, entry_id or None)."""
     from file_memory_storage import add_entry_relation, remember_file
 
+    from file_memory_git import collect_git_activity
+
     rows = collect_day_entries(conn, day)
     learned = _collect_learned(conn, day)
+    git_activity = collect_git_activity(day)
     conversations = conn.execute(
         """
         SELECT COUNT(DISTINCT file_path) AS c FROM entries
@@ -200,12 +236,13 @@ def write_journal(conn, day: date, *, use_ai: bool = True) -> tuple[Path, Option
         """,
         (day.isoformat(),),
     ).fetchone()["c"]
-    capsule = _capsule_ai(day, rows, learned) if (use_ai and rows) else {}
+    capsule = _capsule_ai(day, rows, learned, git_activity) if (use_ai and (rows or git_activity)) else {}
 
     path = journal_path_for(day)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        compose_markdown(day, rows, capsule, learned, conversations), encoding="utf-8"
+        compose_markdown(day, rows, capsule, learned, conversations, git_activity),
+        encoding="utf-8",
     )
 
     if not rows:
@@ -264,6 +301,24 @@ def _journal_plist(hour: int, minute: int) -> dict:
 
 def cmd_journal(args: argparse.Namespace) -> None:
     import os
+
+    from file_memory_git import add_repo, registered_repos, remove_repo
+
+    if getattr(args, "add_repo", None):
+        repo = add_repo(args.add_repo)
+        print(f"Registered git repo for daily capsules: {repo}")
+        return
+    if getattr(args, "remove_repo", None):
+        remove_repo(args.remove_repo)
+        print("Removed.")
+        return
+    if getattr(args, "list_repos", False):
+        repos = registered_repos()
+        if not repos:
+            print("No git repos registered. Add one: journal --add-repo <path>")
+        for repo in repos:
+            print(f"  {repo}")
+        return
 
     if getattr(args, "install_daily", False):
         plist_path = Path.home() / "Library" / "LaunchAgents" / f"{JOURNAL_AGENT_LABEL}.plist"
