@@ -77,6 +77,16 @@ struct FMChatResponse: Decodable {
 
 struct FMInfo: Decodable { let version: String; let base_dir: String }
 
+struct FMDay: Decodable {
+    let date: String
+    let weekday: String
+    let label: String
+    let pretty: String
+    let count: Int
+    let has_journal: Bool
+}
+struct FMDays: Decodable { let days: [FMDay]; let today: String }
+
 struct FMViewRelation: Decodable {
     let relation: String
     let from: String?
@@ -1798,43 +1808,183 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     // MARK: days mode
 
     private func buildDaysView() {
+        // Left: calendar + SELECT DAY cards. Right: journal reader.
         daysListStack.orientation = .vertical
         daysListStack.alignment = .leading
-        daysListStack.spacing = 2
+        daysListStack.spacing = 8
+        daysListStack.edgeInsets = NSEdgeInsets(top: 0, left: 2, bottom: 8, right: 4)
         daysListStack.translatesAutoresizingMaskIntoConstraints = false
         let listScroll = NSScrollView()
         listScroll.hasVerticalScroller = true
         listScroll.drawsBackground = false
         listScroll.documentView = daysListStack
         listScroll.translatesAutoresizingMaskIntoConstraints = false
-        listScroll.widthAnchor.constraint(equalToConstant: 175).isActive = true
+        listScroll.widthAnchor.constraint(equalToConstant: 250).isActive = true
         daysListStack.widthAnchor.constraint(equalTo: listScroll.widthAnchor).isActive = true
 
         let readerScroll = NSTextView.scrollableTextView()
         journalText = readerScroll.documentView as! NSTextView
         journalText.isEditable = false
-        journalText.textContainerInset = NSSize(width: 10, height: 10)
+        journalText.textContainerInset = NSSize(width: 14, height: 14)
         journalText.backgroundColor = Neon.panel
         journalText.textColor = Neon.text
+        let readerCard = NSView()
+        readerScroll.translatesAutoresizingMaskIntoConstraints = false
+        readerCard.addSubview(readerScroll)
+        NSLayoutConstraint.activate([
+            readerScroll.topAnchor.constraint(equalTo: readerCard.topAnchor),
+            readerScroll.bottomAnchor.constraint(equalTo: readerCard.bottomAnchor),
+            readerScroll.leadingAnchor.constraint(equalTo: readerCard.leadingAnchor),
+            readerScroll.trailingAnchor.constraint(equalTo: readerCard.trailingAnchor),
+        ])
 
         writeTodayButton.title = "Write today's journal now"
         writeTodayButton.bezelStyle = .rounded
-        writeTodayButton.contentTintColor = Neon.pink
+        writeTodayButton.contentTintColor = Neon.cyan
         writeTodayButton.target = self
         writeTodayButton.action = #selector(writeTodayJournal)
 
-        let right = NSStackView(views: [writeTodayButton, readerScroll])
+        let right = NSStackView(views: [writeTodayButton, readerCard])
         right.orientation = .vertical
         right.alignment = .leading
-        right.spacing = 6
-        readerScroll.widthAnchor.constraint(equalTo: right.widthAnchor).isActive = true
+        right.spacing = 8
+        readerCard.widthAnchor.constraint(equalTo: right.widthAnchor).isActive = true
 
         let split = NSStackView(views: [listScroll, right])
         split.orientation = .horizontal
         split.alignment = .top
-        split.spacing = 10
+        split.spacing = 14
+        right.setContentHuggingPriority(.defaultLow, for: .horizontal)
         daysView = split
         pinToContainer(split)
+    }
+
+    // Month calendar: weekday headers + day cells; today = filled blue
+    // circle, days with captures = subtle blue tint. Click a day → journal.
+    private func buildCalendar(days: [FMDay], today: String) -> NSView {
+        let cal = Calendar.current
+        let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd"
+        let now = fmt.date(from: today) ?? Date()
+        let comps = cal.dateComponents([.year, .month], from: now)
+        let monthStart = cal.date(from: comps)!
+        let monthName = DateFormatter(); monthName.dateFormat = "MMMM yyyy"
+        let counts = Dictionary(uniqueKeysWithValues: days.map { ($0.date, $0.count) })
+
+        let header = NSTextField(labelWithString: monthName.string(from: monthStart))
+        header.font = .systemFont(ofSize: 14, weight: .semibold)
+        header.textColor = Neon.text
+        let grid = NSGridView()
+        grid.rowSpacing = 5
+        grid.columnSpacing = 4
+        let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+        grid.addRow(with: weekdays.map { day -> NSView in
+            let l = NSTextField(labelWithString: day)
+            l.font = .systemFont(ofSize: 10); l.textColor = Neon.dim
+            l.alignment = .center
+            return l
+        })
+        let firstWeekday = cal.component(.weekday, from: monthStart) - 1  // 0=Sun
+        let daysInMonth = cal.range(of: .day, in: .month, for: monthStart)!.count
+        var cells: [NSView] = []
+        for _ in 0..<firstWeekday { cells.append(NSView()) }
+        for dayNum in 1...daysInMonth {
+            let d = cal.date(byAdding: .day, value: dayNum - 1, to: monthStart)!
+            let iso = fmt.string(from: d)
+            cells.append(calendarCell(dayNum: dayNum, iso: iso,
+                                      isToday: iso == today, count: counts[iso] ?? 0))
+        }
+        while cells.count % 7 != 0 { cells.append(NSView()) }
+        for weekStart in stride(from: 0, to: cells.count, by: 7) {
+            grid.addRow(with: Array(cells[weekStart..<min(weekStart + 7, cells.count)]))
+        }
+        let card = NSStackView(views: [header, grid])
+        card.orientation = .vertical
+        card.alignment = .leading
+        card.spacing = 10
+        return card
+    }
+
+    private func calendarCell(dayNum: Int, iso: String, isToday: Bool, count: Int) -> NSView {
+        let label = NSTextField(labelWithString: "\(dayNum)")
+        label.font = .systemFont(ofSize: 12, weight: isToday ? .bold : .regular)
+        label.textColor = isToday ? .white : (count > 0 ? Neon.cyan : Neon.text)
+        label.alignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+        let cell = NSView()
+        cell.translatesAutoresizingMaskIntoConstraints = false
+        cell.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        cell.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        cell.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.centerXAnchor.constraint(equalTo: cell.centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+        ])
+        if isToday {
+            cell.wantsLayer = true
+            cell.layer?.backgroundColor = Neon.cyan.cgColor
+            cell.layer?.cornerRadius = 14
+        } else if count > 0 {
+            cell.wantsLayer = true
+            cell.layer?.backgroundColor = Neon.cyan.withAlphaComponent(0.14).cgColor
+            cell.layer?.cornerRadius = 14
+        }
+        if count > 0 || isToday {
+            let click = NSClickGestureRecognizer(target: self, action: #selector(calendarDayClicked(_:)))
+            cell.addGestureRecognizer(click)
+            cell.identifier = NSUserInterfaceItemIdentifier(iso)
+        }
+        return cell
+    }
+
+    @objc private func calendarDayClicked(_ g: NSClickGestureRecognizer) {
+        guard let iso = g.view?.identifier?.rawValue, let base = baseDir else { return }
+        showJournal(url: base.appendingPathComponent("journal/\(iso).md"))
+    }
+
+    // Bordered day card: label + pretty date + count badge; Today = blue border.
+    private func dayCard(_ day: FMDay, isToday: Bool) -> NSView {
+        let label = NSTextField(labelWithString: day.label)
+        label.font = .systemFont(ofSize: 14, weight: .semibold)
+        label.textColor = Neon.text
+        let date = NSTextField(labelWithString: day.pretty)
+        date.font = .systemFont(ofSize: 12)
+        date.textColor = Neon.dim
+        let left = NSStackView(views: [label, date])
+        left.orientation = .vertical
+        left.alignment = .leading
+        left.spacing = 2
+        let badge = NSTextField(labelWithString: "\(day.count) items")
+        badge.font = .systemFont(ofSize: 11)
+        badge.textColor = Neon.dim
+        let row = NSStackView(views: [left, NSView(), badge])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
+
+        let card = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: card.topAnchor),
+            row.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+            row.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+        ])
+        card.wantsLayer = true
+        card.layer?.backgroundColor = Neon.panel.cgColor
+        card.layer?.cornerRadius = 10
+        card.layer?.borderWidth = 1
+        card.layer?.borderColor = isToday ? Neon.cyan.cgColor : Neon.border.cgColor
+        card.identifier = NSUserInterfaceItemIdentifier("day:\(day.date)")
+        let click = NSClickGestureRecognizer(target: self, action: #selector(dayCardClicked(_:)))
+        card.addGestureRecognizer(click)
+        return card
+    }
+
+    @objc private func dayCardClicked(_ g: NSClickGestureRecognizer) {
+        guard let id = g.view?.identifier?.rawValue, let base = baseDir else { return }
+        let iso = String(id.dropFirst("day:".count))
+        showJournal(url: base.appendingPathComponent("journal/\(iso).md"))
     }
 
     private func journalFiles() -> [URL] {
@@ -1847,53 +1997,52 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     }
 
     private func reloadDays(filter: String) {
-        daysListStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        let files = journalFiles()
-        let needle = filter.lowercased()
-        var shown = 0
-        let today = ISO8601DateFormatter.string(
-            from: Date(), timeZone: .current,
-            formatOptions: [.withFullDate, .withDashSeparatorInDate]
-        )
-        writeTodayButton.isHidden = files.contains { $0.lastPathComponent == "\(today).md" }
-        let parseDay = DateFormatter()
-        parseDay.dateFormat = "yyyy-MM-dd"
-        let prettyDay = DateFormatter()
-        prettyDay.dateFormat = "EEE, MMM d yyyy"
-        for url in files {
-            let day = url.deletingPathExtension().lastPathComponent
-            let content = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-            if !needle.isEmpty {
-                if !day.contains(needle) && !content.lowercased().contains(needle) { continue }
-            }
-            shown += 1
-            // Exact dates always — "Today" alone hides the date it stands for.
-            let pretty = parseDay.date(from: day).map { prettyDay.string(from: $0) } ?? day
-            var count = ""
-            if let match = content.range(of: "Captures: ([0-9]+)", options: .regularExpression) {
-                count = " · " + content[match].replacingOccurrences(of: "Captures: ", with: "")
-            }
-            let title = (day == today ? "Today — " : "") + pretty + count
-            let button = NSButton(title: title, target: self, action: #selector(dayPicked(_:)))
-            button.bezelStyle = .inline
-            button.contentTintColor = day == today ? Neon.pink : Neon.cyan
-            button.identifier = NSUserInterfaceItemIdentifier(url.path)
-            daysListStack.addArrangedSubview(button)
-        }
-        if files.isEmpty {
-            journalText.string = "No journals yet.\n\nThe journal writes itself every " +
-                "evening — or write today's now with the button above."
-            writeTodayButton.isHidden = false
-            setStatus("journal not written yet", busy: false)
-        } else {
-            if let first = files.first { showJournal(url: first) }
-            setStatus("\(shown) day(s)", busy: false)
-        }
-    }
+        Backend.decode(["days"], FMDays.self) { [weak self] data, _ in
+            guard let self = self else { return }
+            self.daysListStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+            let days = data?.days ?? []
+            let today = data?.today ?? ""
+            let needle = filter.lowercased()
 
-    @objc private func dayPicked(_ sender: NSButton) {
-        guard let path = sender.identifier?.rawValue else { return }
-        showJournal(url: URL(fileURLWithPath: path))
+            self.writeTodayButton.isHidden = days.contains { $0.date == today && $0.has_journal }
+
+            // Calendar month grid.
+            self.daysListStack.addArrangedSubview(self.buildCalendar(days: days, today: today))
+
+            let header = NSTextField(labelWithString: "SELECT DAY")
+            header.font = .boldSystemFont(ofSize: 10)
+            header.textColor = Neon.dim
+            self.daysListStack.setCustomSpacing(14, after: self.daysListStack.arrangedSubviews.last!)
+            self.daysListStack.addArrangedSubview(header)
+
+            var shown = 0
+            for day in days {
+                if !needle.isEmpty && !day.date.contains(needle)
+                    && !day.label.lowercased().contains(needle) { continue }
+                shown += 1
+                let card = self.dayCard(day, isToday: day.date == today)
+                card.translatesAutoresizingMaskIntoConstraints = false
+                self.daysListStack.addArrangedSubview(card)
+                card.leadingAnchor.constraint(equalTo: self.daysListStack.leadingAnchor).isActive = true
+                card.trailingAnchor.constraint(equalTo: self.daysListStack.trailingAnchor,
+                                               constant: -6).isActive = true
+            }
+
+            if days.isEmpty {
+                self.journalText.string = "No days with activity yet.\n\nThe journal writes " +
+                    "itself every evening — or write today's now with the button above."
+                self.setStatus("no journal yet", busy: false)
+            } else {
+                let todayURL = self.baseDir?.appendingPathComponent("journal/\(today).md")
+                if let url = todayURL, FileManager.default.fileExists(atPath: url.path) {
+                    self.showJournal(url: url)
+                } else if let first = days.first(where: { $0.has_journal }),
+                          let base = self.baseDir {
+                    self.showJournal(url: base.appendingPathComponent("journal/\(first.date).md"))
+                }
+                self.setStatus("\(shown) day(s) with activity", busy: false)
+            }
+        }
     }
 
     private func showJournal(url: URL) {

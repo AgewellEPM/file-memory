@@ -563,6 +563,45 @@ def cmd_graph(args: argparse.Namespace) -> None:
     print(f"{len(payload['nodes'])} nodes, {len(payload['edges'])} edges (warmest 120)")
 
 
+def cmd_days(args: argparse.Namespace) -> None:
+    """Per-day capture counts for the Logs calendar + day-card list."""
+    import json as _json
+    from datetime import date as _date, timedelta as _td
+
+    conn = ensure_db()
+    rows = conn.execute(
+        """
+        SELECT date(saved_at) AS day, COUNT(*) AS count
+        FROM entries
+        WHERE saved_at >= date('now', '-60 days')
+        GROUP BY date(saved_at)
+        """
+    ).fetchall()
+    counts = {r["day"]: r["count"] for r in rows}
+    journal_dir = _resolve_base_dir() / "journal"
+    have_journal = set()
+    if journal_dir.is_dir():
+        have_journal = {p.stem for p in journal_dir.glob("*.md")}
+
+    today = _date.today()
+    days = []
+    for offset in range(0, 45):
+        d = today - _td(days=offset)
+        iso = d.isoformat()
+        count = counts.get(iso, 0)
+        if count == 0 and iso not in have_journal and offset > 0:
+            continue  # only surface days that actually have activity
+        days.append({
+            "date": iso,
+            "weekday": d.strftime("%A"),
+            "label": "Today" if offset == 0 else ("Yesterday" if offset == 1 else d.strftime("%A")),
+            "pretty": d.strftime("%b %-d, %Y"),
+            "count": count,
+            "has_journal": iso in have_journal,
+        })
+    print(_json.dumps({"days": days, "today": today.isoformat()}, ensure_ascii=False))
+
+
 def cmd_info(args: argparse.Namespace) -> None:
     import json as _json
 
@@ -1132,6 +1171,9 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
 
     p_info = subparsers.add_parser("info", help="Machine-readable install info (for UIs).")
     p_info.set_defaults(func=cmd_info)
+
+    p_days = subparsers.add_parser("days", help="Per-day capture counts (for the Logs calendar).")
+    p_days.set_defaults(func=cmd_days)
 
     p_models = subparsers.add_parser(
         "models", help="See, pick, and test AI providers (Claude/OpenAI subscriptions, Grok, DeepSeek, Qwen, any endpoint)."
