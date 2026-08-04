@@ -801,6 +801,11 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         let header = NSTextField(labelWithString: "SYSTEM STATUS")
         header.font = .boldSystemFont(ofSize: 10)
         header.textColor = Neon.dim
+        let dismiss = NSTextField(labelWithString: "✕")
+        dismiss.font = .systemFont(ofSize: 11)
+        dismiss.textColor = Neon.dim
+        let headerRow = NSStackView(views: [header, NSView(), dismiss])
+        headerRow.orientation = .horizontal
         let active = NSTextField(labelWithString: "● Active")
         active.font = .systemFont(ofSize: 13, weight: .semibold)
         active.textColor = Neon.green
@@ -808,11 +813,12 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         sub.font = .systemFont(ofSize: 11)
         sub.textColor = Neon.dim
 
-        let stack = NSStackView(views: [header, active, sub])
+        let stack = NSStackView(views: [headerRow, active, sub])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 3
         stack.setCustomSpacing(9, after: sub)
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
 
         if let stats = stats {
             stack.addArrangedSubview(divider())
@@ -822,7 +828,10 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
             stack.addArrangedSubview(statusRow("Today Captured", "\(stats.today_captures)"))
             stack.addArrangedSubview(divider())
             let mb = Double(stats.storage_bytes) / 1_000_000.0
-            stack.addArrangedSubview(statusRow("Storage", String(format: "%.0f MB", mb)))
+            stack.addArrangedSubview(statusRow("Storage", String(format: "%.0f MB used", mb)))
+            // Storage progress bar (fraction of ~500MB soft budget, capped).
+            let fraction = min(1.0, mb / 500.0)
+            stack.addArrangedSubview(progressBar(fraction))
         }
         let card = NSView()
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -843,7 +852,32 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         line.layer?.backgroundColor = Neon.border.cgColor
         line.translatesAutoresizingMaskIntoConstraints = false
         line.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        line.widthAnchor.constraint(equalToConstant: 180).isActive = true
         return line
+    }
+
+    private func progressBar(_ fraction: CGFloat) -> NSView {
+        let track = NSView()
+        track.wantsLayer = true
+        track.layer?.backgroundColor = Neon.border.cgColor
+        track.layer?.cornerRadius = 3
+        track.translatesAutoresizingMaskIntoConstraints = false
+        track.heightAnchor.constraint(equalToConstant: 6).isActive = true
+        track.widthAnchor.constraint(equalToConstant: 182).isActive = true
+
+        let fill = NSView()
+        fill.wantsLayer = true
+        fill.layer?.backgroundColor = Neon.cyan.cgColor
+        fill.layer?.cornerRadius = 3
+        fill.translatesAutoresizingMaskIntoConstraints = false
+        track.addSubview(fill)
+        NSLayoutConstraint.activate([
+            fill.leadingAnchor.constraint(equalTo: track.leadingAnchor),
+            fill.topAnchor.constraint(equalTo: track.topAnchor),
+            fill.bottomAnchor.constraint(equalTo: track.bottomAnchor),
+            fill.widthAnchor.constraint(equalTo: track.widthAnchor, multiplier: max(0.03, fraction)),
+        ])
+        return track
     }
 
     @objc private func quickCapture() {
@@ -882,16 +916,35 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     private func highlightSidebar() {
         for (buttonMode, button) in modeButtons {
             let selected = buttonMode == mode
-            button.layer?.backgroundColor = selected
-                ? Neon.cyan.withAlphaComponent(0.20).cgColor : NSColor.clear.cgColor
-            button.layer?.borderWidth = selected ? 1 : 0
-            button.layer?.borderColor = Neon.cyan.withAlphaComponent(0.55).cgColor
-            button.contentTintColor = selected ? Neon.cyan : Neon.dim
-            let color = selected ? Neon.cyan : Neon.text
+            // Remove any previous gradient before re-applying.
+            button.layer?.sublayers?.filter { $0 is CAGradientLayer }.forEach { $0.removeFromSuperlayer() }
+            if selected {
+                // Filled blue gradient pill (KIST's selected state).
+                let gradient = CAGradientLayer()
+                gradient.frame = button.bounds
+                gradient.cornerRadius = 7
+                gradient.colors = [
+                    NSColor(srgbRed: 0.12, green: 0.24, blue: 0.46, alpha: 1).cgColor,
+                    NSColor(srgbRed: 0.16, green: 0.34, blue: 0.62, alpha: 1).cgColor,
+                ]
+                gradient.startPoint = CGPoint(x: 0, y: 0.5)
+                gradient.endPoint = CGPoint(x: 1, y: 0.5)
+                gradient.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+                button.layer?.insertSublayer(gradient, at: 0)
+                button.layer?.borderWidth = 1
+                button.layer?.borderColor = Neon.cyan.withAlphaComponent(0.65).cgColor
+            } else {
+                button.layer?.backgroundColor = NSColor.clear.cgColor
+                button.layer?.borderWidth = 0
+            }
+            button.contentTintColor = selected
+                ? NSColor(srgbRed: 0.55, green: 0.75, blue: 1.0, alpha: 1) : Neon.dim
+            let color = selected
+                ? NSColor(srgbRed: 0.82, green: 0.90, blue: 1.0, alpha: 1) : Neon.text
             button.attributedTitle = NSAttributedString(
                 string: button.title,
                 attributes: [.foregroundColor: color,
-                             .font: NSFont.systemFont(ofSize: 13, weight: .medium)])
+                             .font: NSFont.systemFont(ofSize: 13, weight: selected ? .semibold : .medium)])
         }
     }
 
