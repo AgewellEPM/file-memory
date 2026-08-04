@@ -461,6 +461,31 @@ class TestMcpProtocol(BaseDirTestCase):
         self.assertIn("result", by_id[3])
         self.assertIn("result", by_id[4], "server must survive a tool error")
 
+    def test_base_dir_accepted_both_before_and_after_mcp_subcommand(self) -> None:
+        # README documents both positions; both must parse.
+        from file_memory_cli import build_parser
+
+        parser = build_parser()
+        self.assertEqual(
+            parser.parse_args(["mcp", "--base-dir", "/tmp/x"]).base_dir, "/tmp/x"
+        )
+        self.assertEqual(
+            parser.parse_args(["--base-dir", "/tmp/y", "mcp"]).base_dir, "/tmp/y"
+        )
+
+    def test_launchers_use_absolute_project_dir(self) -> None:
+        # README instructs copying launchers to ~/Desktop: they must not
+        # resolve paths relative to their own location.
+        for name in [
+            "launch_file_memory_mcp.command",
+            "launch_file_memory_repl.command",
+            "launch_file_memory_ui.command",
+        ]:
+            with self.subTest(launcher=name):
+                source = (PROJECT_DIR / name).read_text()
+                self.assertIn("cd /Users/lukekist/file_memory", source)
+                self.assertNotIn('dirname "$0"', source)
+
     def test_mcp_module_never_prints_to_stdout(self) -> None:
         source = (PROJECT_DIR / "file_memory_mcp.py").read_text()
         self.assertNotIn(

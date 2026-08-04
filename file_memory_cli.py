@@ -805,6 +805,13 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_ui.set_defaults(func=cmd_ui)
 
     p_mcp = subparsers.add_parser("mcp", help="Run File Memory as an MCP stdio server.")
+    # README documents `file_memory.py mcp --base-dir <path>` (flag AFTER the
+    # subcommand); argparse only honors that if the subparser defines it too.
+    p_mcp.add_argument(
+        "--base-dir",
+        default=argparse.SUPPRESS,
+        help="Store catalog + sidecar metadata in this directory.",
+    )
     p_mcp.set_defaults(func=cmd_mcp)
 
     p_watch = subparsers.add_parser("watch", help="Watch file directories and capture new files as they appear.")

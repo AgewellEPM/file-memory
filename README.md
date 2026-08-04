@@ -154,6 +154,14 @@ python3 file_memory.py organize --path ~/Desktop --path ~/Downloads --path ~/Doc
 - default: Gemini metadata (for category/summary/tags/why/origin)
 - `--no-ai`: use filename-based fallback metadata
 
+If Gemini was requested but unavailable (rate limit, network, missing key),
+the failure reason is printed to stderr and the fallback-labeled entry is
+tagged `ai-fallback`, so you can find and re-enrich those files later:
+
+```bash
+python3 file_memory.py search ai-fallback
+```
+
 Memory entry creation is enabled by default.
 
 - `--no-remember` disables memory writes if you only want physical sorting.
@@ -165,6 +173,9 @@ python3 file_memory.py search planning --since 2026-07-01 --until 2026-08-03
 python3 file_memory.py search --min-importance 4
 python3 file_memory.py search
 ```
+
+A bare-date `--until` is inclusive: `--until 2026-08-03` includes everything
+saved on Aug 3.
 
 Note: `ask` and `search` operate on remembered entries (files you captured with
 `remember`, `capture`, or `watch --auto-capture`). Unremembered files are still visible via `search`, but they won’t be included in `ask` answers unless remembered.
