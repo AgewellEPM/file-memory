@@ -402,7 +402,8 @@ final class GraphCanvas: NSView {
 
 // MARK: - Main view controller
 
-final class MainViewController: NSViewController, NSSearchFieldDelegate {
+final class MainViewController: NSViewController, NSSearchFieldDelegate,
+                               NSTableViewDataSource, NSTableViewDelegate {
     enum Mode: Int { case home = 0, files = 1, days = 2, chat = 3, graph = 4 }
     enum Grouping: String { case none = "None", project = "Project", kind = "Kind", date = "Date" }
 
@@ -431,11 +432,21 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
     private var homeView = NSView()
     private let homeStack = NSStackView()
 
-    // Files
+    // Files (native NSTableView — real selection, keyboard nav, reliable clicks)
+    struct FileRow {
+        let path: String
+        let title: String
+        let subtitle: String
+        let entry: FMEntry?
+        let exists: Bool
+        let isHeader: Bool
+    }
     private var filesView = NSView()
-    private let filesStack = NSStackView()
+    private let filesTable = NSTableView()
+    private var filesData: [FileRow] = []
     private var lastResponse: FMResponse?
-    private var selectedRow: ResultRow?
+    private var selectedPath: String?
+    private var selectedEntry: FMEntry?
     private var grouping: Grouping = .none
     private var compactRows = false
     private var toolbarButtons: [NSButton] = []
@@ -606,7 +617,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
         sidebarStack.orientation = .vertical
         sidebarStack.alignment = .leading
         sidebarStack.spacing = 5
-        sidebarStack.edgeInsets = NSEdgeInsets(top: 38, left: 12, bottom: 12, right: 8)
+        sidebarStack.edgeInsets = NSEdgeInsets(top: 30, left: 14, bottom: 12, right: 8)
         sidebarStack.translatesAutoresizingMaskIntoConstraints = false
 
         let scroll = NSScrollView()
@@ -637,6 +648,15 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
     private func rebuildSidebar(stats: FMStats?) {
         sidebarStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         modeButtons.removeAll()
+
+        // Brand lockup fills the top (below the traffic lights) so the frosted
+        // sidebar reads intentional, not like empty dead space.
+        let brand = NSTextField(labelWithString: "file_memory")
+        brand.font = .systemFont(ofSize: 15, weight: .heavy)
+        brand.textColor = Neon.cyan
+        Neon.glow(brand, Neon.cyan, radius: 6, opacity: 0.55)
+        sidebarStack.addArrangedSubview(brand)
+        sidebarStack.setCustomSpacing(16, after: brand)
 
         sidebarStack.addArrangedSubview(sidebarHeader("MEMORY"))
         let items: [(String, String, Mode)] = [
@@ -1012,32 +1032,123 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
     }
 
     private func buildFilesView() {
-        // The toolbar (View/Group/Share/Edit Tags/Action) lives ONCE in the
-        // top toolbar row (buildToolbar) — Finder-style. This view is just
-        // the results list; no second toolbar.
-        filesStack.orientation = .vertical
-        filesStack.alignment = .leading
-        filesStack.spacing = 3
-        filesStack.translatesAutoresizingMaskIntoConstraints = false
+        // Native NSTableView — Finder's own list control. Real selection,
+        // keyboard nav, reliable clicks, smooth scrolling.
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("main"))
+        column.resizingMask = .autoresizingMask
+        filesTable.addTableColumn(column)
+        filesTable.headerView = nil
+        filesTable.backgroundColor = .clear
+        filesTable.rowHeight = 56
+        filesTable.intercellSpacing = NSSize(width: 0, height: 2)
+        filesTable.selectionHighlightStyle = .regular
+        filesTable.style = .inset
+        filesTable.dataSource = self
+        filesTable.delegate = self
+        filesTable.target = self
+        filesTable.doubleAction = #selector(tableDoubleClicked)
+        filesTable.usesAutomaticRowHeights = false
+
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
-        scroll.documentView = filesStack
+        scroll.documentView = filesTable
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        filesStack.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
         filesView = scroll
         pinToContainer(scroll)
     }
 
-    private func select(_ row: ResultRow?) {
-        selectedRow?.isSelectedRow = false
-        selectedRow = row
-        row?.isSelectedRow = true
-        let enabled = row != nil
-        for button in toolbarButtons.dropFirst(2) {  // share/tags/action need a selection
+    // MARK: NSTableView data source / delegate
+
+    func numberOfRows(in tableView: NSTableView) -> Int { filesData.count }
+
+    func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool {
+        filesData[row].isHeader
+    }
+
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        if filesData[row].isHeader { return 26 }
+        return compactRows ? 34 : 56
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?,
+                   row: Int) -> NSView? {
+        let item = filesData[row]
+        if item.isHeader {
+            let label = NSTextField(labelWithString: item.title.uppercased())
+            label.font = .boldSystemFont(ofSize: 10)
+            label.textColor = Neon.purple
+            let wrap = NSView()
+            wrap.addSubview(label)
+            label.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                label.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: 8),
+                label.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -4),
+            ])
+            return wrap
+        }
+        return fileCell(item)
+    }
+
+    private func fileCell(_ item: FileRow) -> NSView {
+        let thumb = NSImageView()
+        thumb.translatesAutoresizingMaskIntoConstraints = false
+        let size: CGFloat = compactRows ? 22 : 40
+        thumb.widthAnchor.constraint(equalToConstant: size).isActive = true
+        thumb.heightAnchor.constraint(equalToConstant: size).isActive = true
+        thumb.imageScaling = .scaleProportionallyUpOrDown
+        thumb.wantsLayer = true
+        thumb.layer?.cornerRadius = 5
+        thumb.layer?.masksToBounds = true
+        let ext = (item.path as NSString).pathExtension.lowercased()
+        let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp"]
+        if item.exists, imageExts.contains(ext), let img = NSImage(contentsOfFile: item.path) {
+            thumb.image = img
+        } else {
+            thumb.image = NSWorkspace.shared.icon(forFile: item.path)
+        }
+
+        let name = NSTextField(labelWithString: item.title)
+        name.font = .systemFont(ofSize: 13, weight: .semibold)
+        name.textColor = item.exists ? Neon.text : Neon.dim.withAlphaComponent(0.55)
+        name.lineBreakMode = .byTruncatingMiddle
+        let sub = NSTextField(labelWithString: item.subtitle)
+        sub.font = .systemFont(ofSize: 11)
+        sub.textColor = Neon.dim
+        sub.lineBreakMode = .byTruncatingTail
+        let text = NSStackView(views: compactRows ? [name] : [name, sub])
+        text.orientation = .vertical
+        text.alignment = .leading
+        text.spacing = 1
+
+        let row = NSStackView(views: [thumb, text])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 10
+        row.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 8)
+        return row
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        let index = filesTable.selectedRow
+        if index >= 0, index < filesData.count, !filesData[index].isHeader {
+            selectedPath = filesData[index].path
+            selectedEntry = filesData[index].entry
+        } else {
+            selectedPath = nil
+            selectedEntry = nil
+        }
+        let enabled = selectedPath != nil
+        for button in toolbarButtons.dropFirst(2) {
             button.isEnabled = enabled
             button.contentTintColor = enabled ? Neon.cyan : Neon.dim
         }
+    }
+
+    @objc private func tableDoubleClicked() {
+        let index = filesTable.clickedRow
+        guard index >= 0, index < filesData.count, !filesData[index].isHeader else { return }
+        showDetail(filesData[index].path)
     }
 
     @objc private func toggleViewDensity() {
@@ -1063,25 +1174,25 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
     }
 
     @objc private func shareSelection(_ sender: NSButton) {
-        guard let path = selectedRow?.path else { return }
+        guard let path = selectedPath else { return }
         let picker = NSSharingServicePicker(items: [URL(fileURLWithPath: path)])
         picker.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
     }
 
     @objc private func editTags(_ sender: NSButton) {
-        guard let row = selectedRow else { return }
+        guard let path = selectedPath else { return }
         let alert = NSAlert()
         alert.messageText = "Edit Tags"
-        alert.informativeText = (row.path as NSString).lastPathComponent
+        alert.informativeText = (path as NSString).lastPathComponent
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        field.stringValue = row.entry?.tags ?? ""
+        field.stringValue = selectedEntry?.tags ?? ""
         field.placeholderString = "comma,separated,tags"
         alert.accessoryView = field
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
         if alert.runModal() == .alertFirstButtonReturn {
             setStatus("saving tags…", busy: true)
-            Backend.runData(["tag", row.path, "--tags", field.stringValue]) { [weak self] _, error in
+            Backend.runData(["tag", path, "--tags", field.stringValue]) { [weak self] _, error in
                 self?.setStatus(error == nil ? "tags saved (Finder too)" : "tag failed: \(error!.prefix(60))",
                                 busy: false)
                 self?.runSearch()
@@ -1090,7 +1201,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
     }
 
     @objc private func showActionMenu(_ sender: NSButton) {
-        guard selectedRow != nil else { return }
+        guard selectedPath != nil else { return }
         let menu = NSMenu()
         for (title, selector) in [
             ("Open", #selector(actionOpen)),
@@ -1106,22 +1217,22 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
     }
 
     @objc private func actionOpen() {
-        guard let path = selectedRow?.path else { return }
+        guard let path = selectedPath else { return }
         NSWorkspace.shared.open(URL(fileURLWithPath: path))
     }
 
     @objc private func actionDetails() {
-        guard let path = selectedRow?.path else { return }
+        guard let path = selectedPath else { return }
         showDetail(path)
     }
 
     @objc private func actionReveal() {
-        guard let path = selectedRow?.path else { return }
+        guard let path = selectedPath else { return }
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
     @objc private func actionCopyPath() {
-        guard let path = selectedRow?.path else { return }
+        guard let path = selectedPath else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(path, forType: .string)
         setStatus("path copied", busy: false)
@@ -1159,13 +1270,6 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
         }
     }
 
-    private func addSectionHeader(_ title: String) {
-        let label = NSTextField(labelWithString: title.uppercased())
-        label.font = .boldSystemFont(ofSize: 10)
-        label.textColor = Neon.purple
-        filesStack.addArrangedSubview(label)
-    }
-
     private func groupKey(_ entry: FMEntry) -> String {
         switch grouping {
         case .none: return ""
@@ -1180,43 +1284,64 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
         }
     }
 
+    // Old auto-metadata leaves generic filler ("watch existing",
+    // "Auto-organized from …", "Images file: X"). Never show it as the
+    // subtitle — fall back to the file's kind and date instead.
+    private func cleanSubtitle(_ entry: FMEntry) -> String {
+        let junk = ["watch existing", "auto-organized", "file:", "indexed"]
+        let summary = (entry.summary ?? "").trimmingCharacters(in: .whitespaces)
+        let low = summary.lowercased()
+        if !summary.isEmpty && !junk.contains(where: { low.hasPrefix($0) }) {
+            return summary
+        }
+        let why = (entry.why ?? "").trimmingCharacters(in: .whitespaces)
+        if !why.isEmpty && !junk.contains(where: { why.lowercased().hasPrefix($0) }) {
+            return why
+        }
+        let ext = (entry.file_path as NSString).pathExtension.uppercased()
+        let kind = ext.isEmpty ? "File" : "\(ext) file"
+        let when = String((entry.saved_at ?? "").prefix(10))
+        return when.isEmpty ? kind : "\(kind) · \(when)"
+    }
+
     private func renderFiles(response: FMResponse?, error: String?) {
-        filesStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        select(nil)
+        filesData = []
         guard let response = response else {
+            filesTable.reloadData()
             setStatus("search failed — \(error?.prefix(70) ?? "unknown"); ⚙ → Doctor", busy: false)
             return
         }
         lastResponse = response
         let fm = FileManager.default
 
-        func addRow(_ entry: FMEntry?, path: String, subtitle: String) {
-            let exists = fm.fileExists(atPath: path)
-            let row = ResultRow(path: path, title: (path as NSString).lastPathComponent,
-                                subtitle: subtitle, exists: exists, compact: compactRows)
-            row.entry = entry
-            row.onSelect = { [weak self] selected in self?.select(selected) }
-            row.onActivate = { [weak self] path in self?.showDetail(path) }
-            filesStack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: filesStack.widthAnchor).isActive = true
+        func makeRow(_ entry: FMEntry) -> FileRow {
+            FileRow(path: entry.file_path,
+                    title: (entry.file_path as NSString).lastPathComponent,
+                    subtitle: cleanSubtitle(entry), entry: entry,
+                    exists: fm.fileExists(atPath: entry.file_path), isHeader: false)
         }
 
         if grouping == .none {
-            for entry in response.entries {
-                addRow(entry, path: entry.file_path, subtitle: entry.summary ?? entry.why ?? "")
-            }
+            filesData = response.entries.map(makeRow)
         } else {
             let grouped = Dictionary(grouping: response.entries, by: groupKey)
             for key in grouped.keys.sorted(by: { grouped[$0]!.count > grouped[$1]!.count }) {
-                addSectionHeader("\(key) · \(grouped[key]!.count)")
-                for entry in grouped[key]! {
-                    addRow(entry, path: entry.file_path, subtitle: entry.summary ?? "")
-                }
+                filesData.append(FileRow(path: "", title: "\(key) · \(grouped[key]!.count)",
+                                         subtitle: "", entry: nil, exists: false, isHeader: true))
+                filesData.append(contentsOf: grouped[key]!.map(makeRow))
             }
         }
         for file in response.files ?? [] {
-            addRow(nil, path: file.file_path, subtitle: "indexed — not yet remembered")
+            filesData.append(FileRow(
+                path: file.file_path,
+                title: (file.file_path as NSString).lastPathComponent,
+                subtitle: "indexed — not yet remembered", entry: nil,
+                exists: fm.fileExists(atPath: file.file_path), isHeader: false))
         }
+        filesTable.reloadData()
+        selectedPath = nil
+        selectedEntry = nil
+        tableViewSelectionDidChange(Notification(name: NSTableView.selectionDidChangeNotification))
         let total = response.entries.count + (response.files?.count ?? 0)
         setStatus(total == 0
                   ? "nothing found — try Chat: “banking screenshots last week”"
