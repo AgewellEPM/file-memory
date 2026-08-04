@@ -946,6 +946,19 @@ class TestJournal(BaseDirTestCase):
         self.assertTrue(path.exists())
         self.assertIsNone(journal_id)
 
+    def test_journal_rerun_supersedes_previous_version(self) -> None:
+        conn = ensure_db()
+        self._seed_day(conn)
+        with mock.patch.object(file_memory_journal, "_ollama_chat", return_value=None):
+            _path, first_id = file_memory_journal.write_journal(conn, _date.today())
+            _path, second_id = file_memory_journal.write_journal(conn, _date.today())
+        self.assertNotEqual(first_id, second_id)
+        first_claim = conn.execute(
+            "SELECT status FROM memory_nodes WHERE node_type='claim' AND entry_id=?",
+            (first_id,),
+        ).fetchone()
+        self.assertEqual(first_claim["status"], "superseded")
+
     def test_journal_survives_no_local_model(self) -> None:
         conn = ensure_db()
         self._seed_day(conn)

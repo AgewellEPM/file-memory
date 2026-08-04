@@ -111,6 +111,13 @@ def write_journal(conn, day: date, *, use_ai: bool = True) -> tuple[Path, Option
     if not rows:
         return path, None
 
+    # A re-run of the same day supersedes the earlier journal version in the
+    # graph instead of accumulating siblings.
+    previous = conn.execute(
+        "SELECT id FROM entries WHERE file_path=? ORDER BY datetime(saved_at) DESC LIMIT 1",
+        (str(path),),
+    ).fetchone()
+
     entry_id = remember_file(
         conn,
         path,
@@ -121,6 +128,7 @@ def write_journal(conn, day: date, *, use_ai: bool = True) -> tuple[Path, Option
         3,
         "journal,daily",
         "",
+        supersedes=str(previous["id"]) if previous else None,
         finder_tags=False,
     )
     # Every capture of the day becomes graph evidence for the journal claim,
