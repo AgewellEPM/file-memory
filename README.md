@@ -356,6 +356,21 @@ screenshot, bank statements included, to Google.
 - `--auto-capture` capture without interactive prompts using default flags
 - `--ai` auto-fill metadata with Gemini when `--auto-capture` is active
 
+## Menu bar app (search + ask, visual results)
+
+A native macOS status-bar app: click the doc+magnifier icon for a quick
+search bar, a chat-style ask box, and visual results (thumbnails,
+double-click to open, per-file Finder reveal, or "Reveal all in Finder" to
+pull the result set in front of you).
+
+```bash
+python3 file_memory.py bar            # builds if needed (swiftc), then launches
+python3 file_memory.py bar --rebuild  # force rebuild after editing bar/FileMemoryBar.swift
+```
+
+The app is a thin shell: every query goes through `ask`/`search --json`, so
+CLI, MCP, and the bar always agree.
+
 ## Quick open your search UI (one click / one command)
 
 There is a simple GUI launcher with a top header and a **"Search Everything"** button:

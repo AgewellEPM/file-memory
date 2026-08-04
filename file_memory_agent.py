@@ -230,6 +230,35 @@ def cmd_launcher(args: argparse.Namespace) -> None:
         print(f"Wrote {target}")
 
 
+def cmd_bar(args: argparse.Namespace) -> None:
+    """Build (if stale) and launch the FileMemoryBar menu bar app."""
+    bar_dir = PROJECT_DIR / "bar"
+    source = bar_dir / "FileMemoryBar.swift"
+    app = bar_dir / "FileMemoryBar.app"
+    binary = app / "Contents" / "MacOS" / "FileMemoryBar"
+
+    needs_build = (
+        getattr(args, "rebuild", False)
+        or not binary.exists()
+        or source.stat().st_mtime > binary.stat().st_mtime
+    )
+    if needs_build:
+        print("Building FileMemoryBar…")
+        result = subprocess.run(
+            ["bash", str(bar_dir / "build-filememory-bar.sh")],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=180,
+        )
+        if result.returncode != 0:
+            raise ValueError(f"FileMemoryBar build failed:\n{result.stdout}")
+        print(result.stdout.strip())
+
+    subprocess.run(["open", str(app)], check=False, timeout=15)
+    print("FileMemoryBar launched — look for the doc+magnifier icon in the menu bar.")
+
+
 def cmd_agent(args: argparse.Namespace) -> None:
     actions = {
         "install": _agent_install,

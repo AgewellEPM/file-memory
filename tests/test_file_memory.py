@@ -731,6 +731,43 @@ class TestFinderTags(BaseDirTestCase):
 
 
 # ---------------------------------------------------------------------------
+# JSON CLI output — the contract native UIs (menu bar app) consume
+# ---------------------------------------------------------------------------
+
+class TestJsonCliOutput(BaseDirTestCase):
+    def _seed(self) -> None:
+        path = self.make_file("report.pdf")
+        conn = ensure_db()
+        remember_file(conn, path, "quarterly report", "board prep", "", "", 4, "work", "")
+
+    def _run_cli(self, argv: list) -> dict:
+        from file_memory_cli import build_parser
+
+        stdout = io.StringIO()
+        with mock.patch("sys.stdout", stdout):
+            args = build_parser().parse_args(argv)
+            args.func(args)
+        return json.loads(stdout.getvalue())
+
+    def test_ask_json_shape(self) -> None:
+        self._seed()
+        data = self._run_cli(["ask", "quarterly report today", "--json"])
+        self.assertEqual(data["query"], "quarterly report today")
+        self.assertIn(data["mode"], {"all-terms", "all-terms-stemmed", "any-term", "filter-only"})
+        self.assertEqual(len(data["entries"]), 1)
+        entry = data["entries"][0]
+        for key in ("id", "file_path", "summary", "why", "importance", "tags", "saved_at"):
+            self.assertIn(key, entry)
+        self.assertTrue(data["window"][0])  # 'today' produced a window
+
+    def test_search_json_shape(self) -> None:
+        self._seed()
+        data = self._run_cli(["search", "quarterly", "--json"])
+        self.assertEqual(len(data["entries"]), 1)
+        self.assertIn("files", data)
+
+
+# ---------------------------------------------------------------------------
 # TCC observability — unreadable watch roots must be loud, never silent
 # ---------------------------------------------------------------------------
 

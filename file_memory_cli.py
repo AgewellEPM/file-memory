@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from file_memory_agent import cmd_agent, cmd_launcher
+from file_memory_agent import cmd_agent, cmd_bar, cmd_launcher
 from file_memory_ai import _sanitize_category, format_tags, infer_file_metadata
 from file_memory_config import (
     DEFAULT_INDEX_ROOTS,
@@ -383,6 +383,10 @@ def cmd_organize(args: argparse.Namespace) -> None:
     print(f"  remembered: {remembered if args.remember and not args.dry_run else 0}")
 
 
+def _rows_to_dicts(rows) -> list:
+    return [{key: row[key] for key in row.keys()} for row in rows]
+
+
 def cmd_search(args: argparse.Namespace) -> None:
     conn = ensure_db()
     start = parse_datetime(args.since)
@@ -404,6 +408,16 @@ def cmd_search(args: argparse.Namespace) -> None:
     entry_paths = {r["file_path"] for r in entry_rows}
     file_rows = [r for r in file_rows if r["file_path"] not in entry_paths]
 
+    if getattr(args, "json", False):
+        import json as _json
+
+        print(_json.dumps({
+            "query": args.query,
+            "entries": _rows_to_dicts(entry_rows[: filters.limit]),
+            "files": _rows_to_dicts(file_rows[: max(filters.limit - len(entry_rows), 0)]),
+        }, ensure_ascii=False, default=str))
+        return
+
     display_rows("Files with metadata/history", entry_rows[: filters.limit], include_importance=True)
     display_rows("Indexed files (name/path only)", file_rows[: max(filters.limit - len(entry_rows), 0)])
 
@@ -414,6 +428,23 @@ def cmd_search(args: argparse.Namespace) -> None:
 def cmd_ask(args: argparse.Namespace) -> None:
     conn = ensure_db()
     q = args.query.strip()
+
+    if getattr(args, "json", False):
+        import json as _json
+
+        entry_rows, filters, mode = ask_entries(conn, q, limit=args.limit)
+        print(_json.dumps({
+            "query": q,
+            "mode": mode,
+            "window": [
+                filters.start.isoformat() if filters.start else None,
+                filters.end.isoformat() if filters.end else None,
+            ],
+            "min_importance": filters.min_importance,
+            "max_importance": filters.max_importance,
+            "entries": _rows_to_dicts(entry_rows),
+        }, ensure_ascii=False, default=str))
+        return
 
     print(f"Query: {q}")
     entry_rows, filters, mode = ask_entries(conn, q, limit=args.limit)
@@ -801,6 +832,7 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_search.add_argument("--min-importance", type=int, default=None, choices=range(1, 6))
     p_search.add_argument("--max-importance", type=int, default=None, choices=range(1, 6))
     p_search.add_argument("--limit", type=int, default=25)
+    p_search.add_argument("--json", action="store_true", help="Machine-readable JSON output (for UIs).")
     p_search.set_defaults(func=cmd_search)
 
     p_ask = subparsers.add_parser("ask", help="Natural language query, e.g. 'what was i working on last week'")
@@ -808,6 +840,7 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_ask.add_argument("--ai", action="store_true", help="Summarize matches using Gemini when available; fallback to Ollama.")
     p_ask.add_argument("--ai-model", default=None, help="Optional Gemini model name (Gemini default: gemini-2.5-flash).")
     p_ask.add_argument("--limit", type=int, default=30)
+    p_ask.add_argument("--json", action="store_true", help="Machine-readable JSON output (for UIs).")
     p_ask.set_defaults(func=cmd_ask)
 
     p_view = subparsers.add_parser("view", help="View memory timeline for a file path or entry ID.")
@@ -844,6 +877,12 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_agent.add_argument("--interval", type=float, default=15.0, help="Poll interval seconds.")
     p_agent.add_argument("--min-age", type=float, default=10.0, help="Min file age before capture.")
     p_agent.set_defaults(func=cmd_agent)
+
+    p_bar = subparsers.add_parser(
+        "bar", help="Build (if needed) and launch the FileMemoryBar menu bar app."
+    )
+    p_bar.add_argument("--rebuild", action="store_true", help="Force a rebuild.")
+    p_bar.set_defaults(func=cmd_bar)
 
     p_launcher = subparsers.add_parser(
         "launcher", help="Generate double-click .command launchers with this checkout's path baked in."
