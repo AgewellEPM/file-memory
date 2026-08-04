@@ -438,42 +438,12 @@ def _mcp_index_screenshots(arguments: dict) -> dict[str, Any]:
     )
 
 
-def _json_input_or_empty() -> Optional[dict]:
-    buffer = sys.stdin.buffer
-    headers: dict[str, str] = {}
-    while True:
-        raw_line = buffer.readline()
-        if raw_line == b"":
-            return None
-        line = raw_line.decode("utf-8", errors="replace").strip()
-        if not line:
-            break
-        if ":" not in line:
-            continue
-        key, value = line.split(":", 1)
-        headers[key.strip().lower()] = value.strip()
-
-    length_value = headers.get("content-length")
-    if not length_value:
-        return None
-    try:
-        length = int(length_value)
-    except ValueError:
-        return None
-    body = buffer.read(length)
-    if not body:
-        return None
-    try:
-        return json.loads(body.decode("utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return None
-
-
 def _send_response(payload: dict[str, Any]) -> None:
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("utf-8"))
-    sys.stdout.buffer.write(data)
-    sys.stdout.buffer.flush()
+    # MCP stdio transport: one JSON-RPC message per line, newline-delimited.
+    # (The previous Content-Length/LSP framing hung every real MCP client at
+    # initialize.) json.dumps without indent guarantees a single line.
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
 
 
 def _call_tool(name: str, arguments: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -653,19 +623,28 @@ def _list_tools() -> list[dict[str, Any]]:
 def handle_message(msg: dict[str, Any]) -> None:
     method = msg.get("method")
     req_id = msg.get("id")
+    is_notification = "id" not in msg
     if not isinstance(req_id, (str, int)) and req_id is not None:
         req_id = str(req_id)
 
     if method == "initialize":
+        params = msg.get("params") or {}
+        requested = params.get("protocolVersion") if isinstance(params, dict) else None
         result = {
-            "protocolVersion": "2024-11-05",
+            # Echo the client's requested version (this server's tool surface
+            # is compatible across published stdio revisions).
+            "protocolVersion": requested if isinstance(requested, str) and requested else "2024-11-05",
             "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "file-memory", "version": "0.3.0"},
+            "serverInfo": {"name": "file-memory", "version": "0.4.0"},
         }
         _send_response(_build_protocol_response(req_id, result=result))
         return
 
-    if method == "initialized":
+    if method in {"initialized", "notifications/initialized"}:
+        return
+
+    if method == "ping":
+        _send_response(_build_protocol_response(req_id, result={}))
         return
 
     if method == "tools/list":
@@ -689,7 +668,10 @@ def handle_message(msg: dict[str, Any]) -> None:
             return
         try:
             result = _call_tool(name, arguments if isinstance(arguments, dict) else {})
-        except Exception as exc:
+        except (Exception, SystemExit) as exc:
+            # A tool failure is a protocol error response, never a dead
+            # server. (SystemExit listed as a backstop: library code no
+            # longer raises it, and nothing else may kill the loop.)
             payload = {
                 "code": -32000,
                 "message": str(exc),
@@ -697,6 +679,10 @@ def handle_message(msg: dict[str, Any]) -> None:
             _send_response(_build_protocol_response(req_id, error=payload))
             return
         _send_response(_build_protocol_response(req_id, result=result))
+        return
+
+    # Unknown notification: JSON-RPC forbids responding to notifications.
+    if is_notification:
         return
 
     _send_response(
@@ -714,15 +700,22 @@ def main() -> None:
     if args.base_dir:
         set_base_dir(args.base_dir)
 
-    while True:
-        message = _json_input_or_empty()
-        if message is None:
-            break
+    for raw_line in sys.stdin.buffer:
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if not line:
+            continue
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            _send_response(
+                _build_protocol_response(None, error={"code": -32700, "message": "Parse error"})
+            )
+            continue
         if not isinstance(message, dict):
             _send_response(
                 _build_protocol_response(
                     None,
-                    error={"code": -32700, "message": "Invalid JSON-RPC message"},
+                    error={"code": -32600, "message": "Invalid JSON-RPC message"},
                 )
             )
             continue

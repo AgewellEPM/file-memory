@@ -400,5 +400,75 @@ class TestMigrateOnMove(BaseDirTestCase):
         self.assertGreater(migrate_idx, move_idx, "migrate_file_path must follow the move")
 
 
+# ---------------------------------------------------------------------------
+# Task 8 — MCP server speaks real MCP: newline framing, contained errors,
+# protocol-pure stdout
+# ---------------------------------------------------------------------------
+
+import subprocess  # noqa: E402
+
+
+class TestMcpProtocol(BaseDirTestCase):
+    def _run_server(self, requests: list[dict]) -> list[dict]:
+        env = dict(os.environ, FILE_MEMORY_BASE_DIR=str(self.tmp / "base"))
+        payload = "".join(json.dumps(r) + "\n" for r in requests)
+        proc = subprocess.run(
+            [sys.executable, "file_memory_mcp.py"],
+            input=payload.encode(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            cwd=str(PROJECT_DIR),
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode()[:500])
+        responses = []
+        for line in proc.stdout.decode().splitlines():
+            if not line.strip():
+                continue
+            # Protocol purity: EVERY stdout line must be valid JSON.
+            responses.append(json.loads(line))
+        return responses
+
+    def test_full_client_session_newline_framed(self) -> None:
+        responses = self._run_server(
+            [
+                {"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                 "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                            "clientInfo": {"name": "t", "version": "1"}}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                # Poison argument: previously killed the whole server.
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                 "params": {"name": "search", "arguments": {"query": "x", "since": "notadate"}}},
+                # Bogus index root: previously corrupted stdout with a bare print.
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                 "params": {"name": "index",
+                            "arguments": {"paths": ["/tmp/does-not-exist-xyz"], "dry_run": True}}},
+                # Proves the server is still alive and serving after the error.
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                 "params": {"name": "status", "arguments": {}}},
+            ]
+        )
+
+        by_id = {r.get("id"): r for r in responses}
+        # Notification got no response: exactly the 5 request ids answered.
+        self.assertEqual(sorted(by_id), [0, 1, 2, 3, 4])
+        self.assertEqual(by_id[0]["result"]["protocolVersion"], "2025-03-26")
+        self.assertTrue(by_id[1]["result"]["tools"])
+        self.assertIn("error", by_id[2], "bad 'since' must be an error response")
+        self.assertIn("Invalid datetime", by_id[2]["error"]["message"])
+        self.assertIn("result", by_id[3])
+        self.assertIn("result", by_id[4], "server must survive a tool error")
+
+    def test_mcp_module_never_prints_to_stdout(self) -> None:
+        source = (PROJECT_DIR / "file_memory_mcp.py").read_text()
+        self.assertNotIn(
+            "print(",
+            source,
+            "file_memory_mcp.py stdout is a protocol stream; use _send_response/stderr",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

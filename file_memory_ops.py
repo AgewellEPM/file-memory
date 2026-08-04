@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -64,7 +65,9 @@ def index_paths(conn, roots: Iterable[str], include_hidden: bool, max_depth: Opt
     for raw_root in roots:
         root = normalize_path(raw_root)
         if not root.exists() or not root.is_dir():
-            print(f"Skipping missing/non-dir root: {root}")
+            # stderr: this runs inside the MCP server, whose stdout is a
+            # protocol stream — any bare print there corrupts framing.
+            print(f"Skipping missing/non-dir root: {root}", file=sys.stderr)
             continue
 
         for current_root, dirs, files in os.walk(root, followlinks=False):
@@ -93,9 +96,9 @@ def index_paths(conn, roots: Iterable[str], include_hidden: bool, max_depth: Opt
                         upsert_file_record(conn, full, indexed_at=now)
                     count += 1
                 except PermissionError:
-                    print(f"Permission denied while indexing: {full}")
+                    print(f"Permission denied while indexing: {full}", file=sys.stderr)
                 except OSError:
-                    print(f"Skipping inaccessible: {full}")
+                    print(f"Skipping inaccessible: {full}", file=sys.stderr)
 
     if not dry_run:
         conn.commit()
