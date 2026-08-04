@@ -39,10 +39,16 @@ AI metadata has two backends, chosen with `--ai-provider` on `watch` and
 
 ## Install / run
 
+Requirements: macOS with Xcode Command Line Tools (`xcode-select --install`)
+for `/usr/bin/python3` (3.9+, no third-party packages) and, only if you want
+the menu bar app, `swiftc`. [Ollama](https://ollama.com) with a vision model
+(e.g. `ollama pull qwen3-vl`) enables fully local AI metadata.
+
 From this folder:
 
 ```bash
 python3 file_memory.py --help
+python3 file_memory.py doctor   # health check — paste this into bug reports
 ```
 
 Make it executable if you want:
@@ -202,7 +208,7 @@ python3 file_memory.py ask "what was i working on this week" --ai
 You can run File Memory as an MCP server so another model can call it as a tool (for search/ask/remember/view/status/index workflows):
 
 ```bash
-python3 /Users/lukekist/file_memory/file_memory_mcp.py
+python3 /path/to/file_memory/file_memory_mcp.py
 ```
 
 You can also launch MCP via the existing CLI entrypoint:
@@ -224,7 +230,7 @@ For an MCP host config, add a server entry similar to:
   "mcpServers": {
     "file-memory": {
       "command": "/usr/bin/python3",
-      "args": ["/Users/lukekist/file_memory/file_memory.py", "mcp"]
+      "args": ["/path/to/file_memory/file_memory.py", "mcp"]
     }
   }
 }
@@ -237,7 +243,7 @@ Optional: keep metadata in a fixed location for all model calls:
   "mcpServers": {
     "file-memory": {
       "command": "/usr/bin/python3",
-      "args": ["/Users/lukekist/file_memory/file_memory.py", "mcp"],
+      "args": ["/path/to/file_memory/file_memory.py", "mcp"],
       "env": {
         "FILE_MEMORY_BASE_DIR": "/path/to/metadata/root"
       }
@@ -253,7 +259,7 @@ Or pass `--base-dir` directly:
   "mcpServers": {
     "file-memory": {
       "command": "/usr/bin/python3",
-      "args": ["/Users/lukekist/file_memory/file_memory.py", "mcp", "--base-dir", "/path/to/metadata/root"]
+      "args": ["/path/to/file_memory/file_memory.py", "mcp", "--base-dir", "/path/to/metadata/root"]
     }
   }
 }

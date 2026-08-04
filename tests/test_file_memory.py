@@ -870,6 +870,27 @@ class TestShippability(BaseDirTestCase):
         self.assertIn("doctor", output)
         self.assertIn("catalog opens", output)
 
+    def test_no_user_specific_paths_anywhere_tracked(self) -> None:
+        # Full-repo pin (audit found README JSON blocks escaped the earlier
+        # launcher-only pin — same multi-site lesson again): no tracked text
+        # file may reference the author's home directory.
+        import subprocess as sp
+
+        tracked = sp.run(
+            ["git", "ls-files"], cwd=PROJECT_DIR, stdout=sp.PIPE, text=True
+        ).stdout.splitlines()
+        needle = "/Users/" + "lukekist"  # split so this file passes its own scan
+        for name in tracked:
+            path = PROJECT_DIR / name
+            if not path.is_file():
+                continue
+            try:
+                content = path.read_text()
+            except UnicodeDecodeError:
+                continue
+            with self.subTest(file=name):
+                self.assertNotIn(needle, content, f"{name} hardcodes a user path")
+
     def test_mcp_version_matches_project_version(self) -> None:
         from file_memory_config import FILE_MEMORY_VERSION
 
