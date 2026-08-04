@@ -513,6 +513,44 @@ def cmd_stats(args: argparse.Namespace) -> None:
     print(f"Storage: {payload['storage_bytes'] / 1e6:.1f} MB at {payload['base_dir']}")
 
 
+def cmd_graph(args: argparse.Namespace) -> None:
+    """The memory graph itself, for the visual canvas: warmest nodes and
+    every active relation among them."""
+    import json as _json
+
+    conn = ensure_db()
+    nodes = conn.execute(
+        """
+        SELECT id, label, node_type, file_path, temperature
+        FROM memory_nodes WHERE status='active'
+        ORDER BY temperature DESC, touch_count DESC LIMIT 120
+        """
+    ).fetchall()
+    ids = {n["id"] for n in nodes}
+    edges = [
+        r for r in conn.execute(
+            "SELECT from_node, to_node, relation, confidence FROM memory_relations WHERE status='active'"
+        ).fetchall()
+        if r["from_node"] in ids and r["to_node"] in ids
+    ]
+    payload = {
+        "nodes": [
+            {"id": n["id"], "label": n["label"], "type": n["node_type"],
+             "file_path": n["file_path"], "temperature": n["temperature"]}
+            for n in nodes
+        ],
+        "edges": [
+            {"from": e["from_node"], "to": e["to_node"],
+             "relation": e["relation"], "confidence": e["confidence"]}
+            for e in edges
+        ],
+    }
+    if getattr(args, "json", False):
+        print(_json.dumps(payload, ensure_ascii=False, default=str))
+        return
+    print(f"{len(payload['nodes'])} nodes, {len(payload['edges'])} edges (warmest 120)")
+
+
 def cmd_info(args: argparse.Namespace) -> None:
     import json as _json
 
@@ -627,6 +665,10 @@ def _view_relations(conn, target: str) -> list:
         return []
     relations = []
     for row in rows:
+        # Superseded counterparts (old journal versions, replaced claims)
+        # are history, not the current picture — keep the pane signal-only.
+        if row["from_status"] != "active" or row["to_status"] != "active":
+            continue
         relations.append({
             "relation": row["relation"],
             "from": row["from_label"],
@@ -1097,6 +1139,10 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_stats = subparsers.add_parser("stats", help="Memory-system dashboard numbers.")
     p_stats.add_argument("--json", action="store_true")
     p_stats.set_defaults(func=cmd_stats)
+
+    p_graph = subparsers.add_parser("graph", help="Memory graph nodes+edges (for the visual canvas).")
+    p_graph.add_argument("--json", action="store_true")
+    p_graph.set_defaults(func=cmd_graph)
 
     p_bar = subparsers.add_parser(
         "bar", help="Build (if needed) and launch the FileMemoryBar menu bar app."

@@ -105,6 +105,26 @@ struct FMStats: Decodable {
     let projects: [FMProject]
 }
 
+struct FMGraphNode: Decodable {
+    let id: Int
+    let label: String
+    let type: String
+    let file_path: String?
+    let temperature: Double?
+}
+
+struct FMGraphEdge: Decodable {
+    let from: Int
+    let to: Int
+    let relation: String
+    let confidence: Double?
+}
+
+struct FMGraph: Decodable {
+    let nodes: [FMGraphNode]
+    let edges: [FMGraphEdge]
+}
+
 struct FMProvider: Decodable {
     let name: String
     let ready: Bool
@@ -243,10 +263,146 @@ final class ResultRow: NSStackView {
     @objc private func activated() { onActivate?(path) }
 }
 
+// MARK: - Graph canvas (force-directed memory map)
+
+final class GraphCanvas: NSView {
+    struct Node {
+        let id: Int
+        let label: String
+        let type: String
+        let filePath: String?
+        let heat: Double
+        var x: CGFloat
+        var y: CGFloat
+    }
+
+    private var nodes: [Node] = []
+    private var edges: [FMGraphEdge] = []
+    private var indexById: [Int: Int] = [:]
+    var onNodeSelected: ((Node) -> Void)?
+
+    override var isFlipped: Bool { true }
+
+    func setGraph(_ graph: FMGraph) {
+        let count = max(1, graph.nodes.count)
+        let width = max(bounds.width, 600), height = max(bounds.height, 420)
+        nodes = graph.nodes.enumerated().map { index, node in
+            // Start on a circle, then let forces settle it.
+            let angle = 2 * CGFloat.pi * CGFloat(index) / CGFloat(count)
+            return Node(
+                id: node.id, label: node.label, type: node.type,
+                filePath: node.file_path, heat: node.temperature ?? 3.0,
+                x: width / 2 + cos(angle) * width / 3.2,
+                y: height / 2 + sin(angle) * height / 3.2
+            )
+        }
+        edges = graph.edges
+        indexById = Dictionary(uniqueKeysWithValues: nodes.enumerated().map { ($1.id, $0) })
+        relax(iterations: 220, width: width, height: height)
+        needsDisplay = true
+    }
+
+    private func relax(iterations: Int, width: CGFloat, height: CGFloat) {
+        guard nodes.count > 1 else { return }
+        let repulsion: CGFloat = 5200
+        let springLength: CGFloat = 95
+        let springK: CGFloat = 0.045
+        for _ in 0..<iterations {
+            var fx = [CGFloat](repeating: 0, count: nodes.count)
+            var fy = [CGFloat](repeating: 0, count: nodes.count)
+            for i in 0..<nodes.count {
+                for j in (i + 1)..<nodes.count {
+                    let dx = nodes[i].x - nodes[j].x
+                    let dy = nodes[i].y - nodes[j].y
+                    let d2 = max(64, dx * dx + dy * dy)
+                    let force = repulsion / d2
+                    let d = sqrt(d2)
+                    fx[i] += force * dx / d; fy[i] += force * dy / d
+                    fx[j] -= force * dx / d; fy[j] -= force * dy / d
+                }
+            }
+            for edge in edges {
+                guard let a = indexById[edge.from], let b = indexById[edge.to] else { continue }
+                let dx = nodes[b].x - nodes[a].x
+                let dy = nodes[b].y - nodes[a].y
+                let d = max(8, sqrt(dx * dx + dy * dy))
+                let force = springK * (d - springLength)
+                fx[a] += force * dx / d; fy[a] += force * dy / d
+                fx[b] -= force * dx / d; fy[b] -= force * dy / d
+            }
+            for i in 0..<nodes.count {
+                // Gentle gravity to the center keeps islands on canvas.
+                fx[i] += (width / 2 - nodes[i].x) * 0.004
+                fy[i] += (height / 2 - nodes[i].y) * 0.004
+                nodes[i].x = min(width - 20, max(20, nodes[i].x + max(-14, min(14, fx[i]))))
+                nodes[i].y = min(height - 20, max(20, nodes[i].y + max(-14, min(14, fy[i]))))
+            }
+        }
+    }
+
+    private func color(for type: String) -> NSColor {
+        switch type {
+        case "file": return Neon.cyan
+        case "claim": return Neon.pink
+        default: return Neon.purple
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        Neon.bg.setFill()
+        bounds.fill()
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+
+        for edge in edges {
+            guard let a = indexById[edge.from], let b = indexById[edge.to] else { continue }
+            let alpha = 0.15 + CGFloat(min(5, edge.confidence ?? 3)) / 5.0 * 0.35
+            context.setStrokeColor(Neon.purple.withAlphaComponent(alpha).cgColor)
+            context.setLineWidth(edge.relation == "supersedes" ? 1.6 : 0.9)
+            context.move(to: CGPoint(x: nodes[a].x, y: nodes[a].y))
+            context.addLine(to: CGPoint(x: nodes[b].x, y: nodes[b].y))
+            context.strokePath()
+        }
+
+        let labelHeatFloor = nodes.map(\.heat).sorted(by: >).dropFirst(24).first ?? 0
+        for node in nodes {
+            let radius = 3.5 + CGFloat(min(5, node.heat)) * 1.6
+            let nodeColor = color(for: node.type)
+            context.setShadow(offset: .zero, blur: radius * 2.2,
+                              color: nodeColor.withAlphaComponent(0.9).cgColor)
+            context.setFillColor(nodeColor.cgColor)
+            context.fillEllipse(in: CGRect(x: node.x - radius, y: node.y - radius,
+                                           width: radius * 2, height: radius * 2))
+            context.setShadow(offset: .zero, blur: 0, color: nil)
+            if node.heat >= labelHeatFloor {
+                let label = node.label.count > 22
+                    ? String(node.label.prefix(21)) + "…" : node.label
+                (label as NSString).draw(
+                    at: CGPoint(x: node.x + radius + 3, y: node.y - 6),
+                    withAttributes: [
+                        .font: NSFont.systemFont(ofSize: 9),
+                        .foregroundColor: Neon.text.withAlphaComponent(0.85),
+                    ]
+                )
+            }
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        var best: (Node, CGFloat)?
+        for node in nodes {
+            let dx = node.x - point.x, dy = node.y - point.y
+            let d = sqrt(dx * dx + dy * dy)
+            if d < 16, d < (best?.1 ?? .infinity) { best = (node, d) }
+        }
+        if let (node, _) = best { onNodeSelected?(node) }
+    }
+}
+
 // MARK: - Main view controller
 
 final class MainViewController: NSViewController, NSSearchFieldDelegate {
-    enum Mode: Int { case home = 0, files = 1, days = 2, chat = 3 }
+    enum Mode: Int { case home = 0, files = 1, days = 2, chat = 3, graph = 4 }
     enum Grouping: String { case none = "None", project = "Project", kind = "Kind", date = "Date" }
 
     private var mode: Mode = .home
@@ -288,6 +444,11 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
     private var daysView = NSView()
     private var journalText = NSTextView()
     private let writeTodayButton = NSButton()
+
+    // Graph
+    private var graphWrapper = NSView()
+    private let graphCanvas = GraphCanvas()
+    private let graphLegend = NSTextField(labelWithString: "")
 
     // Detail
     private var detailView = NSView()
@@ -331,6 +492,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
         buildDaysView()
         buildChatView()
         buildDetailView()
+        buildGraphView()
 
         spinner.style = .spinning
         spinner.controlSize = .small
@@ -465,6 +627,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
             ("Files", "doc.on.doc", .files),
             ("Logs", "calendar", .days),
             ("Chat", "bubble.left.and.bubble.right", .chat),
+            ("Graph", "point.3.connected.trianglepath.dotted", .graph),
         ]
         for (title, symbol, target) in items {
             let button = sidebarButton(title, symbol: symbol,
@@ -1033,6 +1196,48 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
                   : "\(total) result(s) · click selects · double-click for details", busy: false)
     }
 
+    // MARK: graph mode
+
+    private func buildGraphView() {
+        graphCanvas.translatesAutoresizingMaskIntoConstraints = false
+        graphCanvas.onNodeSelected = { [weak self] node in
+            guard let self = self else { return }
+            if let path = node.filePath, !path.isEmpty {
+                self.showDetail(path)
+            } else {
+                self.searchField.stringValue = node.label
+                self.showMode(.files)
+                self.runSearch()
+            }
+        }
+        graphLegend.font = .systemFont(ofSize: 10)
+        graphLegend.textColor = Neon.dim
+        graphLegend.stringValue =
+            "● files (cyan)   ● claims/memories (pink)   ● contexts/topics (purple) — " +
+            "size+glow = warmth · click a node"
+        let column = NSStackView(views: [graphLegend, graphCanvas])
+        column.orientation = .vertical
+        column.alignment = .leading
+        column.spacing = 6
+        graphCanvas.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        graphLegend.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        graphWrapper = column
+        pinToContainer(column)
+    }
+
+    private func loadGraph() {
+        setStatus("mapping the memory graph…", busy: true)
+        Backend.decode(["graph", "--json"], FMGraph.self) { [weak self] graph, error in
+            guard let self = self else { return }
+            guard let graph = graph else {
+                self.setStatus("graph failed — \(error?.prefix(60) ?? "")", busy: false)
+                return
+            }
+            self.graphCanvas.setGraph(graph)
+            self.setStatus("graph · \(graph.nodes.count) nodes · \(graph.edges.count) relations · click to drill in", busy: false)
+        }
+    }
+
     // MARK: mode switching
 
     func showMode(_ newMode: Mode) {
@@ -1040,7 +1245,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
         pushState("mode:\(newMode.rawValue)")
         highlightSidebar()
         scopeRow.isHidden = newMode != .files
-        titleLabel.stringValue = ["Home", "Searching \u{201C}Memory\u{201D}", "Logs", "Chat"][newMode.rawValue]
+        titleLabel.stringValue = ["Home", "Searching \u{201C}Memory\u{201D}", "Logs", "Chat", "Memory Graph"][newMode.rawValue]
         for sub in contentContainer.subviews { sub.isHidden = true }
         switch newMode {
         case .home:
@@ -1061,13 +1266,17 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
             searchField.placeholderString = "Search files…  (chat lives below)"
             reloadSessions()
             view.window?.makeFirstResponder(composer)
+        case .graph:
+            graphWrapper.isHidden = false
+            searchField.placeholderString = "Search files…"
+            loadGraph()
         }
     }
 
     @objc private func searchSubmitted() {
         switch mode {
         case .days: reloadDays(filter: searchField.stringValue)
-        case .chat, .home: showMode(.files); runSearch()
+        case .chat, .home, .graph: showMode(.files); runSearch()
         case .files: runSearch()
         }
     }
@@ -1655,7 +1864,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
             guard let self = self else { return event }
             if event.modifierFlags.contains(.command) {
                 if let number = Int(event.charactersIgnoringModifiers ?? ""),
-                   (1...4).contains(number) {
+                   (1...5).contains(number) {
                     self.showMode(Mode(rawValue: number - 1) ?? .home)
                     return nil
                 }

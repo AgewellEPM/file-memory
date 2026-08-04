@@ -847,8 +847,10 @@ def get_entry_relations(conn: sqlite3.Connection, reference: str) -> list[sqlite
             r.updated_at,
             fn.label AS from_label,
             fn.file_path AS from_file,
+            fn.status AS from_status,
             tn.label AS to_label,
-            tn.file_path AS to_file
+            tn.file_path AS to_file,
+            tn.status AS to_status
         FROM memory_relations r
         JOIN memory_nodes fn ON fn.id = r.from_node
         JOIN memory_nodes tn ON tn.id = r.to_node

@@ -933,6 +933,47 @@ class TestShippability(BaseDirTestCase):
             with self.subTest(file=name):
                 self.assertNotIn(needle, content, f"{name} hardcodes a user path")
 
+    def test_graph_json_shape(self) -> None:
+        path = self.make_file("g.txt").resolve()
+        conn = ensure_db()
+        remember_file(conn, path, "graph seed", "w", "proj", "", 3, "", "")
+        data = self._run_cli_graph()
+        self.assertGreaterEqual(len(data["nodes"]), 2)  # file + claim at least
+        types = {n["type"] for n in data["nodes"]}
+        self.assertIn("file", types)
+        self.assertIn("claim", types)
+        node_ids = {n["id"] for n in data["nodes"]}
+        for edge in data["edges"]:
+            self.assertIn(edge["from"], node_ids)
+            self.assertIn(edge["to"], node_ids)
+
+    def _run_cli_graph(self) -> dict:
+        from file_memory_cli import build_parser
+
+        stdout = io.StringIO()
+        with mock.patch("sys.stdout", stdout):
+            args = build_parser().parse_args(["graph", "--json"])
+            args.func(args)
+        return json.loads(stdout.getvalue())
+
+    def test_detail_relations_hide_superseded_counterparts(self) -> None:
+        # Re-running the journal supersedes old versions; the drill-down
+        # pane must only show relations to the ACTIVE picture.
+        path = self.make_file("r.txt").resolve()
+        conn = ensure_db()
+        remember_file(conn, path, "seed", "w", "", "", 3, "", "")
+        with mock.patch("file_memory_providers.complete_text", return_value=(None, None)):
+            file_memory_journal.write_journal(conn, _date.today())
+            file_memory_journal.write_journal(conn, _date.today())  # supersedes v1
+        from file_memory_cli import _view_relations
+
+        relations = _view_relations(conn, str(path))
+        journal_mentions = [
+            r for r in relations
+            if "Daily journal" in str(r.get("to") or "") + str(r.get("from") or "")
+        ]
+        self.assertEqual(len(journal_mentions), 1, "only the active journal version may appear")
+
     def test_mcp_version_matches_project_version(self) -> None:
         from file_memory_config import FILE_MEMORY_VERSION
 
