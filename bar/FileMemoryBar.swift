@@ -113,6 +113,7 @@ struct FMStats: Decodable {
     let base_dir: String
     let topics: [FMTopic]
     let projects: [FMProject]
+    let active_projects: [FMProject]?
 }
 
 struct FMGraphNode: Decodable {
@@ -709,9 +710,11 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         fullWidth(navItem("Files", symbol: "doc.text", target: .files))
         fullWidth(navItem("Graph", symbol: "point.3.connected.trianglepath.dotted", target: .graph))
 
-        // ACTIVE PROJECTS — real projects, colored dots.
+        // ACTIVE PROJECTS — REAL git repos with recent commits (what you're
+        // actually building), not the capture tool's internal buckets.
         let dotColors: [NSColor] = [Neon.orange, Neon.green, Neon.cyan, Neon.purple, Neon.red]
-        if let projects = stats?.projects, !projects.isEmpty {
+        let projects = stats?.active_projects ?? []
+        if !projects.isEmpty {
             sidebarStack.setCustomSpacing(16, after: sidebarStack.arrangedSubviews.last!)
             sidebarStack.addArrangedSubview(sidebarHeader("ACTIVE PROJECTS"))
             for (index, project) in projects.prefix(6).enumerated() {

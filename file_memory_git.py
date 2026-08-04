@@ -56,6 +56,60 @@ def remove_repo(raw: str) -> None:
     save_config_value("git_repos", repos)
 
 
+_SCAN_PARENTS = ["~", "~/Documents", "~/Projects", "~/Desktop", "~/dev", "~/code"]
+_ACTIVE_WINDOW_DAYS = 21
+
+
+def discover_active_projects(limit: int = 8) -> list[dict]:
+    """The REAL 'what am I working on right now': git repos (registered +
+    auto-found one level under common dev folders) with a commit in the last
+    ~3 weeks, ranked by recency. This is what ACTIVE PROJECTS should show —
+    not the capture tool's internal buckets."""
+    seen: set = set()
+    candidates: list[Path] = []
+    for reg in registered_repos():
+        if reg not in seen:
+            seen.add(reg)
+            candidates.append(reg)
+    for raw_parent in _SCAN_PARENTS:
+        parent = Path(raw_parent).expanduser()
+        if not parent.is_dir():
+            continue
+        try:
+            for child in parent.iterdir():
+                if (child.is_dir() and not child.name.startswith(".")
+                        and (child / ".git").exists() and child not in seen):
+                    seen.add(child)
+                    candidates.append(child)
+        except OSError:
+            continue
+
+    cutoff = datetime.now() - timedelta(days=_ACTIVE_WINDOW_DAYS)
+    active = []
+    for repo in candidates:
+        last = _git(repo, "log", "-1", "--format=%cI").strip()
+        if not last:
+            continue
+        try:
+            last_dt = datetime.fromisoformat(last.replace("Z", "+00:00")).replace(tzinfo=None)
+        except ValueError:
+            continue
+        if last_dt < cutoff:
+            continue
+        count = _git(
+            repo, "rev-list", "--count", "--all",
+            f"--since={cutoff.isoformat()}",
+        ).strip() or "0"
+        active.append({
+            "name": repo.name,
+            "path": str(repo),
+            "last": last_dt.isoformat(timespec="seconds"),
+            "commits": int(count) if count.isdigit() else 0,
+        })
+    active.sort(key=lambda p: p["last"], reverse=True)
+    return active[:limit]
+
+
 def collect_git_activity(day: date) -> list[dict]:
     """Per-repo day summary: commits (time+subject) and A/M/D file counts."""
     since = datetime.combine(day, datetime.min.time()).isoformat()

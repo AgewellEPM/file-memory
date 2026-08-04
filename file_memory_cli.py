@@ -509,6 +509,13 @@ def cmd_stats(args: argparse.Namespace) -> None:
     payload["tags"] = [
         {"name": name, "count": count} for name, count in tag_counter.most_common(8)
     ]
+    # ACTIVE PROJECTS = git repos with recent commits (real work), not the
+    # capture tool's internal linked_to buckets.
+    from file_memory_git import discover_active_projects
+
+    payload["active_projects"] = [
+        {"name": p["name"], "count": p["commits"]} for p in discover_active_projects()
+    ]
     if getattr(args, "json", False):
         print(_json.dumps(payload, ensure_ascii=False, default=str))
         return
