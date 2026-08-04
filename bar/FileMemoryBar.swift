@@ -8,24 +8,33 @@ import Foundation
 
 weak var gAppDelegate: AppDelegate?
 
-// MARK: - Synthwave palette
+// MARK: - Palette — refined dark (KIST-style: deep navy, flat bordered
+// cards, subtle blue accent, NO glow). The glow was the "neon knockoff"
+// cheapness; it's gone.
 
 enum Neon {
-    static let bg = NSColor(srgbRed: 0.030, green: 0.030, blue: 0.070, alpha: 1)
-    static let panel = NSColor(srgbRed: 0.060, green: 0.055, blue: 0.110, alpha: 1)
-    static let cyan = NSColor(srgbRed: 0.00, green: 0.78, blue: 1.00, alpha: 1)
-    static let pink = NSColor(srgbRed: 1.00, green: 0.18, blue: 0.63, alpha: 1)
-    static let purple = NSColor(srgbRed: 0.71, green: 0.35, blue: 1.00, alpha: 1)
-    static let text = NSColor(srgbRed: 0.92, green: 0.92, blue: 0.98, alpha: 1)
-    static let dim = NSColor(srgbRed: 0.60, green: 0.62, blue: 0.75, alpha: 1)
+    static let bg = NSColor(srgbRed: 0.039, green: 0.055, blue: 0.090, alpha: 1)    // #0a0e17 deep navy
+    static let panel = NSColor(srgbRed: 0.078, green: 0.102, blue: 0.157, alpha: 1) // #141a28 card
+    static let border = NSColor(srgbRed: 0.140, green: 0.176, blue: 0.267, alpha: 1) // #242d44
+    static let cyan = NSColor(srgbRed: 0.231, green: 0.510, blue: 0.965, alpha: 1)  // #3b82f6 accent blue
+    static let pink = NSColor(srgbRed: 0.659, green: 0.333, blue: 0.969, alpha: 1)  // #a855f7 (soft purple accent)
+    static let purple = NSColor(srgbRed: 0.659, green: 0.333, blue: 0.969, alpha: 1)
+    static let green = NSColor(srgbRed: 0.133, green: 0.773, blue: 0.369, alpha: 1)  // #22c55e
+    static let orange = NSColor(srgbRed: 0.961, green: 0.620, blue: 0.043, alpha: 1) // #f59e0b
+    static let red = NSColor(srgbRed: 0.937, green: 0.267, blue: 0.267, alpha: 1)    // #ef4444
+    static let text = NSColor(srgbRed: 0.910, green: 0.918, blue: 0.941, alpha: 1)   // #e8eaf0
+    static let dim = NSColor(srgbRed: 0.545, green: 0.576, blue: 0.655, alpha: 1)    // #8b93a7
 
-    static func glow(_ view: NSView, _ color: NSColor, radius: CGFloat = 8, opacity: Float = 0.8) {
+    // Glow is intentionally a no-op now — flat, refined, no neon bloom.
+    static func glow(_ view: NSView, _ color: NSColor, radius: CGFloat = 8, opacity: Float = 0.8) {}
+
+    // Card styling: the KIST look — subtle panel fill + thin border.
+    static func card(_ view: NSView, radius: CGFloat = 10) {
         view.wantsLayer = true
-        view.layer?.shadowColor = color.cgColor
-        view.layer?.shadowRadius = radius
-        view.layer?.shadowOpacity = opacity
-        view.layer?.shadowOffset = .zero
-        view.layer?.masksToBounds = false
+        view.layer?.backgroundColor = panel.cgColor
+        view.layer?.cornerRadius = radius
+        view.layer?.borderWidth = 1
+        view.layer?.borderColor = border.cgColor
     }
 }
 
@@ -547,7 +556,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
             split.bottomAnchor.constraint(equalTo: container.bottomAnchor),
             split.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             split.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            container.widthAnchor.constraint(equalToConstant: 960),
+            container.widthAnchor.constraint(equalToConstant: 1040),
             sidebar.heightAnchor.constraint(equalTo: split.heightAnchor),
         ])
 
@@ -616,8 +625,8 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     private func buildSidebar() -> NSView {
         sidebarStack.orientation = .vertical
         sidebarStack.alignment = .leading
-        sidebarStack.spacing = 5
-        sidebarStack.edgeInsets = NSEdgeInsets(top: 30, left: 14, bottom: 12, right: 8)
+        sidebarStack.spacing = 3
+        sidebarStack.edgeInsets = NSEdgeInsets(top: 30, left: 14, bottom: 14, right: 12)
         sidebarStack.translatesAutoresizingMaskIntoConstraints = false
 
         let scroll = NSScrollView()
@@ -627,102 +636,262 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         scroll.translatesAutoresizingMaskIntoConstraints = false
         sidebarStack.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
 
-        // The real macOS sidebar look: vibrant material, not a flat fill.
-        let effect = NSVisualEffectView()
-        effect.material = .sidebar
-        effect.blendingMode = .behindWindow
-        effect.state = .active
-        effect.translatesAutoresizingMaskIntoConstraints = false
-        effect.addSubview(scroll)
+        // KIST sidebar: a solid dark panel (not vibrant frost), 230pt.
+        let container = NSView()
+        container.wantsLayer = true
+        container.layer?.backgroundColor = Neon.bg.blended(withFraction: 0.5, of: .black)?.cgColor
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(scroll)
         NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: effect.topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
-            scroll.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
-            effect.widthAnchor.constraint(equalToConstant: 190),
+            scroll.topAnchor.constraint(equalTo: container.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            container.widthAnchor.constraint(equalToConstant: 230),
         ])
         rebuildSidebar(stats: nil)
-        return effect
+        return container
+    }
+
+    private func fullWidth(_ view: NSView) {
+        view.translatesAutoresizingMaskIntoConstraints = false
+        sidebarStack.addArrangedSubview(view)
+        view.leadingAnchor.constraint(equalTo: sidebarStack.leadingAnchor).isActive = true
+        view.trailingAnchor.constraint(equalTo: sidebarStack.trailingAnchor,
+                                       constant: -6).isActive = true
+    }
+
+    private func navItem(_ title: String, symbol: String, target: Mode) -> NSButton {
+        let button = NSButton(title: "  " + title, target: self,
+                              action: #selector(sidebarModePicked(_:)))
+        button.bezelStyle = .regularSquare
+        button.isBordered = false
+        button.alignment = .left
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        button.imagePosition = .imageLeading
+        button.font = .systemFont(ofSize: 13, weight: .medium)
+        button.identifier = NSUserInterfaceItemIdentifier("mode:\(target.rawValue)")
+        button.wantsLayer = true
+        button.layer?.cornerRadius = 7
+        button.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        modeButtons[target] = button
+        return button
     }
 
     private func rebuildSidebar(stats: FMStats?) {
         sidebarStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         modeButtons.removeAll()
 
-        // Brand lockup fills the top (below the traffic lights) so the frosted
-        // sidebar reads intentional, not like empty dead space.
-        let brand = NSTextField(labelWithString: "file_memory")
-        brand.font = .systemFont(ofSize: 15, weight: .heavy)
-        brand.textColor = Neon.cyan
-        Neon.glow(brand, Neon.cyan, radius: 6, opacity: 0.55)
+        // Brand lockup: icon + wordmark.
+        let logo = NSImageView()
+        let iconURL = Backend.projectDir.appendingPathComponent("bar/assets/menubar-icon.png")
+        logo.image = NSImage(contentsOf: iconURL)
+        logo.translatesAutoresizingMaskIntoConstraints = false
+        logo.widthAnchor.constraint(equalToConstant: 22).isActive = true
+        logo.heightAnchor.constraint(equalToConstant: 22).isActive = true
+        let word = NSTextField(labelWithString: "file_memory")
+        word.font = .systemFont(ofSize: 16, weight: .bold)
+        word.textColor = Neon.text
+        let brand = NSStackView(views: [logo, word])
+        brand.orientation = .horizontal
+        brand.spacing = 8
         sidebarStack.addArrangedSubview(brand)
-        sidebarStack.setCustomSpacing(16, after: brand)
+        sidebarStack.setCustomSpacing(18, after: brand)
 
+        // Overview (Home)
+        fullWidth(navItem("Overview", symbol: "house", target: .home))
+        sidebarStack.setCustomSpacing(14, after: sidebarStack.arrangedSubviews.last!)
+
+        // MEMORY section — KIST order.
         sidebarStack.addArrangedSubview(sidebarHeader("MEMORY"))
-        let items: [(String, String, Mode)] = [
-            ("Home", "house", .home),
-            ("Files", "doc.on.doc", .files),
-            ("Logs", "calendar", .days),
-            ("Chat", "bubble.left.and.bubble.right", .chat),
-            ("Graph", "point.3.connected.trianglepath.dotted", .graph),
-        ]
-        for (title, symbol, target) in items {
-            let button = sidebarButton(title, symbol: symbol,
-                                       action: #selector(sidebarModePicked(_:)),
-                                       id: "mode:\(target.rawValue)")
-            modeButtons[target] = button
-            sidebarStack.addArrangedSubview(button)
-        }
-        let recents = sidebarButton("Recents", symbol: "clock",
-                                    action: #selector(sidebarRecents), id: "recents")
-        sidebarStack.addArrangedSubview(recents)
+        fullWidth(navItem("Logs", symbol: "calendar", target: .days))
+        fullWidth(navItem("Chat", symbol: "bubble.left.and.bubble.right", target: .chat))
+        fullWidth(navItem("Files", symbol: "doc.text", target: .files))
+        fullWidth(navItem("Graph", symbol: "point.3.connected.trianglepath.dotted", target: .graph))
 
-        let favorites = UserDefaults.standard.stringArray(forKey: "favorites") ?? []
-        if !favorites.isEmpty {
-            sidebarStack.addArrangedSubview(sidebarHeader("FAVORITES"))
-            for favorite in favorites.prefix(6) {
-                let button = sidebarButton(favorite, symbol: "star",
-                                           action: #selector(sidebarFavoritePicked(_:)),
-                                           id: "fav:\(favorite)")
-                button.contentTintColor = Neon.cyan
-                sidebarStack.addArrangedSubview(button)
-            }
-        }
-
+        // ACTIVE PROJECTS — real projects, colored dots.
+        let dotColors: [NSColor] = [Neon.orange, Neon.green, Neon.cyan, Neon.purple, Neon.red]
         if let projects = stats?.projects, !projects.isEmpty {
-            sidebarStack.addArrangedSubview(sidebarHeader("PROJECTS"))
-            for project in projects.prefix(6) {
-                let button = sidebarButton("\(project.name) · \(project.count)", symbol: nil,
-                                           action: #selector(sidebarQueryPicked(_:)),
-                                           id: "query:\(project.name)")
-                button.contentTintColor = Neon.purple
-                sidebarStack.addArrangedSubview(button)
+            sidebarStack.setCustomSpacing(16, after: sidebarStack.arrangedSubviews.last!)
+            sidebarStack.addArrangedSubview(sidebarHeader("ACTIVE PROJECTS"))
+            for (index, project) in projects.prefix(6).enumerated() {
+                fullWidth(projectRow(project.name, count: project.count,
+                                     color: dotColors[index % dotColors.count]))
             }
         }
 
-        if let tags = stats?.tags, !tags.isEmpty {
-            sidebarStack.addArrangedSubview(sidebarHeader("TAGS"))
-            let palette = [Neon.pink, Neon.cyan, Neon.purple,
-                           NSColor.systemGreen, NSColor.systemOrange,
-                           NSColor.systemYellow, NSColor.systemTeal, NSColor.systemRed]
-            for (index, tag) in tags.prefix(8).enumerated() {
-                let button = sidebarButton("● \(tag.name)", symbol: nil,
-                                           action: #selector(sidebarQueryPicked(_:)),
-                                           id: "query:\(tag.name)")
-                button.contentTintColor = palette[index % palette.count]
-                sidebarStack.addArrangedSubview(button)
-            }
-        }
+        // QUICK ACTIONS — bordered pill buttons.
+        sidebarStack.setCustomSpacing(16, after: sidebarStack.arrangedSubviews.last!)
+        sidebarStack.addArrangedSubview(sidebarHeader("QUICK ACTIONS"))
+        fullWidth(quickAction("Capture Screenshot", symbol: "camera", shortcut: "⌘S",
+                              action: #selector(quickCapture)))
+        fullWidth(quickAction("New Note", symbol: "square.and.pencil", shortcut: "⌘N",
+                              action: #selector(quickNote)))
+        fullWidth(quickAction("Ask", symbol: "sparkle.magnifyingglass", shortcut: "⌘J",
+                              action: #selector(quickAsk)))
+
+        // SYSTEM STATUS card.
+        sidebarStack.setCustomSpacing(16, after: sidebarStack.arrangedSubviews.last!)
+        fullWidth(statusCard(stats))
+
         highlightSidebar()
+    }
+
+    private func projectRow(_ name: String, count: Int, color: NSColor) -> NSView {
+        let dot = NSTextField(labelWithString: "●")
+        dot.textColor = color
+        dot.font = .systemFont(ofSize: 11)
+        let label = NSTextField(labelWithString: name)
+        label.font = .systemFont(ofSize: 13, weight: .medium)
+        label.textColor = Neon.text
+        label.lineBreakMode = .byTruncatingTail
+        let count = NSTextField(labelWithString: "\(count)")
+        count.font = .systemFont(ofSize: 11)
+        count.textColor = Neon.dim
+        let row = NSStackView(views: [dot, label, NSView(), count])
+        row.orientation = .horizontal
+        row.spacing = 9
+        row.edgeInsets = NSEdgeInsets(top: 5, left: 4, bottom: 5, right: 2)
+        let click = NSClickGestureRecognizer(target: self, action: #selector(projectClicked(_:)))
+        row.addGestureRecognizer(click)
+        row.identifier = NSUserInterfaceItemIdentifier("query:\(name)")
+        return row
+    }
+
+    @objc private func projectClicked(_ g: NSClickGestureRecognizer) {
+        guard let id = g.view?.identifier?.rawValue else { return }
+        searchField.stringValue = String(id.dropFirst("query:".count))
+        showMode(.files); runSearch()
+    }
+
+    private func quickAction(_ title: String, symbol: String, shortcut: String,
+                             action: Selector) -> NSView {
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        icon.contentTintColor = Neon.dim
+        let label = NSTextField(labelWithString: title)
+        label.font = .systemFont(ofSize: 12, weight: .medium)
+        label.textColor = Neon.text
+        let key = NSTextField(labelWithString: shortcut)
+        key.font = .systemFont(ofSize: 11)
+        key.textColor = Neon.dim
+        let row = NSStackView(views: [icon, label, NSView(), key])
+        row.orientation = .horizontal
+        row.spacing = 9
+        row.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
+        Neon.card(row, radius: 8)
+        let click = NSClickGestureRecognizer(target: self, action: action)
+        row.addGestureRecognizer(click)
+        return row
+    }
+
+    private func statusRow(_ label: String, _ value: String) -> NSView {
+        let l = NSTextField(labelWithString: label)
+        l.font = .systemFont(ofSize: 12)
+        l.textColor = Neon.dim
+        let v = NSTextField(labelWithString: value)
+        v.font = .systemFont(ofSize: 12, weight: .semibold)
+        v.textColor = Neon.text
+        let row = NSStackView(views: [l, NSView(), v])
+        row.orientation = .horizontal
+        return row
+    }
+
+    private func statusCard(_ stats: FMStats?) -> NSView {
+        let header = NSTextField(labelWithString: "SYSTEM STATUS")
+        header.font = .boldSystemFont(ofSize: 10)
+        header.textColor = Neon.dim
+        let active = NSTextField(labelWithString: "● Active")
+        active.font = .systemFont(ofSize: 13, weight: .semibold)
+        active.textColor = Neon.green
+        let sub = NSTextField(labelWithString: "Local-first · all systems go")
+        sub.font = .systemFont(ofSize: 11)
+        sub.textColor = Neon.dim
+
+        let stack = NSStackView(views: [header, active, sub])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 3
+        stack.setCustomSpacing(9, after: sub)
+
+        if let stats = stats {
+            stack.addArrangedSubview(divider())
+            stack.addArrangedSubview(statusRow("Memory Items", "\(stats.entries)"))
+            stack.addArrangedSubview(statusRow("Files Tracked", "\(stats.files_tracked)"))
+            stack.addArrangedSubview(statusRow("Graph Nodes", "\(stats.nodes)"))
+            stack.addArrangedSubview(statusRow("Today Captured", "\(stats.today_captures)"))
+            stack.addArrangedSubview(divider())
+            let mb = Double(stats.storage_bytes) / 1_000_000.0
+            stack.addArrangedSubview(statusRow("Storage", String(format: "%.0f MB", mb)))
+        }
+        let card = NSView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
+        ])
+        Neon.card(card, radius: 10)
+        return card
+    }
+
+    private func divider() -> NSView {
+        let line = NSView()
+        line.wantsLayer = true
+        line.layer?.backgroundColor = Neon.border.cgColor
+        line.translatesAutoresizingMaskIntoConstraints = false
+        line.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        return line
+    }
+
+    @objc private func quickCapture() {
+        // Interactive screen selection → lands in a watched folder, agent captures it.
+        let dest = NSHomeDirectory() + "/Desktop"
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        task.arguments = ["-i", "\(dest)/fm-capture.png"]
+        try? task.run()
+        setStatus("screenshot → Desktop; the agent will remember it", busy: false)
+    }
+
+    @objc private func quickNote() {
+        let alert = NSAlert()
+        alert.messageText = "New Note"
+        alert.informativeText = "Saved to your memory and searchable."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 60))
+        field.placeholderString = "what's on your mind…"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let text = field.stringValue.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { return }
+        setStatus("saving note…", busy: true)
+        Backend.runData(["chat", "--json", "Remember this note: \(text)"]) { [weak self] _, _ in
+            self?.setStatus("note saved to memory", busy: false)
+        }
+    }
+
+    @objc private func quickAsk() {
+        showMode(.chat)
+        view.window?.makeFirstResponder(composer)
     }
 
     private func highlightSidebar() {
         for (buttonMode, button) in modeButtons {
-            button.wantsLayer = true
-            button.layer?.cornerRadius = 6
-            button.layer?.backgroundColor = buttonMode == mode
-                ? Neon.pink.withAlphaComponent(0.30).cgColor
-                : NSColor.clear.cgColor
+            let selected = buttonMode == mode
+            button.layer?.backgroundColor = selected
+                ? Neon.cyan.withAlphaComponent(0.20).cgColor : NSColor.clear.cgColor
+            button.layer?.borderWidth = selected ? 1 : 0
+            button.layer?.borderColor = Neon.cyan.withAlphaComponent(0.55).cgColor
+            button.contentTintColor = selected ? Neon.cyan : Neon.dim
+            let color = selected ? Neon.cyan : Neon.text
+            button.attributedTitle = NSAttributedString(
+                string: button.title,
+                attributes: [.foregroundColor: color,
+                             .font: NSFont.systemFont(ofSize: 13, weight: .medium)])
         }
     }
 
