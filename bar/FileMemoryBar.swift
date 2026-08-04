@@ -1883,17 +1883,24 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
             l.alignment = .center
             return l
         })
+        func blank() -> NSView {
+            let v = NSView()
+            v.translatesAutoresizingMaskIntoConstraints = false
+            v.widthAnchor.constraint(equalToConstant: 28).isActive = true
+            v.heightAnchor.constraint(equalToConstant: 28).isActive = true
+            return v
+        }
         let firstWeekday = cal.component(.weekday, from: monthStart) - 1  // 0=Sun
         let daysInMonth = cal.range(of: .day, in: .month, for: monthStart)!.count
         var cells: [NSView] = []
-        for _ in 0..<firstWeekday { cells.append(NSView()) }
+        for _ in 0..<firstWeekday { cells.append(blank()) }
         for dayNum in 1...daysInMonth {
             let d = cal.date(byAdding: .day, value: dayNum - 1, to: monthStart)!
             let iso = fmt.string(from: d)
             cells.append(calendarCell(dayNum: dayNum, iso: iso,
                                       isToday: iso == today, count: counts[iso] ?? 0))
         }
-        while cells.count % 7 != 0 { cells.append(NSView()) }
+        while cells.count % 7 != 0 { cells.append(blank()) }
         for weekStart in stride(from: 0, to: cells.count, by: 7) {
             grid.addRow(with: Array(cells[weekStart..<min(weekStart + 7, cells.count)]))
         }
@@ -2025,6 +2032,20 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
                 self.daysListStack.addArrangedSubview(card)
                 card.leadingAnchor.constraint(equalTo: self.daysListStack.leadingAnchor).isActive = true
                 card.trailingAnchor.constraint(equalTo: self.daysListStack.trailingAnchor,
+                                               constant: -6).isActive = true
+            }
+
+            if !days.isEmpty {
+                let more = NSButton(title: "View More Days ⌄", target: self,
+                                    action: #selector(self.writeTodayJournal))
+                more.bezelStyle = .rounded
+                more.contentTintColor = self.mode == .days ? Neon.dim : Neon.dim
+                more.isEnabled = false
+                more.translatesAutoresizingMaskIntoConstraints = false
+                self.daysListStack.setCustomSpacing(8, after: self.daysListStack.arrangedSubviews.last!)
+                self.daysListStack.addArrangedSubview(more)
+                more.leadingAnchor.constraint(equalTo: self.daysListStack.leadingAnchor).isActive = true
+                more.trailingAnchor.constraint(equalTo: self.daysListStack.trailingAnchor,
                                                constant: -6).isActive = true
             }
 
