@@ -1,0 +1,883 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from file_memory_ai import _sanitize_category, format_tags, infer_file_metadata
+from file_memory_config import (
+    DEFAULT_INDEX_ROOTS,
+    DEFAULT_ORGANIZE_DEST,
+    FILE_MEMORY_BASE_DIR_ENV,
+    SearchFilters,
+    _configure_base_dir_if_missing,
+    _resolve_base_dir,
+    pick_base_dir_interactively,
+    parse_datetime,
+    set_base_dir,
+    normalize_path,
+)
+from file_memory_ops import (
+    _default_watch_origin,
+    _resolve_organize_roots,
+    _resolve_watch_roots,
+    _safe_destination_path,
+    _walk_sort_paths,
+    collect_capture_input,
+    discover_new_files,
+    index_paths,
+)
+from file_memory_search import (
+    _gemini_ask_summary,
+    _ollama_summarize,
+    display_rows,
+    parse_importance_from_query,
+    parse_time_window,
+)
+from file_memory_storage import (
+    _load_metadata_sidecar,
+    ensure_db,
+    add_entry_relation,
+    get_entry_relations,
+    remember_file,
+    search_entries,
+    search_files,
+    xattr_get,
+)
+from file_memory_config import XATTR_META
+
+
+def cmd_index(args: argparse.Namespace) -> None:
+    conn = ensure_db()
+    roots = args.root or ([str(Path("~").expanduser())] if args.all else DEFAULT_INDEX_ROOTS)
+    count = index_paths(
+        conn,
+        roots=roots,
+        include_hidden=args.hidden,
+        max_depth=args.depth,
+        dry_run=args.dry_run,
+    )
+    if args.dry_run:
+        print(f"[dry-run] Would index ~ {count} files")
+    else:
+        print(f"Indexed {count} files.")
+
+
+def cmd_remember(args: argparse.Namespace) -> None:
+    conn = ensure_db()
+    path = normalize_path(args.path)
+    if not path.exists():
+        raise SystemExit(f"Path not found: {path}")
+
+    summary, why, linked_to, origin, importance, tags, notes = collect_capture_input(
+        path,
+        args,
+        interactive=False,
+    )
+
+    entry_id = remember_file(
+        conn=conn,
+        path=path,
+        summary=summary,
+        why=why,
+        linked_to=linked_to,
+        origin=origin,
+        importance=importance,
+        tags=tags,
+        notes=notes,
+        supersedes=args.supersedes,
+        contradicts=args.contradicts,
+    )
+    print(f"Saved memory entry {entry_id} for {path}")
+    print(f"  summary: {summary}")
+    print(f"  why: {why}")
+    if linked_to:
+        print(f"  linked_to: {linked_to}")
+    if origin:
+        print(f"  origin: {origin}")
+    if tags:
+        print(f"  tags: {tags}")
+    print(f"  importance: {importance}")
+
+
+def cmd_capture(args: argparse.Namespace) -> None:
+    conn = ensure_db()
+    path = normalize_path(args.path)
+    if not path.exists():
+        raise SystemExit(f"Path not found: {path}")
+
+    summary, why, linked_to, origin, importance, tags, notes = collect_capture_input(
+        path,
+        args,
+        interactive=True,
+    )
+
+    if not summary:
+        raise SystemExit("Capture requires a summary.")
+
+    entry_id = remember_file(
+        conn=conn,
+        path=path,
+        summary=summary,
+        why=why,
+        linked_to=linked_to,
+        origin=origin,
+        importance=importance,
+        tags=tags,
+        notes=notes,
+        supersedes=args.supersedes,
+        contradicts=args.contradicts,
+    )
+    print(f"Captured memory entry {entry_id} for {path}")
+
+
+def cmd_watch(args: argparse.Namespace) -> None:
+    conn = ensure_db()
+    roots = _resolve_watch_roots(args)
+    if not roots:
+        raise SystemExit("No valid watch roots configured.")
+
+    print("Watching paths:")
+    for raw_root in roots:
+        print(f"  - {raw_root}")
+    print(
+        f"Recursive: {'yes' if args.recursive else 'no'} | include_hidden: {'yes' if args.include_hidden else 'no'} | "
+        f"min_age: {args.min_age}"
+    )
+    print("Press Ctrl+C to stop.")
+
+    seen_paths: set[str] = set()
+    if not args.include_existing:
+        discover_new_files(
+            roots,
+            min_age_seconds=None,
+            seen_paths=seen_paths,
+            recursive=args.recursive,
+            include_hidden=args.include_hidden,
+            max_depth=args.depth,
+        )
+
+    try:
+        while True:
+            new_files = discover_new_files(
+                roots,
+                min_age_seconds=args.min_age,
+                seen_paths=seen_paths,
+                recursive=args.recursive,
+                include_hidden=args.include_hidden,
+                max_depth=args.depth,
+            )
+
+            for path in new_files:
+                print(f"\nDetected new file: {path.name}")
+                has_entry = conn.execute(
+                    "SELECT 1 FROM entries WHERE file_path = ? LIMIT 1",
+                    (str(path),),
+                ).fetchone()
+                if has_entry is not None:
+                    print("  already remembered; skipping")
+                    continue
+
+                if args.auto_capture:
+                    if args.ai:
+                        metadata = infer_file_metadata(
+                            path,
+                            origin_hint=_default_watch_origin(path, roots) or str(path.parent),
+                            model=args.ai_model,
+                            use_gemini=True,
+                        )
+                        summary = args.summary.strip() or metadata.summary
+                        why = args.why.strip() or metadata.why
+                        linked_to = args.linked_to.strip() or metadata.linked_to
+                        origin = args.origin.strip() or metadata.origin
+                        importance = metadata.importance if args.importance is None else args.importance
+                        tags = format_tags(args.tags) or metadata.tags
+                        notes = args.notes
+                    else:
+                        interactive = False
+                else:
+                    if not sys.stdin.isatty():
+                        print("  non-interactive mode: pass --auto-capture to capture with current flags")
+                        continue
+                    confirm = input(f"Capture metadata for {path.name}? [y/N]: ").strip().lower()
+                    if confirm not in {"y", "yes"}:
+                        continue
+                    interactive = True
+
+                if not args.auto_capture or not args.ai:
+                    summary, why, linked_to, origin, importance, tags, notes = collect_capture_input(
+                        path,
+                        args,
+                        interactive=interactive,
+                    )
+                if not origin:
+                    origin = _default_watch_origin(path, roots) or str(path.parent)
+
+                remember_file(
+                    conn=conn,
+                    path=path,
+                    summary=summary,
+                    why=why,
+                    linked_to=linked_to,
+                    origin=origin,
+                    importance=importance,
+                    tags=tags,
+                    notes=notes,
+                    supersedes=None,
+                    contradicts=None,
+                )
+                print(f"Captured memory entry for {path}")
+
+            if args.once:
+                return
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        print("\nStopped.")
+
+
+def cmd_organize(args: argparse.Namespace) -> None:
+    conn = ensure_db()
+    roots = _resolve_organize_roots(args)
+    if not roots:
+        raise SystemExit("No valid organize paths configured.")
+
+    destination_root = normalize_path(args.target_root) if args.target_root else None
+    skip_names = {DEFAULT_ORGANIZE_DEST}
+    if destination_root is not None:
+        skip_names.add(destination_root.name)
+
+    file_rows = _walk_sort_paths(
+        roots,
+        recursive=args.recursive,
+        include_hidden=args.include_hidden,
+        max_depth=args.depth,
+        skip_names=skip_names,
+    )
+    if not file_rows:
+        print("No files found to organize.")
+        return
+
+    print("Organizing paths:")
+    for root in roots:
+        print(f"  - {root}")
+    print(f"Files to process: {len(file_rows)} | dry_run: {'yes' if args.dry_run else 'no'}")
+    if args.no_ai:
+        print("Auto metadata: filename heuristics only")
+    else:
+        print("Auto metadata: Gemini vision + text analysis")
+
+    planned = 0
+    moved = 0
+    remembered = 0
+
+    for source_path, source_root in file_rows:
+        if source_path.parent.name == DEFAULT_ORGANIZE_DEST:
+            continue
+
+        origin_hint = args.origin.strip() or str(source_path.parent)
+        metadata = infer_file_metadata(
+            source_path,
+            origin_hint=origin_hint,
+            model=args.ai_model,
+            use_gemini=not args.no_ai,
+        )
+
+        summary = args.summary.strip() or metadata.summary
+        why = args.why.strip() or metadata.why
+        linked_to = args.linked_to.strip() or metadata.linked_to
+        origin = args.origin.strip() or metadata.origin
+        importance = args.importance if args.importance is not None else metadata.importance
+        tags = format_tags(args.tags) or metadata.tags
+        notes = args.notes.strip() if args.notes else metadata.notes
+        category = _sanitize_category(metadata.category)
+
+        base = destination_root or (source_root / DEFAULT_ORGANIZE_DEST)
+        target_dir = base / category
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_path = _safe_destination_path(target_dir / source_path.name)
+
+        print(f"\n[{source_path.name}]")
+        print(f"  category: {category}")
+        print(f"  summary: {summary}")
+        print(f"  why: {why}")
+        print(f"  linked_to: {linked_to}")
+        print(f"  origin: {origin}")
+        print(f"  importance: {importance}")
+        print(f"  tags: {tags}")
+        print(f"  target: {target_path}")
+
+        planned += 1
+        final_path = source_path
+        if args.dry_run:
+            print("  [dry-run] no changes")
+            continue
+
+        try:
+            if args.move:
+                final_path = target_path
+                if source_path != target_path:
+                    shutil.move(str(source_path), str(target_path))
+                moved += 1
+        except (OSError, shutil.Error) as exc:
+            print(f"  move failed: {exc}")
+            continue
+
+        if args.remember:
+            try:
+                remember_file(
+                    conn=conn,
+                    path=final_path,
+                    summary=summary,
+                    why=why,
+                    linked_to=linked_to,
+                    origin=origin,
+                    importance=importance,
+                    tags=tags,
+                    notes=notes,
+                    supersedes=args.supersedes,
+                    contradicts=args.contradicts,
+                )
+                remembered += 1
+            except Exception as exc:
+                print(f"  failed to save memory entry: {exc}")
+
+    print("\nOrganize complete:")
+    print(f"  planned: {planned}")
+    print(f"  moved: {moved if not args.dry_run else 0}")
+    print(f"  remembered: {remembered if args.remember and not args.dry_run else 0}")
+
+
+def cmd_search(args: argparse.Namespace) -> None:
+    conn = ensure_db()
+    start = parse_datetime(args.since)
+    end = parse_datetime(args.until)
+
+    filters = SearchFilters(
+        query=args.query,
+        start=start,
+        end=end,
+        min_importance=args.min_importance,
+        max_importance=args.max_importance,
+        limit=args.limit,
+    )
+
+    file_rows = search_files(conn, filters)
+    entry_rows = search_entries(conn, filters)
+
+    # remove file duplicates that already have an entry
+    entry_paths = {r["file_path"] for r in entry_rows}
+    file_rows = [r for r in file_rows if r["file_path"] not in entry_paths]
+
+    display_rows("Files with metadata/history", entry_rows[: filters.limit], include_importance=True)
+    display_rows("Indexed files (name/path only)", file_rows[: max(filters.limit - len(entry_rows), 0)])
+
+    if not entry_rows and not file_rows:
+        print("No matches found.")
+
+
+def cmd_ask(args: argparse.Namespace) -> None:
+    conn = ensure_db()
+    q = args.query.strip()
+    start, end = parse_time_window(q)
+    min_imp, max_imp = parse_importance_from_query(q)
+    filters = SearchFilters(
+        query=q,
+        start=start,
+        end=end,
+        min_importance=min_imp,
+        max_importance=max_imp,
+        limit=args.limit,
+    )
+
+    print(f"Query: {q}")
+    if start and end:
+        print(f"Window: {start.isoformat()} -> {end.isoformat()}")
+    if min_imp is not None or max_imp is not None:
+        print(f"Importance filter: {min_imp or 1}..{max_imp or 5}")
+
+    entry_rows = search_entries(conn, filters)
+    if not entry_rows:
+        print("No saved memory entries matched that question.")
+        return
+
+    if args.ai:
+        ai_response = _gemini_ask_summary(q, entry_rows, model=args.ai_model)
+        if ai_response is None:
+            ai_response = _ollama_summarize(q, entry_rows, model=args.ai_model)
+        if ai_response:
+            print("\nAI summary:\n")
+            print(ai_response)
+            return
+        print("\nAI summarization unavailable. Falling back to direct match list.")
+
+    print(f"\nI think you were working on {len(entry_rows)} saved items:\n")
+    for row in entry_rows:
+        print(f"- {row['file_path']} ({row['saved_at']})")
+        if row["summary"]:
+            print(f"  summary: {row['summary']}")
+        if row["why"]:
+            print(f"  why: {row['why']}")
+        if row["linked_to"]:
+            print(f"  linked_to: {row['linked_to']}")
+        if row["origin"]:
+            print(f"  origin: {row['origin']}")
+        print(f"  importance: {row['importance']}  tags: {row['tags'] or 'none'}")
+
+
+def cmd_view(args: argparse.Namespace) -> None:
+    conn = ensure_db()
+    path_arg = args.path
+    target = ""
+
+    candidate_path = Path(path_arg).expanduser()
+    try:
+        entry_id = int(path_arg)
+    except ValueError:
+        entry_id = None
+
+    if entry_id is not None and not candidate_path.exists():
+        # Treat input as an entry ID when path doesn't already exist on disk.
+        row = conn.execute(
+            """
+            SELECT file_path FROM entries WHERE id = ?
+            """,
+            (entry_id,),
+        ).fetchone()
+        if not row:
+            raise SystemExit(f"No entry found with id {path_arg}")
+        target = row["file_path"]
+
+    if not target:
+        try:
+            target = str(normalize_path(path_arg))
+        except SystemExit:
+            raise SystemExit(f"Could not resolve '{path_arg}'")
+
+    if not target:
+        raise SystemExit(f"Could not resolve '{path_arg}'")
+
+    entries = conn.execute(
+        """
+        SELECT id, summary, why, linked_to, origin, importance, tags, notes, saved_at
+        FROM entries
+        WHERE file_path = ?
+        ORDER BY datetime(saved_at) DESC
+        """,
+        (target,),
+    ).fetchall()
+
+    if not entries:
+        print(f"No saved memory entries for {target}")
+    else:
+        print(f"\nEntries for: {target}\n")
+        for row in entries:
+            print(f"[{row['id']}] {row['saved_at']} | importance {row['importance']}")
+            if row["summary"]:
+                print(f"  summary: {row['summary']}")
+            if row["why"]:
+                print(f"  why: {row['why']}")
+            if row["linked_to"]:
+                print(f"  linked_to: {row['linked_to']}")
+            if row["origin"]:
+                print(f"  origin: {row['origin']}")
+            if row["tags"]:
+                print(f"  tags: {row['tags']}")
+            if row["notes"]:
+                print(f"  notes: {row['notes']}")
+
+    indexed = conn.execute(
+        "SELECT indexed_at, last_seen_at, size, inode FROM files WHERE file_path = ?",
+        (target,),
+    ).fetchone()
+    if indexed:
+        print(f"Index metadata: indexed={indexed['indexed_at']}, last_seen={indexed['last_seen_at']}, size={indexed['size']}, inode={indexed['inode']}")
+
+    sidecar = _load_metadata_sidecar(Path(target))
+    if sidecar is not None:
+        import json
+
+        print(f"Metadata sidecar: {json.dumps(sidecar, indent=2)}")
+    else:
+        legacy_meta = xattr_get(Path(target), XATTR_META)
+        if legacy_meta:
+            try:
+                parsed = json.loads(legacy_meta)
+                print(f"Legacy xattr metadata: {json.dumps(parsed, indent=2)}")
+            except json.JSONDecodeError:
+                print(f"Legacy xattr metadata (raw): {legacy_meta}")
+
+
+def cmd_relate(args: argparse.Namespace) -> None:
+    conn = ensure_db()
+    relation_id = add_entry_relation(
+        conn=conn,
+        from_reference=args.source,
+        to_reference=args.target,
+        relation=args.relation,
+        confidence=args.confidence,
+        evidence=args.evidence,
+    )
+    conn.commit()
+    print(f"Created relation {relation_id}: {args.source} --[{args.relation}]--> {args.target}")
+
+
+def cmd_relations(args: argparse.Namespace) -> None:
+    conn = ensure_db()
+    rows = get_entry_relations(conn, args.target)
+    if not rows:
+        print(f"No relations found for {args.target}")
+        return
+
+    print(f"Relations for {args.target}:")
+    for row in rows:
+        print(
+            f'- {row["relation"]} | from {row["from_node"]} ({row["from_label"]}) -> '
+            f'to {row["to_node"]} ({row["to_label"]}) | confidence={row["confidence"]}'
+        )
+        if row["evidence"]:
+            print(f'  evidence: {row["evidence"]}')
+
+
+def cmd_show_db(args: argparse.Namespace) -> None:
+    conn = ensure_db()
+    total_files = conn.execute("SELECT COUNT(*) AS c FROM files").fetchone()["c"]
+    total_entries = conn.execute("SELECT COUNT(*) AS c FROM entries").fetchone()["c"]
+    print(f"Indexed files: {total_files}")
+    print(f"Memory entries: {total_entries}")
+    if args.verbose:
+        recent = conn.execute(
+            """
+            SELECT file_path, saved_at, summary, linked_to, origin, importance
+            FROM entries
+            ORDER BY datetime(saved_at) DESC
+            LIMIT 10
+            """
+        ).fetchall()
+        display_rows("Recent memory entries", recent)
+
+
+def cmd_ui(args: argparse.Namespace) -> None:
+    from pathlib import Path as _Path
+    script = _Path(__file__).with_name("file_memory_ui.py")
+    if not script.exists():
+        raise SystemExit("GUI script missing: file_memory_ui.py")
+    env = os.environ.copy()
+    active_base = os.environ.get(FILE_MEMORY_BASE_DIR_ENV)
+    if _active_base_dir() is not None:
+        active_base = str(_active_base_dir())
+    if active_base:
+        env[FILE_MEMORY_BASE_DIR_ENV] = active_base
+    subprocess.run([sys.executable, str(script)], check=False, env=env)
+
+
+def cmd_mcp(args: argparse.Namespace) -> None:
+    from pathlib import Path as _Path
+    from file_memory_config import _OVERRIDE_BASE_DIR
+
+    script = _Path(__file__).with_name("file_memory_mcp.py")
+    if not script.exists():
+        raise SystemExit("MCP server script missing: file_memory_mcp.py")
+    env = os.environ.copy()
+    active_base = os.environ.get(FILE_MEMORY_BASE_DIR_ENV)
+    if _OVERRIDE_BASE_DIR is not None:
+        active_base = str(_OVERRIDE_BASE_DIR)
+    if args.base_dir is not None:
+        active_base = args.base_dir
+
+    cmd = [sys.executable, str(script)]
+    if active_base:
+        cmd.extend(["--base-dir", active_base])
+        env[FILE_MEMORY_BASE_DIR_ENV] = active_base
+    subprocess.run(cmd, check=False, env=env)
+
+
+def _active_base_dir():
+    from file_memory_config import _resolve_base_dir
+
+    return _resolve_base_dir()
+
+
+def _print_repl_help() -> None:
+    print(
+        """
+File Memory REPL
+
+Commands:
+  base [path]          Show current base directory or set it for this REPL session.
+  set-base [path]       Set metadata storage directory and switch database location.
+  remember <path> ...   Same as `remember` command.
+  capture <path>        Same as `capture` command.
+  relate --from <path|id> --to <path|id> --relation <type>   Create graph relation.
+  relations <path|id>  Show claim-level relations for an entry.
+  search [query]        Same as `search` command.
+  ask <query>           Same as `ask` command.
+  view <path|id>        Same as `view` command.
+  status [--verbose]    Same as `status` command.
+  watch ...             Same as `watch` command.
+  organize ...          Same as `organize` command.
+  ui                    Open the GUI.
+  help / ?              Show this help.
+  exit / quit           Leave REPL.
+        """.strip()
+    )
+
+
+def run_repl(args: argparse.Namespace) -> None:
+    _configure_base_dir_if_missing(
+        args.base_dir,
+        prompt_if_tty=sys.stdin.isatty(),
+    )
+    parser = build_parser(include_repl=False)
+
+    print("Entering file_memory REPL. Type help or ? for command list.")
+    print(f"Metadata base: {_resolve_base_dir()}")
+    print("Tip: use `base` to see and change save location.")
+    while True:
+        try:
+            raw = input("file_memory> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nbye")
+            break
+
+        if not raw:
+            continue
+
+        lower = raw.lower()
+        if lower in {"exit", "quit", "q"}:
+            print("bye")
+            break
+        if lower in {"help", "?"}:
+            _print_repl_help()
+            continue
+
+        try:
+            tokens = shlex.split(raw)
+        except ValueError as err:
+            print(f"Cannot parse command: {err}")
+            continue
+        if not tokens:
+            continue
+
+        if tokens[0] in {"base", "set-base"}:
+            path = tokens[1] if len(tokens) > 1 else ""
+            if not path:
+                path = pick_base_dir_interactively(str(_resolve_base_dir()))
+            set_base_dir(path)
+            print(f"Metadata base set to: {_resolve_base_dir()}")
+            continue
+
+        if tokens[0] == "clear":
+            os.system("clear")
+            continue
+
+        try:
+            command_args = parser.parse_args(tokens)
+        except (SystemExit, argparse.ArgumentError):
+            continue
+
+        if not hasattr(command_args, "func"):
+            _print_repl_help()
+            continue
+
+        if command_args.base_dir is not None:
+            set_base_dir(command_args.base_dir)
+
+        _configure_base_dir_if_missing(
+            command_args.base_dir,
+            prompt_if_tty=False,
+        )
+
+        if command_args.command in {"ui"}:
+            cmd_ui(command_args)
+            continue
+
+        command_args.func(command_args)
+
+
+def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="file_memory — lightweight local file search + file-context memory",
+        exit_on_error=False,
+    )
+    parser.add_argument(
+        "--base-dir",
+        default=None,
+        help="Store catalog + sidecar metadata in this directory (default ~/.file_memory). Also supports FILE_MEMORY_BASE_DIR.",
+    )
+    subparsers = parser.add_subparsers(dest="command")
+
+    p_index = subparsers.add_parser("index", help="Index directories and mark files with lightweight metadata")
+    p_index.add_argument("--root", action="append", help="Directory to index (repeatable).")
+    p_index.add_argument("--all", action="store_true", help="Index entire home directory. Use with caution.")
+    p_index.add_argument("--hidden", action="store_true", help="Include dotfiles and hidden folders.")
+    p_index.add_argument("--depth", type=int, default=None, help="Max recursion depth from each root.")
+    p_index.add_argument("--dry-run", action="store_true", help="Scan but do not write catalog or central metadata sidecar.")
+    p_index.set_defaults(func=cmd_index)
+
+    p_rem = subparsers.add_parser("remember", help="Attach metadata to a file and store a memory note.")
+    p_rem.add_argument("path", help="File path to remember.")
+    p_rem.add_argument("--summary", default="", help="What the item is / short summary.")
+    p_rem.add_argument("--why", default="", help="Why you saved this.")
+    p_rem.add_argument("--linked-to", default="", help="Project/task/context this is linked to.")
+    p_rem.add_argument("--origin", default="", help="Source/origin of the file.")
+    p_rem.add_argument("--importance", type=int, default=3, choices=range(1, 6), help="Importance 1-5.")
+    p_rem.add_argument("--tags", default="", help="Comma-separated tags.")
+    p_rem.add_argument("--notes", default="", help="Longer notes.")
+    p_rem.add_argument("--supersedes", default="", help="Entry ID or path that this memory supersedes.")
+    p_rem.add_argument("--contradicts", default="", help="Entry ID or path that this memory contradicts.")
+    p_rem.set_defaults(func=cmd_remember)
+
+    p_capture = subparsers.add_parser("capture", help="Interactive prompt to capture why/linkage metadata for a file.")
+    p_capture.add_argument("path", help="File path to capture metadata for.")
+    p_capture.add_argument("--summary", default="", help="What the item is / short summary.")
+    p_capture.add_argument("--why", default="", help="Why you saved this.")
+    p_capture.add_argument("--linked-to", default="", help="Project/task/context this is linked to.")
+    p_capture.add_argument("--origin", default="", help="Source/origin of the file.")
+    p_capture.add_argument("--importance", type=int, default=3, choices=range(1, 6), help="Importance 1-5.")
+    p_capture.add_argument("--tags", default="", help="Comma-separated tags.")
+    p_capture.add_argument("--notes", default="", help="Longer notes.")
+    p_capture.add_argument("--supersedes", default="", help="Entry ID or path that this memory supersedes.")
+    p_capture.add_argument("--contradicts", default="", help="Entry ID or path that this memory contradicts.")
+    p_capture.set_defaults(func=cmd_capture)
+
+    p_relate = subparsers.add_parser("relate", help="Create a typed relation between two existing entries.")
+    p_relate.add_argument("--from", dest="source", required=True, help="Source entry ID or file path.")
+    p_relate.add_argument("--to", dest="target", required=True, help="Target entry ID or file path.")
+    p_relate.add_argument(
+        "--relation",
+        default="supports",
+        choices=sorted(["supports", "refines", "depends_on", "supersedes", "about", "related_to", "relates_to", "evidence_for", "contradicts"]),
+        help="Relation type.",
+    )
+    p_relate.add_argument("--confidence", type=float, default=3.0, help="Relation confidence (1-5).")
+    p_relate.add_argument("--evidence", default="", help="Optional evidence notes.")
+    p_relate.set_defaults(func=cmd_relate)
+
+    p_relations = subparsers.add_parser("relations", help="Show relations around an entry.")
+    p_relations.add_argument("target", help="Entry ID or file path.")
+    p_relations.set_defaults(func=cmd_relations)
+
+    p_search = subparsers.add_parser("search", help="Search indexed files and memory entries.")
+    p_search.add_argument("query", nargs="?", default="", help="Free text query.")
+    p_search.add_argument("--since", default=None, help="Filter from ISO date/time (YYYY-MM-DD or ISO8601).")
+    p_search.add_argument("--until", default=None, help="Filter until ISO date/time (YYYY-MM-DD or ISO8601).")
+    p_search.add_argument("--min-importance", type=int, default=None, choices=range(1, 6))
+    p_search.add_argument("--max-importance", type=int, default=None, choices=range(1, 6))
+    p_search.add_argument("--limit", type=int, default=25)
+    p_search.set_defaults(func=cmd_search)
+
+    p_ask = subparsers.add_parser("ask", help="Natural language query, e.g. 'what was i working on last week'")
+    p_ask.add_argument("query")
+    p_ask.add_argument("--ai", action="store_true", help="Summarize matches using Gemini when available; fallback to Ollama.")
+    p_ask.add_argument("--ai-model", default=None, help="Optional Gemini model name (Gemini default: gemini-2.5-flash).")
+    p_ask.add_argument("--limit", type=int, default=30)
+    p_ask.set_defaults(func=cmd_ask)
+
+    p_view = subparsers.add_parser("view", help="View memory timeline for a file path or entry ID.")
+    p_view.add_argument("path")
+    p_view.set_defaults(func=cmd_view)
+
+    p_show = subparsers.add_parser("status", help="Show database stats.")
+    p_show.add_argument("--verbose", action="store_true")
+    p_show.set_defaults(func=cmd_show_db)
+
+    p_ui = subparsers.add_parser("ui", help="Open the simple GUI search app.")
+    p_ui.set_defaults(func=cmd_ui)
+
+    p_mcp = subparsers.add_parser("mcp", help="Run File Memory as an MCP stdio server.")
+    p_mcp.set_defaults(func=cmd_mcp)
+
+    p_watch = subparsers.add_parser("watch", help="Watch file directories and capture new files as they appear.")
+    p_watch.add_argument("--path", action="append", help="Directory to watch (repeatable).")
+    p_watch.add_argument("--all", action="store_true", help="Watch entire home directory recursively. Use with caution.")
+    p_watch.add_argument("--recursive", action="store_true", default=True, help="Scan watched directories recursively.")
+    p_watch.add_argument("--no-recursive", action="store_false", dest="recursive", help="Disable recursive walk (top-level only).")
+    p_watch.add_argument("--depth", type=int, default=None, help="Optional max recursion depth from each root.")
+    p_watch.add_argument("--include-hidden", action="store_true", help="Include dotfiles and hidden directories.")
+    p_watch.add_argument("--interval", type=float, default=8.0, help="Polling interval in seconds.")
+    p_watch.add_argument(
+        "--min-age",
+        type=float,
+        default=8.0,
+        help="Minimum file age before prompting capture.",
+    )
+    p_watch.add_argument(
+        "--include-existing",
+        action="store_true",
+        help="Include files already present at startup.",
+    )
+    p_watch.add_argument(
+        "--auto-capture",
+        action="store_true",
+        help="Capture new files automatically without interactive prompts.",
+    )
+    p_watch.add_argument(
+        "--ai",
+        action="store_true",
+        help="Use Gemini to auto-fill metadata when --auto-capture is enabled.",
+    )
+    p_watch.add_argument("--ai-model", default=None, help="Gemini model for auto-capture (e.g. gemini-2.5-flash).")
+    p_watch.add_argument("--once", action="store_true", help="Run one poll cycle then exit.")
+    p_watch.add_argument("--summary", default="", help="Default summary for --auto-capture.")
+    p_watch.add_argument("--why", default="", help="Default 'why' for --auto-capture.")
+    p_watch.add_argument("--linked-to", default="", help="Default linked_to for --auto-capture.")
+    p_watch.add_argument("--origin", default="", help="Default origin for --auto-capture.")
+    p_watch.add_argument("--importance", type=int, default=None, choices=range(1, 6), help="Default importance for --auto-capture.")
+    p_watch.add_argument("--tags", default="", help="Default tags for --auto-capture.")
+    p_watch.add_argument("--notes", default="", help="Default notes for --auto-capture.")
+    p_watch.set_defaults(func=cmd_watch)
+
+    p_organize = subparsers.add_parser("organize", help="Auto-tag and sort files into category folders.")
+    p_organize.add_argument("--path", action="append", help="Directory to organize (repeatable).")
+    p_organize.add_argument("--all", action="store_true", help="Sort common default folders: Desktop, Documents, Downloads, Pictures, Movies, Music.")
+    p_organize.add_argument("--recursive", action="store_true", default=True, help="Scan directories recursively.")
+    p_organize.add_argument("--no-recursive", action="store_false", dest="recursive", help="Disable recursive scan.")
+    p_organize.add_argument("--depth", type=int, default=None, help="Optional max recursion depth from each root.")
+    p_organize.add_argument("--include-hidden", action="store_true", help="Include dotfiles and hidden directories.")
+    p_organize.add_argument("--dry-run", action="store_true", help="Print planned moves only; do not move or write memory.")
+    p_organize.add_argument("--target-root", default="", help="Destination root for sorted folders (defaults per source to <source>/Organized).")
+    p_organize.add_argument("--no-ai", action="store_true", help="Use filename heuristics only and skip Gemini metadata inference.")
+    p_organize.add_argument("--no-move", action="store_false", dest="move", help="Only propose folder names; do not move files.")
+    p_organize.add_argument("--no-remember", action="store_false", dest="remember", help="Skip memory entry creation.")
+    p_organize.add_argument("--ai-model", default=None, help="Optional Gemini model for metadata inference.")
+    p_organize.add_argument("--summary", default="", help="Optional summary override.")
+    p_organize.add_argument("--why", default="", help="Optional 'why' override.")
+    p_organize.add_argument("--linked-to", default="", help="Optional linked_to override.")
+    p_organize.add_argument("--origin", default="", help="Optional source/origin override.")
+    p_organize.add_argument("--importance", type=int, choices=range(1, 6), default=None, help="Optional importance override (1-5).")
+    p_organize.add_argument("--tags", default="", help="Optional tag override (comma-separated).")
+    p_organize.add_argument("--notes", default="", help="Optional notes.")
+    p_organize.add_argument("--supersedes", default="", help="Apply same supersedes relation to each remembered item.")
+    p_organize.add_argument("--contradicts", default="", help="Apply same contradicts relation to each remembered item.")
+    p_organize.set_defaults(func=cmd_organize, move=True, remember=True)
+
+    if include_repl:
+        p_repl = subparsers.add_parser("repl", help="Start interactive REPL in this terminal.")
+        p_repl.set_defaults(func=run_repl)
+
+    return parser
+
+
+def main() -> None:
+    parser = build_parser(include_repl=True)
+    args = parser.parse_args()
+
+    if not args.command:
+        args.command = "repl"
+        args.func = run_repl
+
+    _configure_base_dir_if_missing(
+        getattr(args, "base_dir", None),
+        prompt_if_tty=(args.command == "repl" and sys.stdin.isatty()),
+    )
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,348 @@
+# file_memory
+
+`file_memory` is a lightweight macOS-friendly script that does two things:
+
+1) indexes files and keeps a local catalog, and
+2) lets you attach and query memory metadata for files (`summary`, `why`, `linked_to`, `origin`, `importance`, `tags`, `notes`).
+
+It uses:
+- local SQLite database + metadata sidecars rooted at `~/.file_memory`:
+  - `~/.file_memory/catalog.sqlite`
+  - `~/.file_memory/metadata_sidecar/`
+
+You can redirect all metadata output to a specific directory.  
+When you run REPL mode, it will always ask for the metadata directory at startup (press Enter to accept the default). This controls both the DB and the sidecar files.
+
+```bash
+FILE_MEMORY_BASE_DIR=/path/to/metadata/root python3 file_memory.py ...
+```
+
+or per command:
+
+```bash
+python3 file_memory.py --base-dir /path/to/metadata/root status
+```
+
+The path is treated as a folder; if you pass a file path, its parent folder is used.
+This keeps metadata in one place instead of writing per-file metadata attributes.
+
+For Gemini-powered metadata (free-tier API usage):
+
+- Set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) in your environment.
+- Default model is `gemini-2.5-flash`.
+
+## Install / run
+
+From this folder:
+
+```bash
+python3 file_memory.py --help
+```
+
+Make it executable if you want:
+
+```bash
+chmod +x file_memory.py
+./file_memory.py --help
+```
+
+## Common workflow
+
+### 1) Index directories
+
+```bash
+python3 file_memory.py index --root ~/Documents --root ~/Desktop --depth 3
+```
+
+Use `--all` to scan your full home directory (careful), or add `--dry-run` first.
+
+### 2) Save context for a file
+
+```bash
+python3 file_memory.py remember ~/Documents/notes/project.txt \
+  --summary "architecture notes" \
+  --why "I was building the local memory system" \
+  --linked-to "file_memory project" \
+  --origin "local notes repo" \
+  --importance 4 \
+  --tags "planning,work" \
+  --notes "Used these notes for the memory feature design."
+```
+
+You can also connect it to existing entries:
+
+```bash
+python3 file_memory.py remember ~/Downloads/report-v2.pdf \
+  --summary "report draft v2" \
+  --why "Replacing older draft" \
+  --supersedes ~/Downloads/report-v1.pdf \
+  --contradicts "/tmp/old-report.txt"
+```
+
+### 2b) Quick capture flow (for downloaded files)
+
+`capture` is interactive and prompts for why you saved it, linkage, and source.
+
+```bash
+python3 file_memory.py capture ~/Downloads/report.pdf
+```
+
+Example prompts:
+
+- Summary: what this file is
+- Why: why you downloaded/saved it
+- Linked to: project/task/person it belongs to
+- Origin: where it came from (browser, email, etc.)
+- Importance / tags / notes
+
+You can create explicit typed links between memories at any time:
+
+```bash
+python3 file_memory.py relate --from ~/Downloads/report-v2.pdf --to ~/Downloads/report-v1.pdf --relation supersedes --evidence "latest draft"
+python3 file_memory.py relations ~/Downloads/report-v2.pdf
+```
+
+Supported relation types include: `supports`, `refines`, `depends_on`, `supersedes`,
+`about`, `related_to`, `relates_to`, `evidence_for`, `contradicts`.
+
+If you want this to happen automatically as files land in a folder, run:
+
+```bash
+python3 file_memory.py watch --path ~/Downloads --once --interval 8 --min-age 8 --auto-capture
+```
+
+Without `--auto-capture`, it prompts for each new file and asks if you want to capture now.
+
+To auto-fill summary/tags/category using Gemini while watching, add:
+
+```bash
+python3 file_memory.py watch --path ~/Downloads --auto-capture --ai
+```
+
+`watch` can run on all files under multiple paths:
+
+```bash
+python3 file_memory.py watch --path ~/Desktop --path ~/Documents --path ~/Projects --interval 10 --min-age 10
+```
+
+To scan your whole home directory, use `--all` (large + slower, use with care):
+
+```bash
+python3 file_memory.py watch --all --auto-capture
+```
+
+You can also disable recursion (`--no-recursive`) if you only want top-level changes.
+
+### 2c) Auto-sort and clean folders (desktop + every selected folder)
+
+Use `organize` to infer tags/category and move files into folder buckets:
+
+```bash
+python3 file_memory.py organize --path ~/Desktop --dry-run
+python3 file_memory.py organize --path ~/Desktop --target-root ~/Desktop/Sorted
+python3 file_memory.py organize --all --dry-run --no-ai
+```
+
+You can also run against multiple paths:
+
+```bash
+python3 file_memory.py organize --path ~/Desktop --path ~/Downloads --path ~/Documents --target-root ~/Desktop/Sorted
+```
+
+`organize` can run with or without Gemini:
+
+- default: Gemini metadata (for category/summary/tags/why/origin)
+- `--no-ai`: use filename-based fallback metadata
+
+Memory entry creation is enabled by default.
+
+- `--no-remember` disables memory writes if you only want physical sorting.
+
+### 3) Search later
+
+```bash
+python3 file_memory.py search planning --since 2026-07-01 --until 2026-08-03
+python3 file_memory.py search --min-importance 4
+python3 file_memory.py search
+```
+
+Note: `ask` and `search` operate on remembered entries (files you captured with
+`remember`, `capture`, or `watch --auto-capture`). Unremembered files are still visible via `search`, but they won’t be included in `ask` answers unless remembered.
+
+### 4) Ask natural-language-style questions
+
+```bash
+python3 file_memory.py ask "what was i working on last week"
+python3 file_memory.py ask "what was i doing yesterday"
+python3 file_memory.py ask "important files this week"
+python3 file_memory.py ask "what was i working on this week" --ai
+```
+
+`ask --ai` uses Gemini first. If Gemini is not configured/available, it falls back to local Ollama.
+
+### MCP (Model Context Protocol) tool server
+
+You can run File Memory as an MCP server so another model can call it as a tool (for search/ask/remember/view/status/index workflows):
+
+```bash
+python3 /Users/lukekist/file_memory/file_memory_mcp.py
+```
+
+You can also launch MCP via the existing CLI entrypoint:
+
+```bash
+python3 file_memory.py mcp --base-dir /path/to/metadata/root
+```
+
+Quick one-click launcher:
+
+```bash
+cp /Users/lukekist/file_memory/launch_file_memory_mcp.command ~/Desktop/FileMemory-MCP.command
+```
+
+For an MCP host config, add a server entry similar to:
+
+```json
+{
+  "mcpServers": {
+    "file-memory": {
+      "command": "/usr/bin/python3",
+      "args": ["/Users/lukekist/file_memory/file_memory.py", "mcp"]
+    }
+  }
+}
+```
+
+Optional: keep metadata in a fixed location for all model calls:
+
+```json
+{
+  "mcpServers": {
+    "file-memory": {
+      "command": "/usr/bin/python3",
+      "args": ["/Users/lukekist/file_memory/file_memory.py", "mcp"],
+      "env": {
+        "FILE_MEMORY_BASE_DIR": "/path/to/metadata/root"
+      }
+    }
+  }
+}
+```
+
+Or pass `--base-dir` directly:
+
+```json
+{
+  "mcpServers": {
+    "file-memory": {
+      "command": "/usr/bin/python3",
+      "args": ["/Users/lukekist/file_memory/file_memory.py", "mcp", "--base-dir", "/path/to/metadata/root"]
+    }
+  }
+}
+```
+
+Available MCP tools:
+
+- `search`: semantic/keyword lookup over entries + indexed files
+- `ask`: natural-language query and optional AI summary
+- `remember`: save metadata for a path
+- `relate`: create a typed relation between memories
+- `relations`: inspect all relations touching an entry
+- `view`: inspect path or entry ID timeline
+- `status`: show db counts and recent items
+- `index`: one-pass index command for given paths
+- `set_base_dir`: switch metadata root for the session
+- `index_screenshot_folder`: index macOS screenshot output path
+
+### Track macOS screenshots (including temporary capture locations)
+
+If you need to track the folder where macOS is writing screenshots, first check the configured location:
+
+```bash
+defaults read com.apple.screencapture location
+```
+
+Then index that location:
+
+```bash
+python3 file_memory.py index --root /var/folders/.../NSIRD_screencaptureui_.../
+```
+
+You can also track it continuously while you work:
+
+```bash
+python3 file_memory.py watch --path "/var/folders/.../NSIRD_screencaptureui_.../" --auto-capture --min-age 2 --once
+```
+
+Or use MCP tool `index_screenshot_folder` (it will resolve the macOS configured path when available and index that folder by default).
+
+### 5) Inspect one item
+
+```bash
+python3 file_memory.py view 1
+python3 file_memory.py view ~/Documents/notes/project.txt
+```
+
+### 6) Check health
+
+```bash
+python3 file_memory.py status --verbose
+```
+
+### 7) Run as a terminal REPL (recommended)
+
+```bash
+python3 file_memory.py repl
+```
+
+In REPL mode, it asks where metadata should be stored, then keeps you inside one terminal session with commands:
+
+  - `base` or `set-base <path>` (change where metadata is saved for the current REPL session)
+- `search`, `ask`, `remember`, `capture`, `relate`, `relations`, `view`, `status`, `watch`, `organize`, `ui`
+- `help` (command help), `exit`
+
+Tip: if you want a double-click launcher:
+
+```bash
+cp /Users/lukekist/file_memory/launch_file_memory_repl.command ~/Desktop/FileMemory-REPL.command
+```
+
+### Watch command options
+
+- `--interval` poll interval seconds (default `8`)
+- `--min-age` file must be at least this old before capture prompts (seconds, default `8`)
+- `--include-existing` include files already present at startup
+- `--path` one or more paths to watch (defaults to common user folders)
+- `--all` watch the entire home directory recursively
+- `--recursive` / `--no-recursive` control recursive traversal (recursive is default)
+- `--include-hidden` include dotfiles/hidden folders while watching
+- `--once` run one pass and exit
+- `--auto-capture` capture without interactive prompts using default flags
+- `--ai` auto-fill metadata with Gemini when `--auto-capture` is active
+
+## Quick open your search UI (one click / one command)
+
+There is a simple GUI launcher with a top header and a **"Search Everything"** button:
+
+```bash
+python3 file_memory.py ui
+```
+
+- Click **Search Everything** in the header to scan all indexed files.
+- Type text and click **Search** to filter.
+- Double-click any row to open that file in Finder.
+
+If you want it clickable from Finder/Dock:
+
+```bash
+cp /Users/lukekist/file_memory/launch_file_memory_ui.command ~/Desktop/FileMemory-Search.command
+```
+
+Drag `FileMemory-Search.command` to your Dock or keep it on Desktop for one-click launch.
+
+## Notes
+
+- Indexing writes visibility metadata in the central database.
+- `remember` saves `"why this matters"` in the central DB and metadata sidecar.
+- `organize` and `watch --ai` are optional AI-driven flows; without `--ai` flags the core tool remains local.
