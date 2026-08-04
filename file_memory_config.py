@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Optional
 
 
+FILE_MEMORY_VERSION = "0.5.0"
+
 DEFAULT_BASE_DIR = Path.home() / ".file_memory"
 FILE_MEMORY_BASE_DIR_ENV = "FILE_MEMORY_BASE_DIR"
 

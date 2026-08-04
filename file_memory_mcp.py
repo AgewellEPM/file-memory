@@ -18,6 +18,7 @@ from typing import Any, Callable, Optional
 
 from file_memory_config import (
     DEFAULT_INDEX_ROOTS,
+    FILE_MEMORY_VERSION,
     SearchFilters,
     XATTR_META,
     _resolve_base_dir,
@@ -501,6 +502,10 @@ def _list_tools() -> list[dict[str, Any]]:
                     "query": {"type": "string", "description": "Natural-language question."},
                     "ai": {"type": "boolean", "description": "Enable AI summary output."},
                     "ai_model": {"type": "string", "description": "Optional Gemini model override."},
+                    "since": {"type": "string", "description": "ISO date/time lower bound when the query has no time phrase."},
+                    "until": {"type": "string", "description": "ISO date/time upper bound (bare date = through end of day)."},
+                    "min_importance": {"type": "integer", "minimum": 1, "maximum": 5},
+                    "max_importance": {"type": "integer", "minimum": 1, "maximum": 5},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 500},
                     "base_dir": {"type": "string"},
                 },
@@ -637,7 +642,7 @@ def handle_message(msg: dict[str, Any]) -> None:
             # is compatible across published stdio revisions).
             "protocolVersion": requested if isinstance(requested, str) and requested else "2024-11-05",
             "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "file-memory", "version": "0.4.0"},
+            "serverInfo": {"name": "file-memory", "version": FILE_MEMORY_VERSION},
         }
         _send_response(_build_protocol_response(req_id, result=result))
         return

@@ -1253,14 +1253,45 @@ def migrate_file_path(conn: sqlite3.Connection, old_path: Path, new_path: Path) 
             )
         conn.execute("UPDATE entries SET file_path=? WHERE file_path=?", (new_str, old_str))
         now = iso_now()
+        # Claim/context nodes carry file_path but are not uniqueness-
+        # constrained on it — blanket repoint is safe for them.
         conn.execute(
-            "UPDATE memory_nodes SET file_path=?, updated_at=? WHERE file_path=?",
+            "UPDATE memory_nodes SET file_path=?, updated_at=? WHERE file_path=? AND node_type != 'file'",
             (new_str, now, old_str),
         )
-        conn.execute(
-            "UPDATE memory_nodes SET detail=? WHERE node_type='file' AND file_path=?",
-            (f"file:{new_path.parent}", new_str),
-        )
+        # File nodes ARE unique on (node_type, file_path). If the destination
+        # already has one (moving onto a previously tracked path), merge into
+        # it instead of violating the index and aborting the migration.
+        old_node = conn.execute(
+            "SELECT id FROM memory_nodes WHERE node_type='file' AND file_path=? LIMIT 1",
+            (old_str,),
+        ).fetchone()
+        if old_node is not None:
+            existing = conn.execute(
+                "SELECT id FROM memory_nodes WHERE node_type='file' AND file_path=? AND id != ? LIMIT 1",
+                (new_str, old_node["id"]),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    "UPDATE memory_nodes SET file_path=?, detail=?, updated_at=? WHERE id=?",
+                    (new_str, f"file:{new_path.parent}", now, old_node["id"]),
+                )
+            else:
+                conn.execute(
+                    "UPDATE memory_relations SET from_node=?, updated_at=? WHERE from_node=?",
+                    (existing["id"], now, old_node["id"]),
+                )
+                conn.execute(
+                    "UPDATE memory_relations SET to_node=?, updated_at=? WHERE to_node=?",
+                    (existing["id"], now, old_node["id"]),
+                )
+                # Repointing can produce degenerate self-relations; drop them.
+                conn.execute("DELETE FROM memory_relations WHERE from_node = to_node")
+                conn.execute(
+                    "UPDATE memory_nodes SET status='superseded', updated_at=? WHERE id=?",
+                    (now, old_node["id"]),
+                )
+                touch_node(conn, int(existing["id"]), bump=0.2)
         conn.execute("DELETE FROM files WHERE file_path=?", (old_str,))
         conn.commit()
     except Exception:

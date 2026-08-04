@@ -408,6 +408,32 @@ class TestMigrateOnMove(BaseDirTestCase):
         self.assertTrue(new_sidecar.exists())
         self.assertIn(str(new), new_sidecar.read_text())
 
+    def test_move_onto_previously_tracked_path_merges_file_nodes(self) -> None:
+        # Codex P2: destination already has an active file node -> the
+        # unique (node_type, file_path) index must not abort migration.
+        conn = ensure_db()
+        dest = self.make_file("shared.txt", "old occupant")
+        remember_file(conn, dest, "old occupant", "w", "", "", 3, "", "")
+        source = self.make_file("incoming.txt", "new content")
+        entry_id = remember_file(conn, source, "incoming doc", "w", "", "", 3, "", "")
+
+        # Simulate an overwrite-move onto the tracked destination path.
+        shutil.move(str(source), str(dest))
+        migrate_file_path(conn, source, dest)  # must not raise
+
+        row = conn.execute("SELECT file_path FROM entries WHERE id=?", (entry_id,)).fetchone()
+        self.assertEqual(row["file_path"], str(dest))
+        active_dest_nodes = conn.execute(
+            "SELECT COUNT(*) AS c FROM memory_nodes WHERE node_type='file' AND file_path=? AND status='active'",
+            (str(dest),),
+        ).fetchone()["c"]
+        self.assertEqual(active_dest_nodes, 1, "exactly one active file node after merge")
+        stale = conn.execute(
+            "SELECT COUNT(*) AS c FROM memory_nodes WHERE file_path=? AND status='active'",
+            (str(source),),
+        ).fetchone()["c"]
+        self.assertEqual(stale, 0, "no active nodes may keep pointing at the old path")
+
     def test_organize_calls_migration_after_move(self) -> None:
         # Source pin: the organize command must migrate memory after shutil.move.
         source = (PROJECT_DIR / "file_memory_cli.py").read_text()
@@ -533,6 +559,14 @@ class TestMcpProtocol(BaseDirTestCase):
 
         with self.assertRaises(ValueError):
             cmd_launcher(argparse.Namespace(kind=["bogus"], dest=str(self.tmp)))
+
+    def test_ask_tool_schema_exposes_supported_filters(self) -> None:
+        # Codex P3: the server parses these; the schema must advertise them.
+        from file_memory_mcp import _list_tools
+
+        ask = next(t for t in _list_tools() if t["name"] == "ask")
+        for field in ("since", "until", "min_importance", "max_importance"):
+            self.assertIn(field, ask["inputSchema"]["properties"], field)
 
     def test_mcp_module_never_prints_to_stdout(self) -> None:
         source = (PROJECT_DIR / "file_memory_mcp.py").read_text()
@@ -807,6 +841,41 @@ class TestUnreadableRootsAreLoud(BaseDirTestCase):
             f"{walks} os.walk call(s) but only {with_handler} pass onerror=_walk_error — "
             "a silent walk hides TCC denials",
         )
+
+
+# ---------------------------------------------------------------------------
+# Shippability: version + doctor
+# ---------------------------------------------------------------------------
+
+class TestShippability(BaseDirTestCase):
+    def test_version_flag(self) -> None:
+        from file_memory_cli import build_parser
+        from file_memory_config import FILE_MEMORY_VERSION
+
+        stdout = io.StringIO()
+        with mock.patch("sys.stdout", stdout), self.assertRaises(SystemExit):
+            build_parser().parse_args(["--version"])
+        self.assertIn(FILE_MEMORY_VERSION, stdout.getvalue())
+
+    def test_doctor_runs_and_reports(self) -> None:
+        from file_memory_doctor import cmd_doctor
+
+        stdout = io.StringIO()
+        try:
+            with mock.patch("sys.stdout", stdout):
+                cmd_doctor(argparse.Namespace())
+        except SystemExit:
+            pass  # failures on a CI-like env are acceptable; output must exist
+        output = stdout.getvalue()
+        self.assertIn("doctor", output)
+        self.assertIn("catalog opens", output)
+
+    def test_mcp_version_matches_project_version(self) -> None:
+        from file_memory_config import FILE_MEMORY_VERSION
+
+        source = (PROJECT_DIR / "file_memory_mcp.py").read_text()
+        self.assertIn('FILE_MEMORY_VERSION', source)
+        self.assertNotIn('"version": "0.', source, "no hardcoded version strings")
 
 
 if __name__ == "__main__":

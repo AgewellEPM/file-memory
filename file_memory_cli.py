@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 
 from file_memory_agent import cmd_agent, cmd_bar, cmd_launcher
+from file_memory_config import FILE_MEMORY_VERSION
+from file_memory_doctor import cmd_doctor
 from file_memory_ai import _sanitize_category, format_tags, infer_file_metadata
 from file_memory_config import (
     DEFAULT_INDEX_ROOTS,
@@ -770,6 +772,9 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
         default=None,
         help="Store catalog + sidecar metadata in this directory (default ~/.file_memory). Also supports FILE_MEMORY_BASE_DIR.",
     )
+    parser.add_argument(
+        "--version", action="version", version=f"file_memory {FILE_MEMORY_VERSION}"
+    )
     subparsers = parser.add_subparsers(dest="command")
 
     p_index = subparsers.add_parser("index", help="Index directories and mark files with lightweight metadata")
@@ -877,6 +882,9 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_agent.add_argument("--interval", type=float, default=15.0, help="Poll interval seconds.")
     p_agent.add_argument("--min-age", type=float, default=10.0, help="Min file age before capture.")
     p_agent.set_defaults(func=cmd_agent)
+
+    p_doctor = subparsers.add_parser("doctor", help="Run health checks (paste output into bug reports).")
+    p_doctor.set_defaults(func=cmd_doctor)
 
     p_bar = subparsers.add_parser(
         "bar", help="Build (if needed) and launch the FileMemoryBar menu bar app."
