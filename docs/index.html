@@ -73,13 +73,24 @@
   .privacy a { color: #6ee7ff !important; }
   footer { font-size: 13px; color: #6b7495; }
   footer a { color: #ff2da0; text-decoration: none; text-shadow: 0 0 8px rgba(255,45,160,.4); }
+  .pillars { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 36px; }
+  .pillar {
+    background: rgba(10,10,22,.6); border: 1px solid rgba(120,45,255,.35);
+    border-radius: 12px; padding: 18px; box-shadow: 0 0 18px rgba(120,45,255,.15);
+  }
+  .pillar .pi { color: #ff2da0; font-size: 20px; text-shadow: 0 0 12px rgba(255,45,160,.8); }
+  .pillar h3 { font-size: 16px; margin: 8px 0 6px; color: #eaf6ff; }
+  .pillar p { font-size: 13px; color: #9aa3bd; line-height: 1.5; }
+  .pillar em { color: #6ee7ff; font-style: normal; }
+  @media (max-width: 640px) { .pillars { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
 <main>
   <h1><img src="assets/icon.png" alt="" style="height:44px;vertical-align:-8px;margin-right:10px;filter:drop-shadow(0 0 10px rgba(0,200,255,.7)) drop-shadow(0 0 18px rgba(255,45,160,.5))">file_<span>memory</span></h1>
-  <p class="tag">Your Mac remembers every file — what it is, why you saved it —
-  <strong>locally</strong>. Ask in plain English. Native menu bar. Zero cloud by default.</p>
+  <p class="tag">Your computer's long-term memory. Every file, every day, every
+  hour of work — captured <strong>locally</strong>, asked in plain English,
+  built into a history that's truly yours.</p>
 
   <div class="install">
     <code id="cmd">/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/AgewellEPM/file-memory/main/install.sh)"</code>
@@ -91,13 +102,33 @@
 
   <img class="shot" src="assets/bar-screenshot.png" alt="file_memory menu bar app: search, ask, visual file results">
 
+  <div class="pillars">
+    <div class="pillar">
+      <div class="pi">◉</div>
+      <h3>It captures itself</h3>
+      <p>Files landing on your Desktop or Downloads are read by a local vision
+      model — what each one is, and <em>why it mattered</em>. You do nothing.</p>
+    </div>
+    <div class="pillar">
+      <div class="pi">◉</div>
+      <h3>You just ask</h3>
+      <p><em>“what did I do today.” “banking screenshots last week.”</em> Plain
+      English. It answers grounded in your real files and shows them.</p>
+    </div>
+    <div class="pillar">
+      <div class="pi">◉</div>
+      <h3>It becomes your history</h3>
+      <p>A Day Capsule writes itself each night. Hours per project. A living
+      memory graph. Time Machine + Git + Spotlight + a model that knows you.</p>
+    </div>
+  </div>
+
   <ul class="points">
-    <li>Files landing on your Desktop or Downloads are auto-captured — a local
-        vision model writes what each one is and why it matters</li>
-    <li>Ask naturally: <em>“what did I do today”</em>, <em>“banking screenshots last week”</em></li>
-    <li>Daily journal, auto-written from what your computer actually saw</li>
+    <li>Bring <em>any</em> model — your Claude or ChatGPT subscription (keyless),
+        Gemini, Grok, DeepSeek, Qwen, or fully local. Vision required; it picks.</li>
     <li>Talk to it — a conversational model that keeps memory about you and your projects</li>
-    <li>Tags flow into Finder and Spotlight; menu bar app is native Swift, not Electron</li>
+    <li>Track your work automatically: which files, how long, what came next — all local</li>
+    <li>Tags flow into Finder and Spotlight; native Swift menu bar app, not Electron</li>
   </ul>
 
   <div class="privacy">

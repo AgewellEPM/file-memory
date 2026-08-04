@@ -99,6 +99,7 @@ struct FMStats: Decodable {
     let today_captures: Int
     let today_conversations: Int
     let today_learned: Int
+    let today_active_seconds: Int?
     let storage_bytes: Int
     let base_dir: String
     let topics: [FMTopic]
@@ -474,7 +475,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
     // MARK: layout
 
     override func loadView() {
-        searchField.placeholderString = "Search memory…"
+        searchField.placeholderString = "Search files, days, topics…  ⌘K"
         searchField.delegate = self
         searchField.target = self
         searchField.action = #selector(searchSubmitted)
@@ -929,9 +930,34 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
                 self.setStatus("dashboard failed — \(error?.prefix(60) ?? "")", busy: false)
                 return
             }
+            // First-run teaching state: an empty catalog gets a welcome, not
+            // a wall of zeros.
+            if stats.entries == 0 {
+                let title = NSTextField(labelWithString: "Your Mac is about to start remembering.")
+                title.font = .boldSystemFont(ofSize: 18)
+                title.textColor = Neon.cyan
+                Neon.glow(title, Neon.cyan, radius: 8, opacity: 0.6)
+                let body = NSTextField(wrappingLabelWithString:
+                    "Nothing captured yet. Drop a file on your Desktop or Downloads and " +
+                    "the agent describes it — locally — and remembers why it mattered.\n\n" +
+                    "Then ask it anything in Chat, browse your day in Logs, or watch the " +
+                    "memory graph fill in.")
+                body.font = .systemFont(ofSize: 13)
+                body.textColor = Neon.text
+                let cta = NSTextField(labelWithString: "Tip: ⌘K searches from anywhere · ⌘1–5 switch views")
+                cta.font = .systemFont(ofSize: 12)
+                cta.textColor = Neon.dim
+                for view in [title, body, cta] { self.homeStack.addArrangedSubview(view) }
+                self.setStatus("ready — drop a file to begin", busy: false)
+                self.rebuildSidebar(stats: stats)
+                return
+            }
+            let activeSecs = stats.today_active_seconds ?? 0
+            let activeLabel = activeSecs > 0
+                ? "\(activeSecs / 3600)h \((activeSecs % 3600) / 60)m" : "—"
             let cards = NSStackView(views: [
                 self.statCard(number: "\(stats.today_captures)", caption: "CAPTURED TODAY", color: Neon.cyan),
-                self.statCard(number: "\(stats.today_conversations)", caption: "CONVERSATIONS", color: Neon.pink),
+                self.statCard(number: activeLabel, caption: "ACTIVE TIME", color: Neon.pink),
                 self.statCard(number: "\(stats.today_learned)", caption: "LEARNED", color: Neon.purple),
                 self.statCard(number: "\(stats.entries)", caption: "MEMORY ITEMS", color: Neon.cyan),
             ])
@@ -1881,6 +1907,11 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate {
                     gAppDelegate?.showSettings()
                     return nil
                 }
+                // ⌘K — jump to universal search from anywhere.
+                if event.charactersIgnoringModifiers?.lowercased() == "k" {
+                    self.view.window?.makeFirstResponder(self.searchField)
+                    return nil
+                }
             }
             if event.keyCode == 53 {
                 gAppDelegate?.closeMain()
@@ -2064,19 +2095,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             existing.orderOut(nil)
             return
         }
+        var firstOpen = false
         if window == nil {
+            firstOpen = true
             let w = NSWindow(contentViewController: MainViewController())
             w.title = "File Memory"
-            w.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+            w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             w.titleVisibility = .hidden
             w.titlebarAppearsTransparent = true
             w.isMovableByWindowBackground = true
             w.backgroundColor = Neon.bg
             w.isReleasedWhenClosed = false
             w.appearance = NSAppearance(named: .darkAqua)
+            w.minSize = NSSize(width: 820, height: 560)
+            // Native window memory: reopens where the user left it.
+            w.setFrameAutosaveName("FileMemoryMainWindow")
             window = w
         }
-        window!.center()
+        // Center only the first ever open; afterward honor the saved frame.
+        if firstOpen && window!.frameAutosaveName.isEmpty {
+            window!.center()
+        } else if firstOpen && window!.frame.origin == .zero {
+            window!.center()
+        }
         NSApp.activate(ignoringOtherApps: true)
         window!.makeKeyAndOrderFront(nil)
     }
