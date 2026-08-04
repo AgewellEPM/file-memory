@@ -45,6 +45,7 @@ from file_memory_storage import (
     ensure_db,
     add_entry_relation,
     get_entry_relations,
+    migrate_file_path,
     remember_file,
     search_entries,
     search_files,
@@ -333,6 +334,10 @@ def cmd_organize(args: argparse.Namespace) -> None:
                 final_path = target_path
                 if source_path != target_path:
                     shutil.move(str(source_path), str(target_path))
+                    try:
+                        migrate_file_path(conn, source_path, target_path)
+                    except Exception as exc:
+                        print(f"  memory migration failed: {exc}", file=sys.stderr)
                 moved += 1
         except (OSError, shutil.Error) as exc:
             print(f"  move failed: {exc}")

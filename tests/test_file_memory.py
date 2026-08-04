@@ -348,5 +348,57 @@ class TestStorageCorrectness(BaseDirTestCase):
             os.chmod(sidecar_dir, 0o755)
 
 
+# ---------------------------------------------------------------------------
+# Task 7 — memories follow moved files
+# ---------------------------------------------------------------------------
+
+from file_memory_config import _metadata_sidecar_path  # noqa: E402
+from file_memory_storage import migrate_file_path  # noqa: E402
+
+
+class TestMigrateOnMove(BaseDirTestCase):
+    def test_move_migrates_entries_files_nodes_and_sidecar(self) -> None:
+        old = self.make_file("report.pdf")
+        conn = ensure_db()
+        entry_id = remember_file(
+            conn, old, "quarterly report", "board prep", "acme", "email", 4, "work", ""
+        )
+
+        new_dir = self.tmp / "Organized" / "PDFs"
+        new_dir.mkdir(parents=True)
+        new = new_dir / "report.pdf"
+        shutil.move(str(old), str(new))
+        migrate_file_path(conn, old, new)
+
+        # entries follow
+        row = conn.execute("SELECT file_path FROM entries WHERE id=?", (entry_id,)).fetchone()
+        self.assertEqual(row["file_path"], str(new))
+        # files row follows (old gone, new present)
+        self.assertIsNone(
+            conn.execute("SELECT 1 FROM files WHERE file_path=?", (str(old),)).fetchone()
+        )
+        self.assertIsNotNone(
+            conn.execute("SELECT 1 FROM files WHERE file_path=?", (str(new),)).fetchone()
+        )
+        # graph nodes follow
+        stale_nodes = conn.execute(
+            "SELECT COUNT(*) AS c FROM memory_nodes WHERE file_path=?", (str(old),)
+        ).fetchone()["c"]
+        self.assertEqual(stale_nodes, 0)
+        # sidecar follows (old key removed, new key present, content repointed)
+        self.assertFalse(_metadata_sidecar_path(old).exists())
+        new_sidecar = _metadata_sidecar_path(new)
+        self.assertTrue(new_sidecar.exists())
+        self.assertIn(str(new), new_sidecar.read_text())
+
+    def test_organize_calls_migration_after_move(self) -> None:
+        # Source pin: the organize command must migrate memory after shutil.move.
+        source = (PROJECT_DIR / "file_memory_cli.py").read_text()
+        move_idx = source.find("shutil.move(str(source_path), str(target_path))")
+        migrate_idx = source.find("migrate_file_path(conn, source_path, target_path)")
+        self.assertGreater(move_idx, 0)
+        self.assertGreater(migrate_idx, move_idx, "migrate_file_path must follow the move")
+
+
 if __name__ == "__main__":
     unittest.main()

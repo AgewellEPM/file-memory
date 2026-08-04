@@ -1164,6 +1164,69 @@ def remember_file(
     return entry_id
 
 
+def migrate_file_path(conn: sqlite3.Connection, old_path: Path, new_path: Path) -> None:
+    """Repoint all stored memory at a file's new location after a move.
+
+    Without this, organize orphans every existing entry, files row, graph
+    node, and sidecar the moment it relocates a file — the exact history
+    this tool exists to keep.
+    """
+    old_str, new_str = str(old_path), str(new_path)
+    if old_str == new_str:
+        return
+
+    try:
+        # entries.file_path has a FK to files(file_path): the new parent row
+        # must exist before children can point at it, and the old parent row
+        # can only go once no child references it.
+        if new_path.exists():
+            upsert_file_record(conn, new_path)
+        else:
+            conn.execute(
+                """
+                INSERT INTO files(file_path, size, inode, mtime, indexed_at, last_seen_at)
+                SELECT ?, size, inode, mtime, indexed_at, last_seen_at
+                FROM files WHERE file_path=?
+                ON CONFLICT(file_path) DO NOTHING
+                """,
+                (new_str, old_str),
+            )
+        conn.execute("UPDATE entries SET file_path=? WHERE file_path=?", (new_str, old_str))
+        now = iso_now()
+        conn.execute(
+            "UPDATE memory_nodes SET file_path=?, updated_at=? WHERE file_path=?",
+            (new_str, now, old_str),
+        )
+        conn.execute(
+            "UPDATE memory_nodes SET detail=? WHERE node_type='file' AND file_path=?",
+            (f"file:{new_path.parent}", new_str),
+        )
+        conn.execute("DELETE FROM files WHERE file_path=?", (old_str,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+    # The sidecar is keyed by a hash of the path, so it must be rewritten
+    # under the new key. Best effort, loud on failure — DB already migrated.
+    old_sidecar = _metadata_sidecar_path(old_path)
+    if old_sidecar.exists():
+        try:
+            with open(old_sidecar, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+            payload["file_path"] = new_str
+            new_sidecar = _metadata_sidecar_path(new_path)
+            new_sidecar.parent.mkdir(parents=True, exist_ok=True)
+            with open(new_sidecar, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+            old_sidecar.unlink()
+        except (OSError, json.JSONDecodeError) as exc:
+            print(
+                f"[file_memory] WARNING: could not migrate sidecar {old_path} -> {new_path}: {exc}",
+                file=sys.stderr,
+            )
+
+
 def search_entries(conn: sqlite3.Connection, filters: SearchFilters) -> list[sqlite3.Row]:
     terms = tokenize(filters.query or "")
     if not terms:
