@@ -288,6 +288,38 @@ def cmd_organize(args: argparse.Namespace) -> None:
         max_depth=args.depth,
         skip_names=skip_names,
     )
+
+    if getattr(args, "plan", False):
+        # Permission-mode contract: a fast, deterministic plan (heuristic
+        # categories, no AI, no writes) that chat shows the user BEFORE
+        # anything moves. Executing with --no-ai reproduces it exactly.
+        import json as _json
+
+        from file_memory_ai import _fallback_category, _sanitize_category
+
+        moves = []
+        categories: dict = {}
+        for source_path, source_root in file_rows:
+            if source_path.parent.name == DEFAULT_ORGANIZE_DEST:
+                continue
+            category = _sanitize_category(_fallback_category(source_path))
+            base = destination_root or (source_root / DEFAULT_ORGANIZE_DEST)
+            moves.append({
+                "source": str(source_path),
+                "target": str(base / category / source_path.name),
+                "category": category,
+            })
+            categories[category] = categories.get(category, 0) + 1
+        print(_json.dumps({
+            "roots": roots,
+            "total": len(moves),
+            "categories": categories,
+            "creates_folders": sorted(categories),
+            "moves": moves[:400],
+            "truncated": max(0, len(moves) - 400),
+        }, ensure_ascii=False))
+        return
+
     if not file_rows:
         print("No files found to organize.")
         return
@@ -390,6 +422,84 @@ def cmd_organize(args: argparse.Namespace) -> None:
 
 def _rows_to_dicts(rows) -> list:
     return [{key: row[key] for key in row.keys()} for row in rows]
+
+
+def cmd_tag(args: argparse.Namespace) -> None:
+    """Retag the latest entry for a path (backs the toolbar tag editor)."""
+    from file_memory_ai import format_tags
+    from file_memory_storage import publish_finder_tags
+
+    conn = ensure_db()
+    target = str(normalize_path(args.path))
+    tags = format_tags(args.tags)
+    row = conn.execute(
+        "SELECT id FROM entries WHERE file_path=? ORDER BY datetime(saved_at) DESC LIMIT 1",
+        (target,),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"No memory entry for {target} — remember it first.")
+    conn.execute("UPDATE entries SET tags=? WHERE id=?", (tags, row["id"]))
+    conn.commit()
+    if getattr(args, "finder_tags", True):
+        publish_finder_tags(Path(target), tags)
+    print(f"Tags for {target}: {tags or '(cleared)'}")
+
+
+def cmd_stats(args: argparse.Namespace) -> None:
+    """Memory-system dashboard numbers (backs the bar's Home view)."""
+    import json as _json
+    from datetime import date as _date
+
+    conn = ensure_db()
+    today = _date.today().isoformat()
+
+    def one(sql: str, *params) -> int:
+        return conn.execute(sql, params).fetchone()[0]
+
+    base = _resolve_base_dir()
+    storage_bytes = sum(
+        f.stat().st_size for f in base.rglob("*") if f.is_file()
+    )
+    topics = conn.execute(
+        """
+        SELECT label, temperature, touch_count FROM memory_nodes
+        WHERE node_type='context' AND status='active'
+        ORDER BY temperature DESC, touch_count DESC LIMIT 10
+        """
+    ).fetchall()
+    projects = conn.execute(
+        """
+        SELECT linked_to AS name, COUNT(*) AS count FROM entries
+        WHERE COALESCE(linked_to,'') != ''
+        GROUP BY linked_to ORDER BY count DESC LIMIT 10
+        """
+    ).fetchall()
+    payload = {
+        "entries": one("SELECT COUNT(*) FROM entries"),
+        "files_tracked": one("SELECT COUNT(*) FROM files"),
+        "nodes": one("SELECT COUNT(*) FROM memory_nodes WHERE status='active'"),
+        "relations": one("SELECT COUNT(*) FROM memory_relations WHERE status='active'"),
+        "today_captures": one("SELECT COUNT(*) FROM entries WHERE date(saved_at)=?", today),
+        "today_conversations": one(
+            "SELECT COUNT(DISTINCT file_path) FROM entries WHERE date(saved_at)=? AND COALESCE(tags,'') LIKE '%conversation%'",
+            today,
+        ),
+        "today_learned": one(
+            "SELECT COUNT(*) FROM memory_nodes WHERE node_type='context' AND date(created_at)=?",
+            today,
+        ),
+        "storage_bytes": storage_bytes,
+        "base_dir": str(base),
+        "topics": [{"label": t["label"], "temperature": t["temperature"]} for t in topics],
+        "projects": [{"name": p["name"], "count": p["count"]} for p in projects],
+    }
+    if getattr(args, "json", False):
+        print(_json.dumps(payload, ensure_ascii=False, default=str))
+        return
+    print(f"Memory items: {payload['entries']} · Files tracked: {payload['files_tracked']}")
+    print(f"Graph: {payload['nodes']} nodes, {payload['relations']} relations")
+    print(f"Today: {payload['today_captures']} captures, {payload['today_learned']} learned")
+    print(f"Storage: {payload['storage_bytes'] / 1e6:.1f} MB at {payload['base_dir']}")
 
 
 def cmd_info(args: argparse.Namespace) -> None:
@@ -964,7 +1074,18 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_models.add_argument("action", nargs="?", choices=["status", "use", "test"], default="status")
     p_models.add_argument("provider", nargs="?", default=None)
     p_models.add_argument("model", nargs="?", default=None)
+    p_models.add_argument("--json", action="store_true", help="Machine-readable status (for UIs).")
     p_models.set_defaults(func=cmd_models)
+
+    p_tag = subparsers.add_parser("tag", help="Replace tags on the latest entry for a path.")
+    p_tag.add_argument("path")
+    p_tag.add_argument("--tags", default="", help="Comma-separated tags (empty clears).")
+    p_tag.add_argument("--no-finder-tags", action="store_false", dest="finder_tags")
+    p_tag.set_defaults(func=cmd_tag)
+
+    p_stats = subparsers.add_parser("stats", help="Memory-system dashboard numbers.")
+    p_stats.add_argument("--json", action="store_true")
+    p_stats.set_defaults(func=cmd_stats)
 
     p_bar = subparsers.add_parser(
         "bar", help="Build (if needed) and launch the FileMemoryBar menu bar app."
@@ -1068,6 +1189,7 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_organize.add_argument("--supersedes", default="", help="Apply same supersedes relation to each remembered item.")
     p_organize.add_argument("--contradicts", default="", help="Apply same contradicts relation to each remembered item.")
     p_organize.add_argument("--no-finder-tags", action="store_false", dest="finder_tags", help="Skip writing native Finder tags (Spotlight) on capture.")
+    p_organize.add_argument("--plan", action="store_true", help="Print a JSON move plan (no AI, no writes) for approval flows.")
     p_organize.set_defaults(func=cmd_organize, move=True, remember=True)
 
     if include_repl:

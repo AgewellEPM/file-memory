@@ -544,6 +544,13 @@ def cmd_models(args: argparse.Namespace) -> None:
 
     # status
     config = load_config()
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "default": config.get("ai_provider"),
+            "default_model": config.get("ai_model"),
+            "providers": provider_status(),
+        }, ensure_ascii=False))
+        return
     default = config.get("ai_provider") or "(auto: first ready, local preferred)"
     print(f"AI providers — default: {default}\n")
     for provider in provider_status():

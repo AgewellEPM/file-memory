@@ -133,16 +133,22 @@ def compose_markdown(day: date, rows: list, capsule: dict, learned: list, conver
         groups[_group_label(row)].append(row)
     total = max(1, len(rows))
 
-    parts.append("## \U0001F4C2 PROJECTS")
-    for label in sorted(groups, key=lambda k: -len(groups[k])):
-        share = len(groups[label]) / total
-        parts.append(f"### {label}  {_bar(share)}  {len(groups[label])} item(s)")
-        for row in groups[label]:
-            time_part = (row["saved_at"] or "")[11:16]
-            parts.append(f"- {time_part} \u2014 **{Path(row['file_path']).name}**: {row['summary'] or ''}")
-            if row["why"]:
-                parts.append(f"  - why: {row['why']}")
+    if not rows and not git_activity:
+        parts.append("No files were created or captured on this day, and no commits landed.")
         parts.append("")
+        return "\n".join(parts)
+
+    if rows:
+        parts.append("## \U0001F4C2 PROJECTS")
+        for label in sorted(groups, key=lambda k: -len(groups[k])):
+            share = len(groups[label]) / total
+            parts.append(f"### {label}  {_bar(share)}  {len(groups[label])} item(s)")
+            for row in groups[label]:
+                time_part = (row["saved_at"] or "")[11:16]
+                parts.append(f"- {time_part} \u2014 **{Path(row['file_path']).name}**: {row['summary'] or ''}")
+                if row["why"]:
+                    parts.append(f"  - why: {row['why']}")
+            parts.append("")
 
     captured = [r for r in rows if Path(r["file_path"]).suffix.lower() in IMAGE_EXTS]
     if captured:

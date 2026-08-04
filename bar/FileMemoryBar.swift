@@ -1,7 +1,7 @@
-// FileMemoryBar v2 — menu bar front-end for file_memory.
-// Three views of one memory: Files (what you have), Days (what happened),
-// Chat (talk to it). Design rationale: docs/UX_BAR_PLAN.md (NN/g-grounded).
-// Thin UI: all logic lives behind the python CLI's --json contracts.
+// FileMemoryBar v3 — native window front-end for file_memory.
+// Home (dashboard) · Files (Finder-grade toolbar) · Days (capsule reader
+// with inline images) · Chat (grounded, source rail, permission-mode
+// actions). Design: docs/UX_BAR_PLAN.md. Thin UI over the CLI's --json.
 
 import AppKit
 import Foundation
@@ -11,7 +11,7 @@ weak var gAppDelegate: AppDelegate?
 // MARK: - Synthwave palette
 
 enum Neon {
-    static let bg = NSColor(srgbRed: 0.030, green: 0.030, blue: 0.070, alpha: 1)       // near-black
+    static let bg = NSColor(srgbRed: 0.030, green: 0.030, blue: 0.070, alpha: 1)
     static let panel = NSColor(srgbRed: 0.060, green: 0.055, blue: 0.110, alpha: 1)
     static let cyan = NSColor(srgbRed: 0.00, green: 0.78, blue: 1.00, alpha: 1)
     static let pink = NSColor(srgbRed: 1.00, green: 0.18, blue: 0.63, alpha: 1)
@@ -51,8 +51,6 @@ struct FMIndexedFile: Decodable {
 struct FMResponse: Decodable {
     let entries: [FMEntry]
     let files: [FMIndexedFile]?
-    let mode: String?
-    let window: [String?]?
 }
 
 struct FMChatSource: Decodable {
@@ -68,17 +66,12 @@ struct FMChatResponse: Decodable {
     let error: String?
 }
 
-struct FMInfo: Decodable {
-    let version: String
-    let base_dir: String
-}
+struct FMInfo: Decodable { let version: String; let base_dir: String }
 
 struct FMViewRelation: Decodable {
     let relation: String
     let from: String?
     let to: String?
-    let from_file: String?
-    let to_file: String?
 }
 
 struct FMViewResponse: Decodable {
@@ -87,16 +80,52 @@ struct FMViewResponse: Decodable {
     let relations: [FMViewRelation]
 }
 
+struct FMPlan: Decodable {
+    let total: Int
+    let categories: [String: Int]
+    let creates_folders: [String]
+    let truncated: Int
+}
+
+struct FMTopic: Decodable { let label: String; let temperature: Double? }
+struct FMProject: Decodable { let name: String; let count: Int }
+
+struct FMStats: Decodable {
+    let entries: Int
+    let files_tracked: Int
+    let nodes: Int
+    let relations: Int
+    let today_captures: Int
+    let today_conversations: Int
+    let today_learned: Int
+    let storage_bytes: Int
+    let base_dir: String
+    let topics: [FMTopic]
+    let projects: [FMProject]
+}
+
+struct FMProvider: Decodable {
+    let name: String
+    let ready: Bool
+    let vision: Bool
+    let detail: String
+    let note: String
+}
+
+struct FMModels: Decodable {
+    let `default`: String?
+    let default_model: String?
+    let providers: [FMProvider]
+}
+
 enum Backend {
-    // <project>/bar/FileMemoryBar.app -> <project>
     static var projectDir: URL {
         URL(fileURLWithPath: Bundle.main.bundlePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
     }
 
-    static func runData(_ args: [String], timeout: TimeInterval = 240,
-                        completion: @escaping (Data?, String?) -> Void) {
+    static func runData(_ args: [String], completion: @escaping (Data?, String?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
@@ -113,9 +142,6 @@ enum Backend {
             let errData = err.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
             DispatchQueue.main.async {
-                // stdout passes through even on nonzero exit: doctor exits 1
-                // when it finds failures, and that report IS the output the
-                // user needs.
                 let errText = process.terminationStatus == 0 ? nil
                     : (String(data: errData, encoding: .utf8) ?? "backend error")
                 completion(data.isEmpty ? nil : data, errText)
@@ -123,132 +149,110 @@ enum Backend {
         }
     }
 
-    static func search(_ query: String, completion: @escaping (FMResponse?, String?) -> Void) {
-        runData(["search", query, "--json", "--limit", "40"]) { data, err in
-            guard err == nil, let data = data,
-                  let response = try? JSONDecoder().decode(FMResponse.self, from: data) else {
-                completion(nil, err ?? "could not parse results")
-                return
-            }
-            completion(response, nil)
-        }
-    }
-
-    static func chat(_ message: String, completion: @escaping (FMChatResponse?, String?) -> Void) {
-        runData(["chat", "--json", message]) { data, err in
-            guard err == nil, let data = data,
-                  let response = try? JSONDecoder().decode(FMChatResponse.self, from: data) else {
-                completion(nil, err ?? "could not parse reply")
-                return
-            }
-            completion(response, nil)
-        }
-    }
-
-    static func info(completion: @escaping (FMInfo?) -> Void) {
-        runData(["info"]) { data, _ in
-            guard let data = data else { completion(nil); return }
-            completion(try? JSONDecoder().decode(FMInfo.self, from: data))
-        }
-    }
-
-    static func view(_ path: String, completion: @escaping (FMViewResponse?, String?) -> Void) {
-        runData(["view", path, "--json"]) { data, err in
+    static func decode<T: Decodable>(_ args: [String], _ type: T.Type,
+                                     completion: @escaping (T?, String?) -> Void) {
+        runData(args) { data, err in
             if err == nil, let data = data,
-               let response = try? JSONDecoder().decode(FMViewResponse.self, from: data) {
-                completion(response, nil)
+               let value = try? JSONDecoder().decode(type, from: data) {
+                completion(value, nil)
                 return
             }
-            // Diagnosable failure: surface what the backend actually said.
             let raw = data.flatMap { String(data: $0, encoding: .utf8) } ?? "(no output)"
-            completion(nil, err ?? "unparseable details: \(raw.prefix(200))")
+            completion(nil, err ?? "unparseable: \(raw.prefix(200))")
         }
     }
 }
 
-// MARK: - File result row
+// MARK: - File result row (selectable, Finder-style)
 
 final class ResultRow: NSStackView {
     let path: String
-    var onSelect: ((String) -> Void)?
+    var entry: FMEntry?
+    var onSelect: ((ResultRow) -> Void)?
+    var onActivate: ((String) -> Void)?
 
-    init(path: String, title: String, subtitle: String, exists: Bool) {
+    var isSelectedRow = false {
+        didSet {
+            wantsLayer = true
+            layer?.cornerRadius = 6
+            layer?.backgroundColor = isSelectedRow
+                ? Neon.pink.withAlphaComponent(0.22).cgColor
+                : NSColor.clear.cgColor
+        }
+    }
+
+    init(path: String, title: String, subtitle: String, exists: Bool, compact: Bool) {
         self.path = path
         super.init(frame: .zero)
         orientation = .horizontal
         alignment = .centerY
-        spacing = 8
-        edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
+        spacing = 10
+        edgeInsets = NSEdgeInsets(top: compact ? 3 : 6, left: 10, bottom: compact ? 3 : 6, right: 10)
 
-        let thumb = NSImageView()
-        thumb.translatesAutoresizingMaskIntoConstraints = false
-        thumb.widthAnchor.constraint(equalToConstant: 44).isActive = true
-        thumb.heightAnchor.constraint(equalToConstant: 44).isActive = true
-        thumb.imageScaling = .scaleProportionallyUpOrDown
-        let ext = (path as NSString).pathExtension.lowercased()
-        let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp"]
-        if exists, imageExts.contains(ext), let img = NSImage(contentsOfFile: path) {
-            thumb.image = img
-        } else {
-            thumb.image = NSWorkspace.shared.icon(forFile: path)
+        if !compact {
+            let thumb = NSImageView()
+            thumb.translatesAutoresizingMaskIntoConstraints = false
+            thumb.widthAnchor.constraint(equalToConstant: 40).isActive = true
+            thumb.heightAnchor.constraint(equalToConstant: 40).isActive = true
+            thumb.imageScaling = .scaleProportionallyUpOrDown
+            let ext = (path as NSString).pathExtension.lowercased()
+            let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp"]
+            if exists, imageExts.contains(ext), let img = NSImage(contentsOfFile: path) {
+                thumb.image = img
+            } else {
+                thumb.image = NSWorkspace.shared.icon(forFile: path)
+            }
+            Neon.glow(thumb, Neon.pink, radius: 5, opacity: 0.45)
+            addArrangedSubview(thumb)
         }
-        addArrangedSubview(thumb)
 
         let text = NSStackView()
         text.orientation = .vertical
         text.alignment = .leading
         text.spacing = 1
-        Neon.glow(thumb, Neon.pink, radius: 6, opacity: 0.55)
         let name = NSTextField(labelWithString: title)
         name.font = .systemFont(ofSize: 13, weight: .semibold)
         name.textColor = exists ? Neon.text : Neon.dim.withAlphaComponent(0.5)
         name.lineBreakMode = .byTruncatingMiddle
-        let sub = NSTextField(labelWithString: subtitle)
-        sub.font = .systemFont(ofSize: 11)
-        sub.textColor = Neon.dim
-        sub.lineBreakMode = .byTruncatingTail
         text.addArrangedSubview(name)
-        text.addArrangedSubview(sub)
+        if !subtitle.isEmpty {
+            let sub = NSTextField(labelWithString: subtitle)
+            sub.font = .systemFont(ofSize: 11)
+            sub.textColor = Neon.dim
+            sub.lineBreakMode = .byTruncatingTail
+            text.addArrangedSubview(sub)
+        }
         addArrangedSubview(text)
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         addArrangedSubview(spacer)
 
-        let reveal = NSButton(title: "Finder", target: self, action: #selector(revealInFinder))
-        reveal.bezelStyle = .rounded
-        reveal.controlSize = .small
-        reveal.contentTintColor = Neon.cyan
-        addArrangedSubview(reveal)
-
-        // Click-to-drill-down on the content area only (buttons keep their
-        // own clicks). Open moves into the detail pane per the UX plan.
-        for target in [thumb, text] {
-            let click = NSClickGestureRecognizer(target: self, action: #selector(rowSelected))
-            click.numberOfClicksRequired = 1
-            target.addGestureRecognizer(click)
-        }
+        let single = NSClickGestureRecognizer(target: self, action: #selector(clicked))
+        single.numberOfClicksRequired = 1
+        addGestureRecognizer(single)
+        let double = NSClickGestureRecognizer(target: self, action: #selector(activated))
+        double.numberOfClicksRequired = 2
+        addGestureRecognizer(double)
     }
 
     required init?(coder: NSCoder) { fatalError("unused") }
 
-    @objc func rowSelected() { onSelect?(path) }
-    @objc func openFile() { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
-    @objc func revealInFinder() {
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-    }
+    @objc private func clicked() { onSelect?(self) }
+    @objc private func activated() { onActivate?(path) }
 }
 
 // MARK: - Main view controller
 
-final class MainViewController: NSViewController {
-    enum Mode: Int { case files = 0, days = 1, chat = 2 }
+final class MainViewController: NSViewController, NSSearchFieldDelegate {
+    enum Mode: Int { case home = 0, files = 1, days = 2, chat = 3 }
+    enum Grouping: String { case none = "None", project = "Project", kind = "Kind", date = "Date" }
 
-    private var mode: Mode = .files
+    private var mode: Mode = .home
     private var baseDir: URL?
 
     private let segmented = NSSegmentedControl(
-        labels: ["Files", "Days", "Chat"], trackingMode: .selectOne,
+        labels: ["Home", "Files", "Logs", "Chat"], trackingMode: .selectOne,
         target: nil, action: nil
     )
     private let searchField = NSSearchField()
@@ -257,33 +261,42 @@ final class MainViewController: NSViewController {
     private let spinner = NSProgressIndicator()
     private let contentContainer = NSView()
 
-    // Files mode
-    private let filesStack = NSStackView()
-    private var filesScroll = NSScrollView()
-    private var currentPaths: [String] = []
-    private let revealAllButton = NSButton()
+    // Home
+    private var homeView = NSView()
+    private let homeStack = NSStackView()
 
-    // Days mode
+    // Files
+    private var filesView = NSView()
+    private let filesStack = NSStackView()
+    private var lastResponse: FMResponse?
+    private var selectedRow: ResultRow?
+    private var grouping: Grouping = .none
+    private var compactRows = false
+    private var toolbarButtons: [NSButton] = []
+
+    // Days
     private let daysListStack = NSStackView()
     private var daysView = NSView()
     private var journalText = NSTextView()
     private let writeTodayButton = NSButton()
 
-    // Detail drill-down
+    // Detail
     private var detailView = NSView()
     private var detailText = NSTextView()
     private var detailPath: String?
 
-    // Chat mode
+    // Chat
     private var chatView = NSView()
     private var transcript = NSTextView()
     private let composer = NSTextField()
     private let sendButton = NSButton()
     private let sessionPopup = NSPopUpButton()
     private var lastComposerText = ""
-    // Right rail (Gemini-style): the files this conversation is about.
     private let railStack = NSStackView()
     private var railPaths: [String] = []
+    private let approveRow = NSStackView()
+    private let approveLabel = NSTextField(labelWithString: "")
+    private var pendingPlanPath: String?
 
     private var keyMonitor: Any?
 
@@ -293,16 +306,16 @@ final class MainViewController: NSViewController {
         let root = NSStackView()
         root.orientation = .vertical
         root.alignment = .leading
-        root.spacing = 8
-        root.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 8, right: 12)
+        root.spacing = 10
+        root.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 10, right: 14)
         root.translatesAutoresizingMaskIntoConstraints = false
 
-        // Top row: modes + scoped search + gear
         segmented.target = self
         segmented.action = #selector(modeChanged)
         segmented.selectedSegment = 0
 
         searchField.placeholderString = "Search files…"
+        searchField.delegate = self
         searchField.target = self
         searchField.action = #selector(searchSubmitted)
         searchField.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -314,21 +327,23 @@ final class MainViewController: NSViewController {
 
         let topRow = NSStackView(views: [segmented, searchField, gearButton])
         topRow.orientation = .horizontal
-        topRow.spacing = 8
+        topRow.alignment = .centerY
+        topRow.spacing = 10
 
         contentContainer.translatesAutoresizingMaskIntoConstraints = false
+        buildHomeView()
         buildFilesView()
         buildDaysView()
         buildChatView()
         buildDetailView()
 
-        // Status row (NN/g #1: always-on system status)
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
         statusLabel.font = .systemFont(ofSize: 11)
-        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.textColor = Neon.cyan
         statusLabel.lineBreakMode = .byTruncatingTail
+        Neon.glow(statusLabel, Neon.cyan, radius: 6, opacity: 0.7)
         let statusRow = NSStackView(views: [spinner, statusLabel])
         statusRow.orientation = .horizontal
         statusRow.spacing = 6
@@ -337,9 +352,9 @@ final class MainViewController: NSViewController {
         root.addArrangedSubview(contentContainer)
         root.addArrangedSubview(statusRow)
         for sub in [topRow, contentContainer, statusRow] {
-            sub.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -24).isActive = true
+            sub.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -28).isActive = true
         }
-        contentContainer.heightAnchor.constraint(equalToConstant: 470).isActive = true
+        contentContainer.heightAnchor.constraint(equalToConstant: 500).isActive = true
 
         let container = NSView()
         container.addSubview(root)
@@ -348,31 +363,19 @@ final class MainViewController: NSViewController {
             root.bottomAnchor.constraint(equalTo: container.bottomAnchor),
             root.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             root.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            container.widthAnchor.constraint(equalToConstant: 640),
+            container.widthAnchor.constraint(equalToConstant: 680),
         ])
 
-        // Synthwave: black stage, neon accents, glow on the signal elements.
         container.wantsLayer = true
         container.layer?.backgroundColor = Neon.bg.cgColor
         segmented.selectedSegmentBezelColor = Neon.pink
-        statusLabel.textColor = Neon.cyan
-        Neon.glow(statusLabel, Neon.cyan, radius: 6, opacity: 0.7)
         Neon.glow(searchField, Neon.cyan, radius: 7, opacity: 0.35)
-        Neon.glow(composer, Neon.pink, radius: 7, opacity: 0.35)
-        sendButton.bezelColor = Neon.pink
-        revealAllButton.contentTintColor = Neon.purple
-        writeTodayButton.contentTintColor = Neon.pink
         gearButton.contentTintColor = Neon.pink
-        journalText.backgroundColor = Neon.panel
-        journalText.textColor = Neon.text
-        journalText.insertionPointColor = Neon.pink
-        transcript.backgroundColor = Neon.panel
-        transcript.textColor = Neon.text
 
         view = container
 
-        showMode(.files)
-        Backend.info { [weak self] info in
+        showMode(.home)
+        Backend.decode(["info"], FMInfo.self) { [weak self] info, _ in
             guard let self = self else { return }
             if let info = info {
                 self.baseDir = URL(fileURLWithPath: info.base_dir)
@@ -394,31 +397,499 @@ final class MainViewController: NSViewController {
         ])
     }
 
+    private func attr(_ text: String, _ color: NSColor, size: CGFloat = 13,
+                      bold: Bool = false) -> NSAttributedString {
+        NSAttributedString(string: text, attributes: [
+            .foregroundColor: color,
+            .font: bold ? NSFont.boldSystemFont(ofSize: size) : NSFont.systemFont(ofSize: size),
+        ])
+    }
+
+    // MARK: Home dashboard
+
+    private func buildHomeView() {
+        homeStack.orientation = .vertical
+        homeStack.alignment = .leading
+        homeStack.spacing = 12
+        homeStack.translatesAutoresizingMaskIntoConstraints = false
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.documentView = homeStack
+        homeStack.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
+        homeView = scroll
+        pinToContainer(scroll)
+    }
+
+    private func statCard(number: String, caption: String, color: NSColor) -> NSView {
+        let num = NSTextField(labelWithString: number)
+        num.font = .boldSystemFont(ofSize: 24)
+        num.textColor = color
+        let cap = NSTextField(labelWithString: caption)
+        cap.font = .systemFont(ofSize: 10)
+        cap.textColor = Neon.dim
+        let stack = NSStackView(views: [num, cap])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 2
+        stack.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
+        stack.wantsLayer = true
+        stack.layer?.backgroundColor = Neon.panel.cgColor
+        stack.layer?.cornerRadius = 10
+        stack.layer?.borderWidth = 1
+        stack.layer?.borderColor = color.withAlphaComponent(0.55).cgColor
+        Neon.glow(stack, color, radius: 8, opacity: 0.35)
+        return stack
+    }
+
+    private func homeHeader(_ text: String) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.font = .boldSystemFont(ofSize: 11)
+        label.textColor = Neon.purple
+        return label
+    }
+
+    private func loadDashboard() {
+        setStatus("loading dashboard…", busy: true)
+        Backend.decode(["stats", "--json"], FMStats.self) { [weak self] stats, error in
+            guard let self = self else { return }
+            self.homeStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+            guard let stats = stats else {
+                self.setStatus("dashboard failed — \(error?.prefix(60) ?? "")", busy: false)
+                return
+            }
+            let cards = NSStackView(views: [
+                self.statCard(number: "\(stats.today_captures)", caption: "CAPTURED TODAY", color: Neon.cyan),
+                self.statCard(number: "\(stats.today_conversations)", caption: "CONVERSATIONS", color: Neon.pink),
+                self.statCard(number: "\(stats.today_learned)", caption: "LEARNED", color: Neon.purple),
+                self.statCard(number: "\(stats.entries)", caption: "MEMORY ITEMS", color: Neon.cyan),
+            ])
+            cards.orientation = .horizontal
+            cards.spacing = 10
+            self.homeStack.addArrangedSubview(cards)
+
+            self.homeStack.addArrangedSubview(self.homeHeader("SYSTEM STATUS"))
+            let gb = Double(stats.storage_bytes) / 1_000_000.0
+            let status = NSTextField(wrappingLabelWithString:
+                "Memory items \(stats.entries) · Files tracked \(stats.files_tracked)\n" +
+                "Graph: \(stats.nodes) nodes · \(stats.relations) relations\n" +
+                String(format: "Storage: %.1f MB · %@", gb, stats.base_dir))
+            status.font = .systemFont(ofSize: 12)
+            status.textColor = Neon.text
+            self.homeStack.addArrangedSubview(status)
+
+            if !stats.topics.isEmpty {
+                self.homeStack.addArrangedSubview(self.homeHeader("TOP TOPICS (graph, by warmth)"))
+                let topics = NSTextField(wrappingLabelWithString:
+                    stats.topics.map { "◉ \($0.label)" }.joined(separator: "   "))
+                topics.font = .systemFont(ofSize: 12)
+                topics.textColor = Neon.cyan
+                self.homeStack.addArrangedSubview(topics)
+            }
+
+            if !stats.projects.isEmpty {
+                self.homeStack.addArrangedSubview(self.homeHeader("ACTIVE PROJECTS"))
+                for project in stats.projects.prefix(8) {
+                    let row = NSTextField(labelWithString: "▮ \(project.name) — \(project.count) item(s)")
+                    row.font = .systemFont(ofSize: 12)
+                    row.textColor = Neon.text
+                    self.homeStack.addArrangedSubview(row)
+                }
+            }
+            self.setStatus("dashboard · \(stats.nodes) graph nodes live", busy: false)
+        }
+    }
+
+    // MARK: Files mode + Finder-grade toolbar
+
+    private func toolbarButton(symbol: String, tip: String, action: Selector) -> NSButton {
+        let button = NSButton()
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)
+        button.bezelStyle = .texturedRounded
+        button.toolTip = tip
+        button.target = self
+        button.action = action
+        button.contentTintColor = Neon.dim
+        return button
+    }
+
     private func buildFilesView() {
+        let viewButton = toolbarButton(symbol: "rectangle.split.3x1", tip: "View", action: #selector(toggleViewDensity))
+        let groupButton = toolbarButton(symbol: "square.grid.3x1.below.line.grid.1x2", tip: "Group", action: #selector(showGroupMenu(_:)))
+        let shareButton = toolbarButton(symbol: "square.and.arrow.up", tip: "Share", action: #selector(shareSelection(_:)))
+        let tagButton = toolbarButton(symbol: "tag", tip: "Edit Tags", action: #selector(editTags(_:)))
+        let actionButton = toolbarButton(symbol: "ellipsis.circle", tip: "Action", action: #selector(showActionMenu(_:)))
+        toolbarButtons = [viewButton, groupButton, shareButton, tagButton, actionButton]
+
+        let toolbar = NSStackView(views: toolbarButtons + [NSView()])
+        toolbar.orientation = .horizontal
+        toolbar.spacing = 14
+
         filesStack.orientation = .vertical
         filesStack.alignment = .leading
-        filesStack.spacing = 2
+        filesStack.spacing = 3
         filesStack.translatesAutoresizingMaskIntoConstraints = false
-        filesScroll = NSScrollView()
-        filesScroll.hasVerticalScroller = true
-        filesScroll.drawsBackground = false
-        filesScroll.documentView = filesStack
-        filesStack.widthAnchor.constraint(equalTo: filesScroll.widthAnchor).isActive = true
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.documentView = filesStack
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        filesStack.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
 
-        revealAllButton.title = "Reveal all in Finder"
-        revealAllButton.bezelStyle = .rounded
-        revealAllButton.controlSize = .small
-        revealAllButton.target = self
-        revealAllButton.action = #selector(revealAll)
-
-        let wrapper = NSStackView(views: [revealAllButton, filesScroll])
+        let wrapper = NSStackView(views: [toolbar, scroll])
         wrapper.orientation = .vertical
         wrapper.alignment = .leading
-        wrapper.spacing = 6
-        filesScroll.widthAnchor.constraint(equalTo: wrapper.widthAnchor).isActive = true
+        wrapper.spacing = 8
+        toolbar.widthAnchor.constraint(equalTo: wrapper.widthAnchor).isActive = true
+        scroll.widthAnchor.constraint(equalTo: wrapper.widthAnchor).isActive = true
+        filesView = wrapper
         pinToContainer(wrapper)
-        wrapper.identifier = NSUserInterfaceItemIdentifier("files")
     }
+
+    private func select(_ row: ResultRow?) {
+        selectedRow?.isSelectedRow = false
+        selectedRow = row
+        row?.isSelectedRow = true
+        let enabled = row != nil
+        for button in toolbarButtons.dropFirst(2) {  // share/tags/action need a selection
+            button.isEnabled = enabled
+            button.contentTintColor = enabled ? Neon.cyan : Neon.dim
+        }
+    }
+
+    @objc private func toggleViewDensity() {
+        compactRows.toggle()
+        if let last = lastResponse { renderFiles(response: last, error: nil) }
+    }
+
+    @objc private func showGroupMenu(_ sender: NSButton) {
+        let menu = NSMenu()
+        for option in [Grouping.none, .project, .kind, .date] {
+            let item = NSMenuItem(title: option.rawValue, action: #selector(groupPicked(_:)), keyEquivalent: "")
+            item.target = self
+            item.state = option == grouping ? .on : .off
+            item.representedObject = option.rawValue
+            menu.addItem(item)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height), in: sender)
+    }
+
+    @objc private func groupPicked(_ sender: NSMenuItem) {
+        grouping = Grouping(rawValue: sender.representedObject as? String ?? "None") ?? .none
+        if let last = lastResponse { renderFiles(response: last, error: nil) }
+    }
+
+    @objc private func shareSelection(_ sender: NSButton) {
+        guard let path = selectedRow?.path else { return }
+        let picker = NSSharingServicePicker(items: [URL(fileURLWithPath: path)])
+        picker.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+    }
+
+    @objc private func editTags(_ sender: NSButton) {
+        guard let row = selectedRow else { return }
+        let alert = NSAlert()
+        alert.messageText = "Edit Tags"
+        alert.informativeText = (row.path as NSString).lastPathComponent
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = row.entry?.tags ?? ""
+        field.placeholderString = "comma,separated,tags"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            setStatus("saving tags…", busy: true)
+            Backend.runData(["tag", row.path, "--tags", field.stringValue]) { [weak self] _, error in
+                self?.setStatus(error == nil ? "tags saved (Finder too)" : "tag failed: \(error!.prefix(60))",
+                                busy: false)
+                self?.runSearch()
+            }
+        }
+    }
+
+    @objc private func showActionMenu(_ sender: NSButton) {
+        guard selectedRow != nil else { return }
+        let menu = NSMenu()
+        for (title, selector) in [
+            ("Open", #selector(actionOpen)),
+            ("Show Details", #selector(actionDetails)),
+            ("Reveal in Finder", #selector(actionReveal)),
+            ("Copy Path", #selector(actionCopyPath)),
+        ] {
+            let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height), in: sender)
+    }
+
+    @objc private func actionOpen() {
+        guard let path = selectedRow?.path else { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: path))
+    }
+
+    @objc private func actionDetails() {
+        guard let path = selectedRow?.path else { return }
+        showDetail(path)
+    }
+
+    @objc private func actionReveal() {
+        guard let path = selectedRow?.path else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    @objc private func actionCopyPath() {
+        guard let path = selectedRow?.path else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(path, forType: .string)
+        setStatus("path copied", busy: false)
+    }
+
+    @objc func runSearch() {
+        let query = searchField.stringValue
+        setStatus(query.isEmpty ? "loading recent…" : "searching…", busy: true)
+        Backend.decode(["search", query, "--json", "--limit", "40"], FMResponse.self) { [weak self] response, error in
+            self?.renderFiles(response: response, error: error)
+        }
+    }
+
+    private func addSectionHeader(_ title: String) {
+        let label = NSTextField(labelWithString: title.uppercased())
+        label.font = .boldSystemFont(ofSize: 10)
+        label.textColor = Neon.purple
+        filesStack.addArrangedSubview(label)
+    }
+
+    private func groupKey(_ entry: FMEntry) -> String {
+        switch grouping {
+        case .none: return ""
+        case .project:
+            if let linked = entry.linked_to, !linked.isEmpty { return linked }
+            return entry.tags?.split(separator: ",").first.map(String.init) ?? "misc"
+        case .kind:
+            let ext = (entry.file_path as NSString).pathExtension.lowercased()
+            return ext.isEmpty ? "no extension" : ".\(ext)"
+        case .date:
+            return String((entry.saved_at ?? "unknown").prefix(10))
+        }
+    }
+
+    private func renderFiles(response: FMResponse?, error: String?) {
+        filesStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        select(nil)
+        guard let response = response else {
+            setStatus("search failed — \(error?.prefix(70) ?? "unknown"); ⚙ → Doctor", busy: false)
+            return
+        }
+        lastResponse = response
+        let fm = FileManager.default
+
+        func addRow(_ entry: FMEntry?, path: String, subtitle: String) {
+            let exists = fm.fileExists(atPath: path)
+            let row = ResultRow(path: path, title: (path as NSString).lastPathComponent,
+                                subtitle: subtitle, exists: exists, compact: compactRows)
+            row.entry = entry
+            row.onSelect = { [weak self] selected in self?.select(selected) }
+            row.onActivate = { [weak self] path in self?.showDetail(path) }
+            filesStack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: filesStack.widthAnchor).isActive = true
+        }
+
+        if grouping == .none {
+            for entry in response.entries {
+                addRow(entry, path: entry.file_path, subtitle: entry.summary ?? entry.why ?? "")
+            }
+        } else {
+            let grouped = Dictionary(grouping: response.entries, by: groupKey)
+            for key in grouped.keys.sorted(by: { grouped[$0]!.count > grouped[$1]!.count }) {
+                addSectionHeader("\(key) · \(grouped[key]!.count)")
+                for entry in grouped[key]! {
+                    addRow(entry, path: entry.file_path, subtitle: entry.summary ?? "")
+                }
+            }
+        }
+        for file in response.files ?? [] {
+            addRow(nil, path: file.file_path, subtitle: "indexed — not yet remembered")
+        }
+        let total = response.entries.count + (response.files?.count ?? 0)
+        setStatus(total == 0
+                  ? "nothing found — try Chat: “banking screenshots last week”"
+                  : "\(total) result(s) · click selects · double-click for details", busy: false)
+    }
+
+    // MARK: mode switching
+
+    @objc private func modeChanged() {
+        showMode(Mode(rawValue: segmented.selectedSegment) ?? .home)
+    }
+
+    func showMode(_ newMode: Mode) {
+        mode = newMode
+        segmented.selectedSegment = newMode.rawValue
+        for sub in contentContainer.subviews { sub.isHidden = true }
+        switch newMode {
+        case .home:
+            homeView.isHidden = false
+            searchField.placeholderString = "Search files…"
+            loadDashboard()
+        case .files:
+            filesView.isHidden = false
+            searchField.placeholderString = "Search files…"
+            if lastResponse == nil { runSearch() }
+            view.window?.makeFirstResponder(searchField)
+        case .days:
+            daysView.isHidden = false
+            searchField.placeholderString = "Filter days…"
+            reloadDays(filter: searchField.stringValue)
+        case .chat:
+            chatView.isHidden = false
+            searchField.placeholderString = "Search files…  (chat lives below)"
+            reloadSessions()
+            view.window?.makeFirstResponder(composer)
+        }
+    }
+
+    @objc private func searchSubmitted() {
+        switch mode {
+        case .days: reloadDays(filter: searchField.stringValue)
+        case .chat, .home: showMode(.files); runSearch()
+        case .files: runSearch()
+        }
+    }
+
+    private func setStatus(_ text: String, busy: Bool = false) {
+        statusLabel.stringValue = text
+        if busy { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
+    }
+
+    // MARK: detail drill-down
+
+    func showDetail(_ path: String) {
+        detailPath = path
+        for sub in contentContainer.subviews { sub.isHidden = true }
+        detailView.isHidden = false
+        setStatus("loading details…", busy: true)
+        detailText.string = ""
+        Backend.decode(["view", path, "--json"], FMViewResponse.self) { [weak self] response, error in
+            guard let self = self else { return }
+            guard let response = response else {
+                let out = NSMutableAttributedString()
+                out.append(self.attr("Couldn't load details\n\n", Neon.pink, size: 15, bold: true))
+                out.append(self.attr("\(path)\n\n", Neon.dim, size: 11))
+                out.append(self.attr(error ?? "unknown error", Neon.text, size: 12))
+                self.detailText.textStorage?.setAttributedString(out)
+                self.setStatus("details failed", busy: false)
+                return
+            }
+            self.detailText.textStorage?.setAttributedString(self.renderDetail(response))
+            self.setStatus("details · ← Back returns", busy: false)
+        }
+    }
+
+    private func buildDetailView() {
+        let back = NSButton(title: "← Back", target: self, action: #selector(detailBack))
+        back.bezelStyle = .rounded
+        back.contentTintColor = Neon.cyan
+        let open = NSButton(title: "Open", target: self, action: #selector(detailOpen))
+        open.bezelStyle = .rounded
+        open.bezelColor = Neon.pink
+        let reveal = NSButton(title: "Reveal in Finder", target: self, action: #selector(detailReveal))
+        reveal.bezelStyle = .rounded
+        reveal.contentTintColor = Neon.purple
+        let buttonRow = NSStackView(views: [back, NSView(), open, reveal])
+        buttonRow.orientation = .horizontal
+        buttonRow.spacing = 8
+
+        let scroll = NSTextView.scrollableTextView()
+        detailText = scroll.documentView as! NSTextView
+        detailText.isEditable = false
+        detailText.textContainerInset = NSSize(width: 10, height: 10)
+        detailText.backgroundColor = Neon.panel
+        detailText.textColor = Neon.text
+
+        let column = NSStackView(views: [buttonRow, scroll])
+        column.orientation = .vertical
+        column.alignment = .leading
+        column.spacing = 8
+        buttonRow.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        scroll.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        detailView = column
+        pinToContainer(column)
+    }
+
+    private func renderDetail(_ response: FMViewResponse) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        let name = (response.file_path as NSString).lastPathComponent
+        out.append(attr("\(name)\n", Neon.cyan, size: 18, bold: true))
+        out.append(attr("\(response.file_path)\n\n", Neon.dim, size: 11))
+
+        let ext = (response.file_path as NSString).pathExtension.lowercased()
+        if ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp"].contains(ext),
+           let img = NSImage(contentsOfFile: response.file_path) {
+            let attachment = NSTextAttachment()
+            attachment.image = img
+            let maxW: CGFloat = 500
+            let ratio = min(1, maxW / max(img.size.width, 1))
+            attachment.bounds = CGRect(x: 0, y: 0, width: img.size.width * ratio,
+                                       height: img.size.height * ratio)
+            out.append(NSAttributedString(attachment: attachment))
+            out.append(attr("\n\n", Neon.text))
+        }
+
+        if let latest = response.entries.first {
+            out.append(attr("WHAT  ", Neon.pink, size: 11, bold: true))
+            out.append(attr("\(latest.summary ?? "—")\n", Neon.text))
+            if let why = latest.why, !why.isEmpty {
+                out.append(attr("WHY   ", Neon.pink, size: 11, bold: true))
+                out.append(attr("\(why)\n", Neon.text))
+            }
+            out.append(attr("WHEN  ", Neon.pink, size: 11, bold: true))
+            out.append(attr("\(latest.saved_at ?? "—")\n", Neon.text))
+            out.append(attr("PROJECT  ", Neon.pink, size: 11, bold: true))
+            let project = (latest.linked_to?.isEmpty == false)
+                ? latest.linked_to!
+                : (latest.tags?.split(separator: ",").first.map(String.init) ?? "misc")
+            out.append(attr(project, Neon.cyan))
+            out.append(attr("   importance \(latest.importance ?? 3)", Neon.dim, size: 11))
+            if let tags = latest.tags, !tags.isEmpty {
+                out.append(attr("   tags: \(tags)", Neon.dim, size: 11))
+            }
+            out.append(attr("\n\n", Neon.text))
+        } else {
+            out.append(attr("Indexed only — not yet remembered.\n\n", Neon.dim))
+        }
+
+        if response.entries.count > 1 {
+            out.append(attr("TIMELINE (every version remembered)\n", Neon.cyan, bold: true))
+            for entry in response.entries {
+                out.append(attr("• \(entry.saved_at ?? "?")  ", Neon.purple, size: 12))
+                out.append(attr("\(entry.summary ?? "")\n", Neon.text, size: 12))
+            }
+            out.append(attr("\n", Neon.text))
+        }
+
+        if !response.relations.isEmpty {
+            out.append(attr("GRAPH — how this maps to the bigger picture\n", Neon.cyan, bold: true))
+            for relation in response.relations.prefix(12) {
+                out.append(attr("⌁ ", Neon.pink, size: 12))
+                out.append(attr("\(relation.from ?? "?") ", Neon.text, size: 12))
+                out.append(attr("—\(relation.relation)→ ", Neon.purple, size: 12))
+                out.append(attr("\(relation.to ?? "?")\n", Neon.text, size: 12))
+            }
+        }
+        return out
+    }
+
+    @objc private func detailBack() { detailPath = nil; showMode(.files) }
+    @objc private func detailOpen() {
+        guard let path = detailPath else { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: path))
+    }
+    @objc private func detailReveal() {
+        guard let path = detailPath else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    // MARK: days mode
 
     private func buildDaysView() {
         daysListStack.orientation = .vertical
@@ -430,17 +901,19 @@ final class MainViewController: NSViewController {
         listScroll.drawsBackground = false
         listScroll.documentView = daysListStack
         listScroll.translatesAutoresizingMaskIntoConstraints = false
-        listScroll.widthAnchor.constraint(equalToConstant: 140).isActive = true
+        listScroll.widthAnchor.constraint(equalToConstant: 175).isActive = true
         daysListStack.widthAnchor.constraint(equalTo: listScroll.widthAnchor).isActive = true
 
         let readerScroll = NSTextView.scrollableTextView()
         journalText = readerScroll.documentView as! NSTextView
         journalText.isEditable = false
-        journalText.font = .systemFont(ofSize: 13)
-        journalText.textContainerInset = NSSize(width: 8, height: 8)
+        journalText.textContainerInset = NSSize(width: 10, height: 10)
+        journalText.backgroundColor = Neon.panel
+        journalText.textColor = Neon.text
 
         writeTodayButton.title = "Write today's journal now"
         writeTodayButton.bezelStyle = .rounded
+        writeTodayButton.contentTintColor = Neon.pink
         writeTodayButton.target = self
         writeTodayButton.action = #selector(writeTodayJournal)
 
@@ -458,24 +931,152 @@ final class MainViewController: NSViewController {
         pinToContainer(split)
     }
 
+    private func journalFiles() -> [URL] {
+        guard let base = baseDir else { return [] }
+        let dir = base.appendingPathComponent("journal")
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: nil)) ?? []
+        return urls.filter { $0.pathExtension == "md" }
+            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+    }
+
+    private func reloadDays(filter: String) {
+        daysListStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let files = journalFiles()
+        let needle = filter.lowercased()
+        var shown = 0
+        let today = ISO8601DateFormatter.string(
+            from: Date(), timeZone: .current,
+            formatOptions: [.withFullDate, .withDashSeparatorInDate]
+        )
+        writeTodayButton.isHidden = files.contains { $0.lastPathComponent == "\(today).md" }
+        let parseDay = DateFormatter()
+        parseDay.dateFormat = "yyyy-MM-dd"
+        let prettyDay = DateFormatter()
+        prettyDay.dateFormat = "EEE, MMM d yyyy"
+        for url in files {
+            let day = url.deletingPathExtension().lastPathComponent
+            let content = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+            if !needle.isEmpty {
+                if !day.contains(needle) && !content.lowercased().contains(needle) { continue }
+            }
+            shown += 1
+            // Exact dates always — "Today" alone hides the date it stands for.
+            let pretty = parseDay.date(from: day).map { prettyDay.string(from: $0) } ?? day
+            var count = ""
+            if let match = content.range(of: "Captures: ([0-9]+)", options: .regularExpression) {
+                count = " · " + content[match].replacingOccurrences(of: "Captures: ", with: "")
+            }
+            let title = (day == today ? "Today — " : "") + pretty + count
+            let button = NSButton(title: title, target: self, action: #selector(dayPicked(_:)))
+            button.bezelStyle = .inline
+            button.contentTintColor = day == today ? Neon.pink : Neon.cyan
+            button.identifier = NSUserInterfaceItemIdentifier(url.path)
+            daysListStack.addArrangedSubview(button)
+        }
+        if files.isEmpty {
+            journalText.string = "No journals yet.\n\nThe journal writes itself every " +
+                "evening — or write today's now with the button above."
+            writeTodayButton.isHidden = false
+            setStatus("journal not written yet", busy: false)
+        } else {
+            if let first = files.first { showJournal(url: first) }
+            setStatus("\(shown) day(s)", busy: false)
+        }
+    }
+
+    @objc private func dayPicked(_ sender: NSButton) {
+        guard let path = sender.identifier?.rawValue else { return }
+        showJournal(url: URL(fileURLWithPath: path))
+    }
+
+    private func showJournal(url: URL) {
+        let raw = (try? String(contentsOf: url, encoding: .utf8))
+            ?? "Could not read \(url.lastPathComponent)"
+        journalText.textStorage?.setAttributedString(renderJournal(raw))
+        journalText.scrollToBeginningOfDocument(nil)
+    }
+
+    private func renderJournal(_ raw: String) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        for line in raw.components(separatedBy: "\n") {
+            if line.hasPrefix("![capture](") && line.hasSuffix(")") {
+                let path = String(line.dropFirst("![capture](".count).dropLast(1))
+                if let img = NSImage(contentsOfFile: path) {
+                    let attachment = NSTextAttachment()
+                    attachment.image = img
+                    let maxW: CGFloat = 460
+                    let ratio = min(1, maxW / max(img.size.width, 1))
+                    attachment.bounds = CGRect(x: 0, y: 0, width: img.size.width * ratio,
+                                               height: img.size.height * ratio)
+                    out.append(NSAttributedString(attachment: attachment))
+                    out.append(attr("\n", Neon.text))
+                }
+                continue
+            }
+            var color = Neon.text
+            var size: CGFloat = 13
+            var bold = false
+            var text = line
+            if line.hasPrefix("# ") {
+                color = Neon.cyan; size = 17; bold = true; text = String(line.dropFirst(2))
+            } else if line.hasPrefix("## ") {
+                color = Neon.pink; size = 15; bold = true; text = String(line.dropFirst(3))
+            } else if line.hasPrefix("### ") {
+                color = Neon.purple; size = 13; bold = true; text = String(line.dropFirst(4))
+            } else if line.hasPrefix("**") {
+                color = Neon.cyan
+            }
+            out.append(attr(text + "\n", color, size: size, bold: bold))
+        }
+        return out
+    }
+
+    @objc private func writeTodayJournal() {
+        setStatus("writing today's journal…", busy: true)
+        writeTodayButton.isEnabled = false
+        Backend.runData(["journal"]) { [weak self] _, error in
+            guard let self = self else { return }
+            self.writeTodayButton.isEnabled = true
+            self.setStatus(error == nil ? "journal written" : "journal failed", busy: false)
+            self.reloadDays(filter: "")
+        }
+    }
+
+    // MARK: chat mode (grounded + permission-mode actions)
+
     private func buildChatView() {
         let transcriptScroll = NSTextView.scrollableTextView()
         transcript = transcriptScroll.documentView as! NSTextView
         transcript.isEditable = false
-        transcript.font = .systemFont(ofSize: 13)
-        transcript.textContainerInset = NSSize(width: 8, height: 8)
+        transcript.textContainerInset = NSSize(width: 10, height: 10)
+        transcript.backgroundColor = Neon.panel
+        transcript.textColor = Neon.text
 
         sessionPopup.target = self
         sessionPopup.action = #selector(sessionChanged)
 
-        composer.placeholderString = "Ask or tell me anything — I remember…"
+        approveLabel.font = .boldSystemFont(ofSize: 12)
+        approveLabel.textColor = Neon.pink
+        let approveButton = NSButton(title: "Approve", target: self, action: #selector(approvePlan))
+        approveButton.bezelStyle = .rounded
+        approveButton.bezelColor = Neon.pink
+        let cancelButton = NSButton(title: "Cancel", target: self, action: #selector(cancelPlan))
+        cancelButton.bezelStyle = .rounded
+        approveRow.setViews([approveLabel, NSView(), approveButton, cancelButton], in: .leading)
+        approveRow.orientation = .horizontal
+        approveRow.spacing = 8
+        approveRow.isHidden = true
+
+        composer.placeholderString = "Ask, or say: clean up my desktop…"
         composer.target = self
         composer.action = #selector(sendMessage)
         composer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        Neon.glow(composer, Neon.pink, radius: 7, opacity: 0.35)
 
         sendButton.title = "Send"
         sendButton.bezelStyle = .rounded
-        sendButton.keyEquivalent = ""
+        sendButton.bezelColor = Neon.pink
         sendButton.target = self
         sendButton.action = #selector(sendMessage)
 
@@ -483,15 +1084,14 @@ final class MainViewController: NSViewController {
         composerRow.orientation = .horizontal
         composerRow.spacing = 6
 
-        let column = NSStackView(views: [sessionPopup, transcriptScroll, composerRow])
+        let column = NSStackView(views: [sessionPopup, transcriptScroll, approveRow, composerRow])
         column.orientation = .vertical
         column.alignment = .leading
         column.spacing = 6
-        transcriptScroll.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
-        composerRow.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        for sub in [transcriptScroll, approveRow, composerRow] as [NSView] {
+            sub.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        }
 
-        // Right rail: source cards for the files under discussion, updated
-        // as each grounded reply arrives (Gemini-style sources panel).
         let railHeader = NSTextField(labelWithString: "FILES IN THIS CHAT")
         railHeader.font = .boldSystemFont(ofSize: 10)
         railHeader.textColor = Neon.purple
@@ -527,376 +1127,10 @@ final class MainViewController: NSViewController {
         if railPaths.contains(path) { return }
         railPaths.insert(path, at: 0)
         let card = ResultRow(path: path, title: name, subtitle: summary,
-                             exists: FileManager.default.fileExists(atPath: path))
-        card.onSelect = { [weak self] selected in self?.showDetail(selected) }
+                             exists: FileManager.default.fileExists(atPath: path), compact: false)
+        card.onSelect = { [weak self] row in self?.showDetail(row.path) }
         railStack.insertArrangedSubview(card, at: 0)
     }
-
-    private func buildDetailView() {
-        let back = NSButton(title: "← Back", target: self, action: #selector(detailBack))
-        back.bezelStyle = .rounded
-        back.contentTintColor = Neon.cyan
-        let open = NSButton(title: "Open", target: self, action: #selector(detailOpen))
-        open.bezelStyle = .rounded
-        open.bezelColor = Neon.pink
-        let reveal = NSButton(title: "Reveal in Finder", target: self, action: #selector(detailReveal))
-        reveal.bezelStyle = .rounded
-        reveal.contentTintColor = Neon.purple
-        let buttonRow = NSStackView(views: [back, NSView(), open, reveal])
-        buttonRow.orientation = .horizontal
-        buttonRow.spacing = 8
-
-        let scroll = NSTextView.scrollableTextView()
-        detailText = scroll.documentView as! NSTextView
-        detailText.isEditable = false
-        detailText.textContainerInset = NSSize(width: 10, height: 10)
-        detailText.backgroundColor = Neon.panel
-        detailText.textColor = Neon.text
-
-        let column = NSStackView(views: [buttonRow, scroll])
-        column.orientation = .vertical
-        column.alignment = .leading
-        column.spacing = 6
-        buttonRow.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
-        scroll.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
-        detailView = column
-        pinToContainer(column)
-    }
-
-    // MARK: mode switching
-
-    @objc private func modeChanged() {
-        showMode(Mode(rawValue: segmented.selectedSegment) ?? .files)
-    }
-
-    func showMode(_ newMode: Mode) {
-        mode = newMode
-        segmented.selectedSegment = newMode.rawValue
-        for sub in contentContainer.subviews { sub.isHidden = true }
-        switch newMode {
-        case .files:
-            contentContainer.subviews.first?.isHidden = false
-            searchField.placeholderString = "Search files…"
-            if currentPaths.isEmpty { runSearch() }
-            view.window?.makeFirstResponder(searchField)
-        case .days:
-            daysView.isHidden = false
-            searchField.placeholderString = "Filter days…"
-            reloadDays(filter: searchField.stringValue)
-        case .chat:
-            chatView.isHidden = false
-            searchField.placeholderString = "Search files…  (chat lives below)"
-            reloadSessions()
-            view.window?.makeFirstResponder(composer)
-        }
-    }
-
-    @objc private func searchSubmitted() {
-        switch mode {
-        case .files: runSearch()
-        case .days: reloadDays(filter: searchField.stringValue)
-        case .chat: runSearch(switchToFiles: true)
-        }
-    }
-
-    // MARK: status
-
-    private func setStatus(_ text: String, busy: Bool = false) {
-        statusLabel.stringValue = text
-        if busy { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
-    }
-
-    // MARK: files mode
-
-    @objc func runSearch(switchToFiles: Bool = false) {
-        if switchToFiles { showMode(.files) }
-        let query = searchField.stringValue
-        setStatus(query.isEmpty ? "loading recent…" : "searching…", busy: true)
-        Backend.search(query) { [weak self] response, error in
-            self?.renderFiles(response: response, error: error)
-        }
-    }
-
-    private func renderFiles(response: FMResponse?, error: String?) {
-        filesStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        currentPaths = []
-        guard let response = response else {
-            setStatus("search failed — \(error?.prefix(80) ?? "unknown"); ⚙ → Doctor", busy: false)
-            return
-        }
-        let fm = FileManager.default
-        for entry in response.entries {
-            let exists = fm.fileExists(atPath: entry.file_path)
-            let subtitle = [entry.summary, entry.why, (entry.saved_at ?? "").isEmpty ? nil : String(entry.saved_at!.prefix(10))]
-                .compactMap { $0 }.first { !$0.isEmpty } ?? ""
-            let row = ResultRow(
-                path: entry.file_path,
-                title: (entry.file_path as NSString).lastPathComponent,
-                subtitle: subtitle, exists: exists
-            )
-            row.onSelect = { [weak self] path in self?.showDetail(path) }
-            filesStack.addArrangedSubview(row)
-            if exists { currentPaths.append(entry.file_path) }
-        }
-        for file in response.files ?? [] {
-            let exists = fm.fileExists(atPath: file.file_path)
-            let row = ResultRow(
-                path: file.file_path,
-                title: (file.file_path as NSString).lastPathComponent,
-                subtitle: "indexed — not yet remembered", exists: exists
-            )
-            row.onSelect = { [weak self] path in self?.showDetail(path) }
-            filesStack.addArrangedSubview(row)
-            if exists { currentPaths.append(file.file_path) }
-        }
-        let total = response.entries.count + (response.files?.count ?? 0)
-        if total == 0 {
-            setStatus("nothing found — try Chat: “banking screenshots last week”", busy: false)
-        } else {
-            setStatus("\(total) result(s) · double-click opens · Finder reveals", busy: false)
-        }
-    }
-
-    @objc func revealAll() {
-        let urls = currentPaths.prefix(25).map { URL(fileURLWithPath: $0) }
-        guard !urls.isEmpty else { return }
-        NSWorkspace.shared.activateFileViewerSelecting(Array(urls))
-    }
-
-    // MARK: detail drill-down (NN/g: recognition — when, what, why, and how
-    // it maps to the bigger project/goal, all one click deep)
-
-    func showDetail(_ path: String) {
-        detailPath = path
-        for sub in contentContainer.subviews { sub.isHidden = true }
-        detailView.isHidden = false
-        setStatus("loading details…", busy: true)
-        detailText.string = ""
-        Backend.view(path) { [weak self] response, error in
-            guard let self = self else { return }
-            guard let response = response else {
-                // NN/g error recovery: the pane itself explains and offers retry.
-                let out = NSMutableAttributedString()
-                out.append(self.attr("Couldn't load details\n\n", Neon.pink, size: 15, bold: true))
-                out.append(self.attr("\(path)\n\n", Neon.dim, size: 11))
-                out.append(self.attr(error ?? "unknown error", Neon.text, size: 12))
-                out.append(self.attr("\n\nClick the row again to retry, or run Doctor from ⚙.",
-                                     Neon.dim, size: 12))
-                self.detailText.textStorage?.setAttributedString(out)
-                self.setStatus("details failed", busy: false)
-                return
-            }
-            self.detailText.textStorage?.setAttributedString(self.renderDetail(response))
-            self.setStatus("details · ← Back returns to results", busy: false)
-        }
-    }
-
-    private func attr(_ text: String, _ color: NSColor, size: CGFloat = 13,
-                      bold: Bool = false) -> NSAttributedString {
-        NSAttributedString(string: text, attributes: [
-            .foregroundColor: color,
-            .font: bold ? NSFont.boldSystemFont(ofSize: size) : NSFont.systemFont(ofSize: size),
-        ])
-    }
-
-    private func renderDetail(_ response: FMViewResponse) -> NSAttributedString {
-        let out = NSMutableAttributedString()
-        let name = (response.file_path as NSString).lastPathComponent
-        out.append(attr("\(name)\n", Neon.cyan, size: 18, bold: true))
-        out.append(attr("\(response.file_path)\n\n", Neon.dim, size: 11))
-
-        // Large preview when the file is an image.
-        let ext = (response.file_path as NSString).pathExtension.lowercased()
-        if ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp"].contains(ext),
-           let img = NSImage(contentsOfFile: response.file_path) {
-            let attachment = NSTextAttachment()
-            attachment.image = img
-            let maxW: CGFloat = 460
-            let ratio = min(1, maxW / max(img.size.width, 1))
-            attachment.bounds = CGRect(x: 0, y: 0, width: img.size.width * ratio,
-                                       height: img.size.height * ratio)
-            out.append(NSAttributedString(attachment: attachment))
-            out.append(attr("\n\n", Neon.text))
-        }
-
-        if let latest = response.entries.first {
-            out.append(attr("WHAT  ", Neon.pink, size: 11, bold: true))
-            out.append(attr("\(latest.summary ?? "—")\n", Neon.text))
-            if let why = latest.why, !why.isEmpty {
-                out.append(attr("WHY   ", Neon.pink, size: 11, bold: true))
-                out.append(attr("\(why)\n", Neon.text))
-            }
-            out.append(attr("WHEN  ", Neon.pink, size: 11, bold: true))
-            out.append(attr("\(latest.saved_at ?? "—")\n", Neon.text))
-            out.append(attr("PROJECT  ", Neon.pink, size: 11, bold: true))
-            let project = (latest.linked_to?.isEmpty == false) ? latest.linked_to! : projectLabel(latest)
-            out.append(attr(project, Neon.cyan))
-            out.append(attr("   importance \(latest.importance ?? 3)", Neon.dim, size: 11))
-            if let tags = latest.tags, !tags.isEmpty {
-                out.append(attr("   tags: \(tags)", Neon.dim, size: 11))
-            }
-            out.append(attr("\n\n", Neon.text))
-        } else {
-            out.append(attr("Indexed only — not yet remembered.\n\n", Neon.dim))
-        }
-
-        if response.entries.count > 1 {
-            out.append(attr("TIMELINE (every version remembered)\n", Neon.cyan, bold: true))
-            for entry in response.entries {
-                out.append(attr("• \(entry.saved_at ?? "?")  ", Neon.purple, size: 12))
-                out.append(attr("\(entry.summary ?? "")\n", Neon.text, size: 12))
-            }
-            out.append(attr("\n", Neon.text))
-        }
-
-        if !response.relations.isEmpty {
-            out.append(attr("GRAPH — how this maps to the bigger picture\n", Neon.cyan, bold: true))
-            for relation in response.relations.prefix(12) {
-                let from = relation.from ?? "?"
-                let to = relation.to ?? "?"
-                out.append(attr("⌁ ", Neon.pink, size: 12))
-                out.append(attr("\(from) ", Neon.text, size: 12))
-                out.append(attr("—\(relation.relation)→ ", Neon.purple, size: 12))
-                out.append(attr("\(to)\n", Neon.text, size: 12))
-            }
-        }
-        return out
-    }
-
-    private func projectLabel(_ entry: FMEntry) -> String {
-        if let tags = entry.tags, let first = tags.split(separator: ",").first, !first.isEmpty {
-            return String(first)
-        }
-        return "misc"
-    }
-
-    @objc private func detailBack() {
-        detailPath = nil
-        showMode(.files)
-    }
-
-    @objc private func detailOpen() {
-        guard let path = detailPath else { return }
-        NSWorkspace.shared.open(URL(fileURLWithPath: path))
-    }
-
-    @objc private func detailReveal() {
-        guard let path = detailPath else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-    }
-
-    // MARK: days mode
-
-    private func journalFiles() -> [URL] {
-        guard let base = baseDir else { return [] }
-        let dir = base.appendingPathComponent("journal")
-        let urls = (try? FileManager.default.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: nil)) ?? []
-        return urls.filter { $0.pathExtension == "md" }
-            .sorted { $0.lastPathComponent > $1.lastPathComponent }
-    }
-
-    private func reloadDays(filter: String) {
-        daysListStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        let files = journalFiles()
-        let needle = filter.lowercased()
-        var shown = 0
-        let today = ISO8601DateFormatter.string(
-            from: Date(), timeZone: .current,
-            formatOptions: [.withFullDate, .withDashSeparatorInDate]
-        )
-        writeTodayButton.isHidden = files.contains { $0.lastPathComponent == "\(today).md" }
-        for url in files {
-            let day = url.deletingPathExtension().lastPathComponent
-            if !needle.isEmpty {
-                let content = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-                if !day.contains(needle) && !content.lowercased().contains(needle) { continue }
-            }
-            shown += 1
-            let title = day == today ? "Today" : day
-            let button = NSButton(title: title, target: self, action: #selector(dayPicked(_:)))
-            button.bezelStyle = .inline
-            button.contentTintColor = day == today ? Neon.pink : Neon.cyan
-            button.identifier = NSUserInterfaceItemIdentifier(url.path)
-            daysListStack.addArrangedSubview(button)
-        }
-        if files.isEmpty {
-            journalText.string = "No journals yet.\n\nThe journal writes itself every " +
-                "evening from what your computer saw — or write today's now with the button above."
-            writeTodayButton.isHidden = false
-            setStatus("journal not written yet", busy: false)
-        } else {
-            if let first = files.first { showJournal(url: first) }
-            setStatus("\(shown) day(s)", busy: false)
-        }
-    }
-
-    @objc private func dayPicked(_ sender: NSButton) {
-        guard let path = sender.identifier?.rawValue else { return }
-        showJournal(url: URL(fileURLWithPath: path))
-    }
-
-    private func showJournal(url: URL) {
-        let raw = (try? String(contentsOf: url, encoding: .utf8))
-            ?? "Could not read \(url.lastPathComponent)"
-        journalText.textStorage?.setAttributedString(renderJournal(raw))
-        journalText.scrollToBeginningOfDocument(nil)
-    }
-
-    /// Capsule renderer: neon-styled headings, and ![capture](path) markers
-    /// become real inline images so the journal SHOWS what it's talking
-    /// about while it talks about it.
-    private func renderJournal(_ raw: String) -> NSAttributedString {
-        let out = NSMutableAttributedString()
-        for line in raw.components(separatedBy: "\n") {
-            if line.hasPrefix("![capture](") && line.hasSuffix(")") {
-                let path = String(line.dropFirst("![capture](".count).dropLast(1))
-                if let img = NSImage(contentsOfFile: path) {
-                    let attachment = NSTextAttachment()
-                    attachment.image = img
-                    let maxW: CGFloat = 440
-                    let ratio = min(1, maxW / max(img.size.width, 1))
-                    attachment.bounds = CGRect(x: 0, y: 0, width: img.size.width * ratio,
-                                               height: img.size.height * ratio)
-                    out.append(NSAttributedString(attachment: attachment))
-                    out.append(attr("\n", Neon.text))
-                }
-                continue
-            }
-            var color = Neon.text
-            var size: CGFloat = 13
-            var bold = false
-            var text = line
-            if line.hasPrefix("# ") {
-                color = Neon.cyan; size = 17; bold = true; text = String(line.dropFirst(2))
-            } else if line.hasPrefix("## ") {
-                color = Neon.pink; size = 15; bold = true; text = String(line.dropFirst(3))
-            } else if line.hasPrefix("### ") {
-                color = Neon.purple; size = 13; bold = true; text = String(line.dropFirst(4))
-            } else if line.hasPrefix("**") {
-                color = Neon.cyan
-            }
-            out.append(attr(text + "\n", color, size: size, bold: bold))
-        }
-        return out
-    }
-
-    @objc private func writeTodayJournal() {
-        setStatus("writing today's journal…", busy: true)
-        writeTodayButton.isEnabled = false
-        Backend.runData(["journal"]) { [weak self] _, error in
-            guard let self = self else { return }
-            self.writeTodayButton.isEnabled = true
-            if let error = error {
-                self.setStatus("journal failed — \(error.prefix(70))", busy: false)
-            } else {
-                self.setStatus("journal written", busy: false)
-                self.reloadDays(filter: "")
-            }
-        }
-    }
-
-    // MARK: chat mode
 
     private func conversationFiles() -> [URL] {
         guard let base = baseDir else { return [] }
@@ -912,9 +1146,8 @@ final class MainViewController: NSViewController {
         let files = conversationFiles()
         if files.isEmpty {
             sessionPopup.addItem(withTitle: "New conversation")
-            transcript.string = "Ask me what you did, what a file was for, or just talk.\n" +
-                "I remember your files, your days, and what you tell me.\n\n" +
-                "Try: “what did I work on today?”"
+            transcript.string = "Ask about your files and days — or give an order:\n" +
+                "“clean up my desktop” shows a plan and asks permission first.\n"
             return
         }
         for url in files { sessionPopup.addItem(withTitle: url.deletingPathExtension().lastPathComponent) }
@@ -928,17 +1161,40 @@ final class MainViewController: NSViewController {
         transcript.scrollToEndOfDocument(nil)
     }
 
+    private func appendChat(_ text: String, color: NSColor = Neon.text) {
+        transcript.textStorage?.append(attr(text, color))
+        transcript.scrollToEndOfDocument(nil)
+    }
+
+    // Permission-mode: action intents produce a PLAN and wait for approval.
+    private func actionTarget(in message: String) -> (path: String, label: String)? {
+        let lower = message.lowercased()
+        guard lower.range(of: "(clean|organi[sz]e|tidy|sort)", options: .regularExpression) != nil
+        else { return nil }
+        let home = NSHomeDirectory()
+        if lower.contains("desktop") { return ("\(home)/Desktop", "Desktop") }
+        if lower.contains("downloads") { return ("\(home)/Downloads", "Downloads") }
+        if lower.contains("documents") { return ("\(home)/Documents", "Documents") }
+        return nil
+    }
+
     @objc private func sendMessage() {
         let message = composer.stringValue.trimmingCharacters(in: .whitespaces)
         guard !message.isEmpty else { return }
         lastComposerText = message
         composer.stringValue = ""
-        composer.isEnabled = false
-        sendButton.isEnabled = false
         appendChat("you: ", color: Neon.pink)
         appendChat("\(message)\n")
+
+        if let target = actionTarget(in: message) {
+            requestPlan(for: target.path, label: target.label)
+            return
+        }
+
+        composer.isEnabled = false
+        sendButton.isEnabled = false
         setStatus("thinking…", busy: true)
-        Backend.chat(message) { [weak self] response, error in
+        Backend.decode(["chat", "--json", message], FMChatResponse.self) { [weak self] response, error in
             guard let self = self else { return }
             self.composer.isEnabled = true
             self.sendButton.isEnabled = true
@@ -968,29 +1224,88 @@ final class MainViewController: NSViewController {
         }
     }
 
-    private func appendChat(_ text: String, color: NSColor = Neon.text) {
-        transcript.textStorage?.append(NSAttributedString(
-            string: text,
-            attributes: [.font: NSFont.systemFont(ofSize: 13),
-                         .foregroundColor: color]
-        ))
-        transcript.scrollToEndOfDocument(nil)
+    private func requestPlan(for path: String, label: String) {
+        setStatus("mapping strategy for \(label)…", busy: true)
+        Backend.decode(["organize", "--path", path, "--plan"], FMPlan.self) { [weak self] plan, error in
+            guard let self = self else { return }
+            guard let plan = plan else {
+                self.appendChat("⚠ couldn't plan: \(error ?? "unknown")\n\n", color: Neon.pink)
+                self.setStatus("plan failed", busy: false)
+                return
+            }
+            self.appendChat("memory: ", color: Neon.cyan)
+            self.appendChat("Here's my strategy for \(label) — nothing moves until you approve.\n")
+            let cats = plan.categories.sorted { $0.value > $1.value }
+                .map { "\($0.key) (\($0.value))" }.joined(separator: ", ")
+            self.appendChat("  ▸ \(plan.total) file(s) → folders: \(cats)\n", color: Neon.purple)
+            self.appendChat("  ▸ creates: \(plan.creates_folders.joined(separator: ", "))\n",
+                            color: Neon.purple)
+            self.appendChat("  ▸ every move is remembered + Finder-tagged; nothing is deleted\n\n",
+                            color: Neon.dim)
+            self.pendingPlanPath = path
+            self.approveLabel.stringValue = "PERMISSION: organize \(plan.total) file(s) in \(label)?"
+            self.approveRow.isHidden = false
+            self.setStatus("waiting for your approval", busy: false)
+        }
+    }
+
+    @objc private func approvePlan() {
+        guard let path = pendingPlanPath else { return }
+        approveRow.isHidden = true
+        pendingPlanPath = nil
+        appendChat("you: ", color: Neon.pink)
+        appendChat("approved ✓\n")
+        setStatus("organizing — this can take a while…", busy: true)
+        composer.isEnabled = false
+        Backend.runData(["organize", "--path", path, "--no-ai"]) { [weak self] data, error in
+            guard let self = self else { return }
+            self.composer.isEnabled = true
+            if let error = error {
+                self.appendChat("⚠ organize failed: \(error.prefix(120))\n\n", color: Neon.pink)
+                self.setStatus("organize failed", busy: false)
+                return
+            }
+            let output = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            let tail = output.split(separator: "\n").suffix(4).joined(separator: "\n  ")
+            self.appendChat("memory: ", color: Neon.cyan)
+            self.appendChat("done.\n  \(tail)\n\n")
+            self.setStatus("organized · memories follow moved files", busy: false)
+            self.lastResponse = nil
+        }
+    }
+
+    @objc private func cancelPlan() {
+        approveRow.isHidden = true
+        pendingPlanPath = nil
+        appendChat("you: ", color: Neon.pink)
+        appendChat("cancelled — nothing touched.\n\n")
+        setStatus("plan cancelled", busy: false)
     }
 
     // MARK: gear menu
 
     @objc private func showGearMenu() {
         let menu = NSMenu()
-        menu.addItem(withTitle: "Run Doctor", action: #selector(runDoctor), keyEquivalent: "")
-        menu.addItem(withTitle: "Reveal Memory Folder", action: #selector(revealBaseDir), keyEquivalent: "")
-        menu.addItem(withTitle: "Privacy Statement", action: #selector(openPrivacy), keyEquivalent: "")
+        let settings = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
+        settings.target = self
+        menu.addItem(settings)
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(withTitle: "Quit FileMemoryBar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        for item in menu.items where item.action != #selector(NSApplication.terminate(_:)) {
+        for (title, selector) in [
+            ("Run Doctor", #selector(runDoctor)),
+            ("Reveal Memory Folder", #selector(revealBaseDir)),
+            ("Privacy Statement", #selector(openPrivacy)),
+        ] {
+            let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
             item.target = self
+            menu.addItem(item)
         }
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(withTitle: "Quit FileMemoryBar",
+                     action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: gearButton.bounds.height), in: gearButton)
     }
+
+    @objc private func openSettings() { gAppDelegate?.showSettings() }
 
     @objc private func runDoctor() {
         setStatus("running doctor…", busy: true)
@@ -1010,28 +1325,30 @@ final class MainViewController: NSViewController {
     }
 
     @objc private func openPrivacy() {
-        let local = Backend.projectDir.appendingPathComponent("docs/PRIVACY.md")
-        NSWorkspace.shared.open(local)
+        NSWorkspace.shared.open(Backend.projectDir.appendingPathComponent("docs/PRIVACY.md"))
     }
 
-    // MARK: keyboard (NN/g #7: efficiency)
+    // MARK: keyboard
 
     override func viewDidAppear() {
         super.viewDidAppear()
-        if mode == .files { view.window?.makeFirstResponder(searchField) }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self = self else { return event }
-            if event.modifierFlags.contains(.command),
-               let number = Int(event.charactersIgnoringModifiers ?? ""),
-               (1...3).contains(number) {
-                self.showMode(Mode(rawValue: number - 1) ?? .files)
-                return nil
+            if event.modifierFlags.contains(.command) {
+                if let number = Int(event.charactersIgnoringModifiers ?? ""),
+                   (1...4).contains(number) {
+                    self.showMode(Mode(rawValue: number - 1) ?? .home)
+                    return nil
+                }
+                if event.charactersIgnoringModifiers == "," {
+                    gAppDelegate?.showSettings()
+                    return nil
+                }
             }
-            if event.keyCode == 53 {  // Esc closes the window (user freedom)
+            if event.keyCode == 53 {
                 gAppDelegate?.closeMain()
                 return nil
             }
-            // ↑ in an empty composer recalls the last message
             if event.keyCode == 126, self.mode == .chat,
                self.composer.stringValue.isEmpty, !self.lastComposerText.isEmpty,
                self.view.window?.firstResponder === self.composer.currentEditor() {
@@ -1046,6 +1363,135 @@ final class MainViewController: NSViewController {
         super.viewDidDisappear()
         if let monitor = keyMonitor { NSEvent.removeMonitor(monitor); keyMonitor = nil }
     }
+
+    func controlTextDidEndEditing(_ obj: Notification) {}
+}
+
+// MARK: - Settings (native preferences window)
+
+final class SettingsViewController: NSViewController {
+    private let providerStack = NSStackView()
+    private let modelField = NSTextField()
+    private let resultLabel = NSTextField(labelWithString: "")
+    private var currentDefault: String?
+
+    override func loadView() {
+        let title = NSTextField(labelWithString: "AI Models")
+        title.font = .boldSystemFont(ofSize: 15)
+        let subtitle = NSTextField(wrappingLabelWithString:
+            "Every provider answers the same calls — capture, journal, chat, and the " +
+            "menu bar all use whichever you pick. Local never leaves this Mac.")
+        subtitle.font = .systemFont(ofSize: 11)
+        subtitle.textColor = .secondaryLabelColor
+
+        providerStack.orientation = .vertical
+        providerStack.alignment = .leading
+        providerStack.spacing = 6
+        providerStack.translatesAutoresizingMaskIntoConstraints = false
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.documentView = providerStack
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        providerStack.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
+        scroll.heightAnchor.constraint(equalToConstant: 300).isActive = true
+
+        modelField.placeholderString = "optional model override (e.g. grok-4, qwen-vl-max)"
+        let testButton = NSButton(title: "Test Default", target: self, action: #selector(testDefault))
+        testButton.bezelStyle = .rounded
+        let modelRow = NSStackView(views: [modelField, testButton])
+        modelRow.orientation = .horizontal
+        modelRow.spacing = 8
+        modelField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        resultLabel.font = .systemFont(ofSize: 11)
+        resultLabel.textColor = .secondaryLabelColor
+        resultLabel.lineBreakMode = .byTruncatingTail
+
+        let root = NSStackView(views: [title, subtitle, scroll, modelRow, resultLabel])
+        root.orientation = .vertical
+        root.alignment = .leading
+        root.spacing = 10
+        root.edgeInsets = NSEdgeInsets(top: 18, left: 20, bottom: 16, right: 20)
+        root.translatesAutoresizingMaskIntoConstraints = false
+        for sub in [subtitle, scroll, modelRow] as [NSView] {
+            sub.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -40).isActive = true
+        }
+
+        let container = NSView()
+        container.addSubview(root)
+        NSLayoutConstraint.activate([
+            root.topAnchor.constraint(equalTo: container.topAnchor),
+            root.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            root.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            root.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            container.widthAnchor.constraint(equalToConstant: 560),
+        ])
+        view = container
+        reload()
+    }
+
+    private func reload() {
+        Backend.decode(["models", "status", "--json"], FMModels.self) { [weak self] models, error in
+            guard let self = self else { return }
+            self.providerStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+            guard let models = models else {
+                self.resultLabel.stringValue = "could not load providers: \(error ?? "")"
+                return
+            }
+            self.currentDefault = models.default
+            if let model = models.default_model { self.modelField.stringValue = model }
+            for provider in models.providers {
+                let dot = NSTextField(labelWithString: provider.ready ? "●" : "○")
+                dot.textColor = provider.ready ? .systemGreen : .tertiaryLabelColor
+                let name = NSTextField(labelWithString: provider.name)
+                name.font = .boldSystemFont(ofSize: 12)
+                let detail = NSTextField(labelWithString:
+                    provider.detail + (provider.vision ? "" : "  (no vision)"))
+                detail.font = .systemFont(ofSize: 11)
+                detail.textColor = .secondaryLabelColor
+                detail.lineBreakMode = .byTruncatingTail
+                let use = NSButton(
+                    title: provider.name == models.default ? "Default ✓" : "Use",
+                    target: self, action: #selector(self.usePicked(_:))
+                )
+                use.bezelStyle = .rounded
+                use.controlSize = .small
+                use.isEnabled = provider.ready && provider.name != models.default
+                use.identifier = NSUserInterfaceItemIdentifier(provider.name)
+                let row = NSStackView(views: [dot, name, detail, NSView(), use])
+                row.orientation = .horizontal
+                row.spacing = 8
+                self.providerStack.addArrangedSubview(row)
+                row.widthAnchor.constraint(equalTo: self.providerStack.widthAnchor).isActive = true
+            }
+        }
+    }
+
+    @objc private func usePicked(_ sender: NSButton) {
+        guard let name = sender.identifier?.rawValue else { return }
+        var args = ["models", "use", name]
+        let model = modelField.stringValue.trimmingCharacters(in: .whitespaces)
+        if !model.isEmpty { args.append(model) }
+        resultLabel.stringValue = "setting default…"
+        Backend.runData(args) { [weak self] data, error in
+            self?.resultLabel.stringValue = error
+                ?? data.flatMap { String(data: $0, encoding: .utf8) }?
+                    .split(separator: "\n").first.map(String.init)
+                ?? "saved"
+            self?.reload()
+        }
+    }
+
+    @objc private func testDefault() {
+        resultLabel.stringValue = "testing…"
+        Backend.runData(["models", "test"]) { [weak self] data, error in
+            self?.resultLabel.stringValue = error?.split(separator: "\n").last.map(String.init)
+                ?? data.flatMap { String(data: $0, encoding: .utf8) }?
+                    .split(separator: "\n").last.map(String.init)
+                ?? "no response"
+        }
+    }
 }
 
 // MARK: - App delegate
@@ -1053,13 +1499,13 @@ final class MainViewController: NSViewController {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var window: NSWindow?
+    private var settingsWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         gAppDelegate = self
         NSApp.setActivationPolicy(.accessory)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
-            // Brand icon (neon magnifier, alpha-processed); SF symbol fallback.
             let iconURL = Backend.projectDir.appendingPathComponent("bar/assets/menubar-icon.png")
             if let icon = NSImage(contentsOf: iconURL) {
                 icon.size = NSSize(width: 20, height: 20)
@@ -1082,7 +1528,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if window == nil {
-            // Native, movable window — not a corner-anchored popover.
             let w = NSWindow(contentViewController: MainViewController())
             w.title = "File Memory"
             w.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
@@ -1094,10 +1539,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.appearance = NSAppearance(named: .darkAqua)
             window = w
         }
-        // Opens dead-center every time, then moves like any native window.
         window!.center()
         NSApp.activate(ignoringOtherApps: true)
         window!.makeKeyAndOrderFront(nil)
+    }
+
+    func showSettings() {
+        if settingsWindow == nil {
+            let w = NSWindow(contentViewController: SettingsViewController())
+            w.title = "File Memory Settings"
+            w.styleMask = [.titled, .closable]
+            w.isReleasedWhenClosed = false
+            settingsWindow = w
+        }
+        settingsWindow!.center()
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow!.makeKeyAndOrderFront(nil)
     }
 
     func closeMain() { window?.orderOut(nil) }
