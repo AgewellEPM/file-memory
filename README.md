@@ -1,4 +1,11 @@
-# file_memory
+# LIST
+
+> LIST is the product: a filesystem that remembers. The native `List.app` is
+> the canonical macOS experience. A portable LIST Core supplies verified
+> evidence, durable jobs, and legacy-system connections behind that interface;
+> Windows and Linux clients use the same contracts without creating a second
+> product or brand. See [docs/LIST_BUILD.md](docs/LIST_BUILD.md) for the current
+> architecture, safety boundary, and honest platform status.
 
 `file_memory` is a lightweight macOS-friendly script that does two things:
 
@@ -137,7 +144,9 @@ python3 file_memory.py relations ~/Downloads/report-v2.pdf
 ```
 
 Supported relation types include: `supports`, `refines`, `depends_on`, `supersedes`,
-`about`, `related_to`, `relates_to`, `evidence_for`, `contradicts`.
+`about`, `related_to`, `relates_to`, `evidence_for`, `contradicts`, `belongs_to`,
+`captured_on`, `has_topic`, `involves`, `discussed_in`, `opened_with`,
+`created_during`, `modified_during`, and `derived_from`.
 
 If you want this to happen automatically as files land in a folder, run:
 
@@ -384,12 +393,29 @@ screenshot, bank statements included, to Google.
 - `--auto-capture` capture without interactive prompts using default flags
 - `--ai` auto-fill metadata with Gemini when `--auto-capture` is active
 
-## Menu bar app (search + ask, visual results)
+## LIST — a filesystem that remembers
 
-A native macOS status-bar app: click the doc+magnifier icon for a quick
-search bar, a chat-style ask box, and visual results (thumbnails,
-double-click to open, per-file Finder reveal, or "Reveal all in Finder" to
-pull the result set in front of you).
+The native macOS app keeps ordinary Mac files underneath one shared evidence
+graph:
+
+- **Files** answers what exists and provides readable previews plus grounded research.
+- **Days** answers what happened using observed local activity and a live daily summary.
+- **Chat** answers what it means and keeps every cited file attached to the conversation.
+- **Topics** groups meaningful concepts across files, projects, days, and conversations.
+- **People** shows explicit `person:Name` relationships without guessing identities.
+- Global search retrieves the same evidence from every view.
+
+Right-click any result for **Why Is This Here?**, Quick Look, rename, move,
+duplicate, new folder, Trash, or undo. Moves keep entries, graph nodes, and
+sidecars attached to the file. The files themselves remain ordinary Mac files.
+
+The evidence views are also available from the CLI:
+
+```bash
+python3 file_memory.py facets topics --json
+python3 file_memory.py facets people --json
+python3 file_memory.py explain ~/Documents/example.pdf --json
+```
 
 ```bash
 python3 file_memory.py bar            # builds if needed (swiftc), then launches
@@ -398,6 +424,32 @@ python3 file_memory.py bar --rebuild  # force rebuild after editing bar/FileMemo
 
 The app is a thin shell: every query goes through `ask`/`search --json`, so
 CLI, MCP, and the bar always agree.
+
+### Live daily scribe
+
+List keeps the Days summary current from an append-only local evidence ledger.
+The signed collector records app/window transitions, input-idle state,
+sleep/wake, mounted drives, and file changes; optional shell hooks add terminal
+task runtime and Git working-directory context. Missing collector coverage is
+shown as **unknown**, never silently converted into idle time.
+
+```bash
+python3 file_memory.py bar                    # builds, installs, and launches the collector
+python3 file_memory.py activity status        # health, permissions, coverage, unknown time
+python3 file_memory.py activity install-shell # zsh task/project evidence
+python3 file_memory.py activity pause         # pause without deleting history
+python3 file_memory.py activity resume
+python3 file_memory.py scribe install --interval 180
+python3 file_memory.py day-summary --json
+```
+
+The scribe refreshes `~/.file_memory/live/YYYY-MM-DD.json` without an AI call;
+the native Days view also refreshes the selected current day every two minutes.
+Settings → Activity & Privacy controls basic/balanced/deep collection,
+redacted/full/off command storage, transition screenshots, pause/resume, and
+the macOS permission pane. The default command policy stores the executable
+name plus a short hash—not full command text. Transition screenshots are off
+by default. `track --install` remains a Python fallback for older deployments.
 
 ## Quick open your search UI (one click / one command)
 

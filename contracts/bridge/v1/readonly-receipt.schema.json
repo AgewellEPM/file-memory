@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://list.enterprise/contracts/bridge/v1/readonly-receipt.schema.json",
+  "title": "Perslis Bridge read-only receipt v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "systemId", "bridgeId", "issuedAt", "nonce", "sourceStateBefore", "sourceStateAfter", "bridgeWriteGate", "denyUnknownOperations", "credentialMode", "signature"],
+  "properties": {
+    "schemaVersion": { "const": "list.readonly-receipt.v1" },
+    "systemId": { "type": "string", "minLength": 1 },
+    "bridgeId": { "type": "string", "minLength": 1 },
+    "issuedAt": { "type": "string", "format": "date-time" },
+    "nonce": { "type": "string", "minLength": 16 },
+    "sourceStateBefore": { "type": "string", "minLength": 1 },
+    "sourceStateAfter": { "type": "string", "minLength": 1 },
+    "bridgeWriteGate": { "const": true },
+    "denyUnknownOperations": { "const": true },
+    "credentialMode": { "enum": ["read-only", "isolated-copy"] },
+    "signature": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

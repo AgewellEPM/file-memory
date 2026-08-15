@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://list.enterprise/contracts/evidence/v1/claim.schema.json",
+  "title": "LIST evidence-backed claim v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "id", "jobId", "statement", "claimType", "evidenceIds", "confidence", "createdAt"],
+  "properties": {
+    "schemaVersion": { "const": "list.claim.v1" },
+    "id": { "type": "string", "minLength": 1 },
+    "jobId": { "type": "string", "minLength": 1 },
+    "statement": { "type": "string", "minLength": 1 },
+    "claimType": { "enum": ["direct", "calculated", "inferred", "unknown"] },
+    "evidenceIds": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+    "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+    "calculation": { "type": ["string", "null"] },
+    "limitations": { "type": "array", "items": { "type": "string" } },
+    "createdAt": { "type": "string", "format": "date-time" }
+  }
+}
+

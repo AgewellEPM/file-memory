@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "list.file-preview.v1",
+  "location": "/authorized/project/README.md",
+  "status": "available",
+  "excerpt": "# Authorized project\n\nBounded, read-only preview.",
+  "truncated": false,
+  "maxExcerptCharacters": 6500,
+  "permissionUsed": "indexed-file-read",
+  "warnings": [],
+  "sourceRecordsModified": 0,
+  "loadedAt": "2026-08-12T06:00:00Z"
+}

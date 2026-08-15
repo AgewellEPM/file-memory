@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://list.enterprise/contracts/search/v1/search-response.schema.json",
+  "title": "LIST read-only search response v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion", "query", "evidence", "recordsExamined", "warnings",
+    "sourceRecordsModified", "searchedAt"
+  ],
+  "properties": {
+    "schemaVersion": { "const": "list.search-response.v1" },
+    "query": { "type": "string" },
+    "evidence": {
+      "type": "array",
+      "items": { "$ref": "../../evidence/v1/evidence.schema.json" },
+      "maxItems": 200
+    },
+    "recordsExamined": { "type": "integer", "minimum": 0 },
+    "warnings": { "type": "array", "items": { "type": "string" } },
+    "sourceRecordsModified": { "const": 0 },
+    "searchedAt": { "type": "string", "format": "date-time" }
+  }
+}

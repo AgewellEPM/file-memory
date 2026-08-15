@@ -31,6 +31,7 @@ from file_memory_cli import (
     cmd_organize,
     cmd_relate,
     cmd_relations,
+    cmd_research,
     cmd_remember,
     cmd_search,
     cmd_show_db,

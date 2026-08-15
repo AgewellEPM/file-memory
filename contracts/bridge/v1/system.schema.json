@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://list.enterprise/contracts/bridge/v1/system.schema.json",
+  "title": "Perslis Bridge system v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "id", "organizationId", "networkId", "machineId", "displayName", "state", "readOnlyStatus", "capabilities", "lastObservedAt"],
+  "properties": {
+    "schemaVersion": { "const": "list.bridge-system.v1" },
+    "id": { "type": "string", "minLength": 1 },
+    "organizationId": { "type": "string", "minLength": 1 },
+    "networkId": { "type": "string", "minLength": 1 },
+    "machineId": { "type": "string", "minLength": 1 },
+    "displayName": { "type": "string", "minLength": 1 },
+    "operatingSystem": { "type": ["string", "null"] },
+    "applications": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+    "state": { "enum": ["discovered", "identified", "awaiting-authorization", "authorized", "read-only-verified", "available-for-extraction", "mapping", "isolated", "offline"] },
+    "readOnlyStatus": { "enum": ["verified", "isolated-copy", "unverified"] },
+    "capabilities": { "type": "array", "items": { "enum": ["observe", "extract", "operate"] }, "uniqueItems": true },
+    "lastObservedAt": { "type": "string", "format": "date-time" },
+    "blockers": { "type": "array", "items": { "type": "string" } },
+    "contractVersions": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+    "bridgeId": { "type": ["string", "null"] }
+  }
+}

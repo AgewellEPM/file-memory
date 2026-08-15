@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://list.enterprise/contracts/evidence/v1/evidence.schema.json",
+  "title": "LIST evidence item v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion", "id", "organizationId", "machineId", "sourceSystem",
+    "sourceKind", "observedAt", "capturedAt", "extractionMethod",
+    "permissionsUsed", "readOnlyStatus", "writeOccurred", "confidence"
+  ],
+  "properties": {
+    "schemaVersion": { "const": "list.evidence.v1" },
+    "id": { "type": "string", "minLength": 1 },
+    "organizationId": { "type": "string", "minLength": 1 },
+    "networkId": { "type": ["string", "null"] },
+    "machineId": { "type": "string", "minLength": 1 },
+    "environmentId": { "type": ["string", "null"] },
+    "applicationId": { "type": ["string", "null"] },
+    "sourceSystem": { "type": "string", "minLength": 1 },
+    "sourceKind": { "enum": ["file", "record", "screen", "event", "conversation", "calculation"] },
+    "originalLocation": { "type": ["string", "null"] },
+    "observedAt": { "type": "string", "format": "date-time" },
+    "capturedAt": { "type": "string", "format": "date-time" },
+    "contentHash": { "type": ["string", "null"], "pattern": "^[a-f0-9]{64}$" },
+    "extractionMethod": { "type": "string", "minLength": 1 },
+    "permissionsUsed": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+    "readOnlyStatus": { "enum": ["verified", "isolated-copy", "unverified"] },
+    "writeOccurred": { "type": "boolean" },
+    "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+    "title": { "type": ["string", "null"] },
+    "summary": { "type": ["string", "null"] },
+    "projectIds": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+    "personIds": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+    "topicIds": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+    "metadata": { "type": "object" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "readOnlyStatus": { "const": "verified" } } },
+      "then": { "properties": { "writeOccurred": { "const": false } } }
+    }
+  ]
+}
+

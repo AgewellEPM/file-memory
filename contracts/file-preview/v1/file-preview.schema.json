@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://list.enterprise/contracts/file-preview/v1/file-preview.schema.json",
+  "title": "LIST bounded read-only file preview v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion", "location", "status", "excerpt", "truncated",
+    "maxExcerptCharacters", "permissionUsed", "warnings",
+    "sourceRecordsModified", "loadedAt"
+  ],
+  "properties": {
+    "schemaVersion": { "const": "list.file-preview.v1" },
+    "location": { "type": "string", "minLength": 1 },
+    "status": { "enum": ["available", "unsupported", "unavailable", "timed-out"] },
+    "excerpt": { "type": ["string", "null"], "maxLength": 6500 },
+    "truncated": { "type": "boolean" },
+    "maxExcerptCharacters": { "const": 6500 },
+    "permissionUsed": { "const": "indexed-file-read" },
+    "warnings": { "type": "array", "items": { "type": "string" } },
+    "sourceRecordsModified": { "const": 0 },
+    "loadedAt": { "type": "string", "format": "date-time" }
+  }
+}

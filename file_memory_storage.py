@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -26,6 +27,59 @@ MIN_TEMPERATURE = 1.0
 DECAYED_MIN_TEMPERATURE = 0.6
 WALK_MAX_DEPTH = 2
 
+PREVIEW_IMAGE_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".heic", ".webp", ".tiff", ".bmp", ".avif",
+}
+
+
+def preview_cache_path(path: Path) -> Path:
+    """Stable, app-readable preview path for a captured image.
+
+    Desktop/Documents TCC access is tied to the code signature on macOS. A
+    development rebuild can therefore leave the GUI able to see a catalog row
+    but unable to decode the original image. The capture process stores a
+    derived thumbnail under List's own data directory so the journal remains
+    visual across rebuilds. The digest intentionally includes the source path,
+    size, and mtime so replacing an image cannot show a stale preview.
+    """
+    try:
+        stat = path.stat()
+        identity = f"{path.resolve()}\0{stat.st_size}\0{stat.st_mtime_ns}"
+    except OSError:
+        identity = str(path.expanduser())
+    digest = hashlib.sha256(identity.encode("utf-8", errors="surrogateescape")).hexdigest()
+    return _resolve_base_dir() / "previews" / f"{digest}.png"
+
+
+def ensure_preview_cache(path: Path) -> Optional[Path]:
+    """Create a bounded PNG preview without changing the original file."""
+    if path.suffix.lower() not in PREVIEW_IMAGE_EXTS or not path.is_file():
+        return None
+    target = preview_cache_path(path)
+    if target.is_file() and target.stat().st_size > 0:
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(".pending.png")
+    try:
+        result = subprocess.run(
+            ["/usr/bin/sips", "-s", "format", "png", "-Z", "1200",
+             str(path), "--out", str(temporary)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+            check=False,
+        )
+        if result.returncode == 0 and temporary.is_file() and temporary.stat().st_size > 0:
+            temporary.replace(target)
+            return target
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        temporary.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return None
+
 NODE_RELATION_WEIGHTS = {
     "supports": 1.25,
     "refines": 1.45,
@@ -36,6 +90,18 @@ NODE_RELATION_WEIGHTS = {
     "relates_to": 0.7,
     "evidence_for": 1.1,
     "contradicts": -2.75,
+    "belongs_to": 1.2,
+    # A day is a useful facet but a terrible relevance bridge: otherwise one
+    # matching file makes every unrelated file captured that day a search
+    # result. Date recall is handled by explicit filters instead.
+    "captured_on": 0.0,
+    "has_topic": 1.0,
+    "involves": 1.15,
+    "discussed_in": 1.1,
+    "opened_with": 0.75,
+    "created_during": 1.0,
+    "modified_during": 1.0,
+    "derived_from": 1.25,
 }
 
 VALID_RELATIONS = set(NODE_RELATION_WEIGHTS.keys())
@@ -252,6 +318,61 @@ def ensure_db() -> sqlite3.Connection:
         );
         CREATE INDEX IF NOT EXISTS idx_activity_started ON activity_sessions(started_at);
         CREATE INDEX IF NOT EXISTS idx_activity_doc ON activity_sessions(doc_path);
+
+        CREATE TABLE IF NOT EXISTS activity_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_uuid TEXT NOT NULL UNIQUE,
+            source TEXT NOT NULL,
+            instance_id TEXT,
+            event_type TEXT NOT NULL,
+            occurred_at TEXT NOT NULL,
+            monotonic_seconds REAL,
+            app TEXT,
+            bundle_id TEXT,
+            process_id INTEGER,
+            window_title TEXT,
+            doc_path TEXT,
+            project_path TEXT,
+            volume_path TEXT,
+            idle_seconds REAL,
+            confidence REAL NOT NULL DEFAULT 1.0,
+            inferred INTEGER NOT NULL DEFAULT 0,
+            payload TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_activity_events_time
+            ON activity_events(occurred_at);
+        CREATE INDEX IF NOT EXISTS idx_activity_events_type_time
+            ON activity_events(event_type, occurred_at);
+        CREATE INDEX IF NOT EXISTS idx_activity_events_project_time
+            ON activity_events(project_path, occurred_at);
+        CREATE INDEX IF NOT EXISTS idx_activity_events_source_time
+            ON activity_events(source, occurred_at);
+
+        CREATE TABLE IF NOT EXISTS activity_heartbeats (
+            source TEXT PRIMARY KEY,
+            instance_id TEXT,
+            collector_version TEXT,
+            started_at TEXT NOT NULL,
+            observed_at TEXT NOT NULL,
+            monotonic_seconds REAL,
+            status TEXT NOT NULL,
+            permissions TEXT,
+            details TEXT,
+            dropped_events INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS activity_ingest_state (
+            stream_path TEXT PRIMARY KEY,
+            byte_offset INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS activity_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
 
         CREATE TABLE IF NOT EXISTS memory_relations (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -607,6 +728,109 @@ def _ensure_context_node(conn: sqlite3.Connection, label: str, now: str) -> Opti
     return int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
 
 
+def ensure_typed_node(
+    conn: sqlite3.Connection,
+    node_type: str,
+    label: str,
+    *,
+    detail: str = "",
+    now: Optional[str] = None,
+) -> Optional[int]:
+    """Return one canonical semantic node for a human-facing facet."""
+    clean = " ".join((label or "").strip().split())
+    if not clean:
+        return None
+    timestamp = now or iso_now()
+    row = conn.execute(
+        """
+        SELECT id, detail FROM memory_nodes
+        WHERE status='active' AND node_type=? AND lower(label)=lower(?)
+        LIMIT 1
+        """,
+        (node_type, clean),
+    ).fetchone()
+    if row is not None:
+        # Synchronizing read models must be idempotent: opening Topics or
+        # asking for an explanation is not itself evidence that a topic grew
+        # warmer. Only update when richer descriptive metadata actually
+        # arrived.
+        if detail and detail != (row["detail"] or ""):
+            conn.execute(
+                "UPDATE memory_nodes SET updated_at=?, detail=? WHERE id=?",
+                (timestamp, detail, row["id"]),
+            )
+        return int(row["id"])
+    conn.execute(
+        """
+        INSERT INTO memory_nodes(
+            node_type, label, detail, confidence, temperature, touch_count,
+            last_touched, created_at, updated_at, status
+        ) VALUES(?, ?, ?, 3.0, 3.0, 1, ?, ?, ?, 'active')
+        """,
+        (node_type, clean, detail or f"{node_type}:{clean}", timestamp, timestamp, timestamp),
+    )
+    return int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+
+def link_entry_semantics(
+    conn: sqlite3.Connection,
+    *,
+    claim_node_id: int,
+    path: Path,
+    linked_to: str,
+    tags: str,
+    saved_at: str,
+) -> None:
+    """Project/day/topic/person/conversation all become graph relationships."""
+    day_label = (saved_at or "")[:10]
+    day_node = ensure_typed_node(conn, "day", day_label, detail=f"day:{day_label}")
+    if day_node:
+        add_relation(conn, claim_node_id, day_node, "captured_on", evidence="entry timestamp")
+
+    project = (linked_to or "").strip()
+    if project:
+        project_node = ensure_typed_node(
+            conn, "project", project, detail=f"project:{project}"
+        )
+        if project_node:
+            add_relation(
+                conn, claim_node_id, project_node, "belongs_to",
+                evidence="entry linked_to metadata",
+            )
+
+    raw_tags = [part.strip() for part in (tags or "").split(",") if part.strip()]
+    for raw in raw_tags:
+        lower = raw.lower()
+        if lower.startswith(("person:", "people:")):
+            person = raw.split(":", 1)[1].strip()
+            person_node = ensure_typed_node(conn, "person", person, detail=f"person:{person}")
+            if person_node:
+                add_relation(
+                    conn, claim_node_id, person_node, "involves",
+                    evidence=f"explicit tag: {raw}",
+                )
+            continue
+        if lower in {"png", "jpg", "jpeg", "image", "file", "screenshot", "note", "conversation"}:
+            continue
+        topic_node = ensure_typed_node(conn, "topic", raw, detail=f"topic:{raw}")
+        if topic_node:
+            add_relation(
+                conn, claim_node_id, topic_node, "has_topic",
+                evidence=f"entry tag: {raw}",
+            )
+
+    if any(tag.lower() == "conversation" for tag in raw_tags):
+        conversation_node = ensure_typed_node(
+            conn, "conversation", path.stem,
+            detail=f"conversation:{path}",
+        )
+        if conversation_node:
+            add_relation(
+                conn, claim_node_id, conversation_node, "discussed_in",
+                evidence="conversation capture",
+            )
+
+
 def _build_claim_detail(
     summary: str,
     why: str,
@@ -764,10 +988,15 @@ def add_relation(
         merged = round((prior + confidence) / 2.0, 3)
         merged_evidence = str(existing["evidence"] or "")
         if evidence:
-            if merged_evidence:
+            evidence_lines = {line.strip() for line in merged_evidence.splitlines() if line.strip()}
+            if evidence.strip() in evidence_lines:
+                pass
+            elif merged_evidence:
                 merged_evidence = f"{merged_evidence}\n{evidence}"
             else:
                 merged_evidence = evidence
+        if abs(merged - prior) < 0.0001 and merged_evidence == str(existing["evidence"] or ""):
+            return int(existing["id"])
         conn.execute(
             """
             UPDATE memory_relations
@@ -1195,6 +1424,15 @@ def remember_file(
                 evidence="origin-context",
             )
 
+        link_entry_semantics(
+            conn,
+            claim_node_id=claim_node_id,
+            path=path,
+            linked_to=linked_to or "",
+            tags=tags,
+            saved_at=now,
+        )
+
         if supersedes:
             add_entry_relation(
                 conn,
@@ -1235,6 +1473,9 @@ def remember_file(
     )
     if finder_tags:
         publish_finder_tags(path, tags)
+    # Best effort only: metadata capture must still succeed if an uncommon
+    # image codec cannot be rendered by the local macOS image stack.
+    ensure_preview_cache(path)
     return entry_id
 
 
@@ -1330,6 +1571,31 @@ def migrate_file_path(conn: sqlite3.Connection, old_path: Path, new_path: Path) 
                 f"[file_memory] WARNING: could not migrate sidecar {old_path} -> {new_path}: {exc}",
                 file=sys.stderr,
             )
+
+
+def migrate_path_tree(conn: sqlite3.Connection, old_path: Path, new_path: Path) -> None:
+    """Migrate catalog paths for one file or every remembered child of a folder."""
+    # Preserve the spelling already stored in the catalog. In particular,
+    # macOS exposes /var through /private/var; resolving one side here would
+    # make a legitimate directory move invisible to the SQL prefix query.
+    old_path = old_path.expanduser().absolute()
+    new_path = new_path.expanduser().absolute()
+    prefix = str(old_path).rstrip("/") + "/"
+    rows = conn.execute(
+        """
+        SELECT file_path FROM files
+        WHERE file_path=? OR file_path LIKE ? ESCAPE '\\'
+        ORDER BY length(file_path) DESC
+        """,
+        (str(old_path), prefix.replace("%", "\\%").replace("_", "\\_") + "%"),
+    ).fetchall()
+    mappings: list[tuple[Path, Path]] = []
+    for row in rows:
+        source = Path(row["file_path"])
+        target = new_path if source == old_path else new_path / source.relative_to(old_path)
+        mappings.append((source, target))
+    for source, target in mappings:
+        migrate_file_path(conn, source, target)
 
 
 def search_entries(conn: sqlite3.Connection, filters: SearchFilters) -> list[sqlite3.Row]:

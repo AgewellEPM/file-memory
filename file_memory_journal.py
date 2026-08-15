@@ -11,10 +11,12 @@ can recall "what was I doing" at the day level.
 """
 
 import argparse
+import json
+import os
 import plistlib
 import subprocess
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
@@ -22,6 +24,7 @@ from typing import Optional
 from file_memory_config import _resolve_base_dir, parse_datetime
 
 JOURNAL_AGENT_LABEL = "com.filememory.journal"
+SCRIBE_AGENT_LABEL = "com.filememory.scribe"
 
 
 def _journal_dir() -> Path:
@@ -242,6 +245,381 @@ def compose_markdown(day: date, rows: list, capsule: dict, learned: list, conver
     return "\n".join(parts)
 
 
+def _human_join(items: list[str]) -> str:
+    items = [item for item in items if item]
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0]
+    if len(items) == 2:
+        return f"{items[0]} and {items[1]}"
+    return ", ".join(items[:-1]) + f", and {items[-1]}"
+
+
+def _clean_fragment(value: str) -> str:
+    text = " ".join((value or "").strip().split()).rstrip(". ")
+    replacements = (
+        ("Screenshot of a computer desktop", "the evolving computer desktop"),
+        ("Screenshot of desktop", "the evolving computer desktop"),
+        ("File: ", ""),
+    )
+    for old, new in replacements:
+        if text.lower() == old.lower() or text.startswith(old):
+            text = text.replace(old, new, 1)
+    if text.startswith("Captured for "):
+        text = text[len("Captured for "):]
+    if text.startswith("Captured to "):
+        text = text[len("Captured to "):]
+    if text.startswith("Visual content shows "):
+        text = "a visual reference showing " + text[len("Visual content shows "):]
+    if text.startswith("To "):
+        text = text[3:4].lower() + text[4:]
+    if text.lower().startswith("screenshot ") and Path(text).suffix.lower() in IMAGE_EXTS:
+        return ""
+    return text
+
+
+def compose_live_narrative(day: date, rows: list, time_rollup: dict,
+                           git_activity: list, worktrees: list,
+                           learned: list, conversations: int,
+                           activity_timeline: Optional[list] = None) -> str:
+    """Write a factual, readable in-progress account with no model call.
+
+    This runs every few minutes, so it deliberately stays deterministic and
+    local. The formal evening capsule can still add model-authored theme and
+    decisions, but the UI never has to fall back to a metadata dump.
+    """
+    if not rows and not time_rollup.get("total_seconds") and not git_activity and not worktrees:
+        return (
+            "The day is still quiet. List is watching for meaningful work—files, "
+            "focused app sessions, conversations, and code changes—and will build "
+            "this summary as the day takes shape."
+        )
+
+    project_counts = Counter(_group_label(row) for row in rows)
+    # Concrete repository evidence leads the summary. Broad capture buckets
+    # such as Desktop can add context, but must not outrank the project where
+    # files actually changed.
+    projects = []
+    for repo in git_activity + worktrees:
+        if repo["name"] not in projects:
+            projects.append(repo["name"])
+    for name, _count in project_counts.most_common():
+        if name not in projects:
+            projects.append(name)
+        if len(projects) >= 3:
+            break
+
+    total_seconds = int(time_rollup.get("engaged_seconds")
+                        or time_rollup.get("total_seconds") or 0)
+    apps = [name for name, _seconds in time_rollup.get("apps", [])[:3]]
+    screenshots = sum(
+        1 for row in rows if Path(row["file_path"]).suffix.lower() in IMAGE_EXTS
+    )
+    first_parts = []
+    if projects:
+        first_parts.append(f"Work centered on {_human_join(projects)}.")
+    if total_seconds:
+        from file_memory_tracker import _fmt_hours
+
+        engaged = f"List measured {_fmt_hours(total_seconds)} of engaged input"
+        engaged += f" across {_human_join(apps)}" if apps else ""
+        first_parts.append(engaged + ".")
+    if time_rollup.get("mode") == "evidence":
+        from file_memory_tracker import _fmt_hours
+
+        observed = int(time_rollup.get("observed_seconds") or 0)
+        if observed:
+            first_parts.append(
+                f"List has {_fmt_hours(observed)} of direct activity context for the day."
+            )
+    if rows:
+        kinds = []
+        if screenshots:
+            kinds.append(f"{screenshots} visual capture{'s' if screenshots != 1 else ''}")
+        non_images = len(rows) - screenshots
+        if non_images:
+            kinds.append(f"{non_images} file{'s' if non_images != 1 else ''}")
+        first_parts.append(
+            f"The record contains {_human_join(kinds)}."
+            if kinds else
+            f"The record contains {len(rows)} captured item{'s' if len(rows) != 1 else ''}."
+        )
+
+    second_parts = []
+
+    commit_count = sum(len(repo["commits"]) for repo in git_activity)
+    if commit_count:
+        subjects = [commit["subject"] for repo in git_activity for commit in repo["commits"]]
+        second_parts.append(
+            f"Behind the scenes, {commit_count} commit{'s' if commit_count != 1 else ''} "
+            f"landed, including {_human_join(subjects[:3])}."
+        )
+    if worktrees:
+        work_bits = []
+        for repo in worktrees[:3]:
+            names = [Path(path).name for path in repo.get("files", [])[:3]]
+            detail = f" in {_human_join(names)}" if names else ""
+            work_bits.append(
+                f"{repo['name']} has {repo['changes']} working-tree change"
+                f"{'s' if repo['changes'] != 1 else ''}{detail}"
+            )
+        second_parts.append("Work still in motion: " + "; ".join(work_bits) + ".")
+    commands = []
+    for event in activity_timeline or []:
+        if event.get("type") not in {"command_start", "command_end"}:
+            continue
+        detail = str(event.get("detail") or "").strip()
+        if detail and detail not in commands:
+            commands.append(detail)
+    if commands:
+        second_parts.append("Recent terminal work includes " + _human_join(commands[:2]) + ".")
+    if conversations:
+        second_parts.append(
+            f"{conversations} conversation{'s' if conversations != 1 else ''} also "
+            "fed context back into the day’s memory."
+        )
+
+    first = " ".join(first_parts)
+    return first + ("\n\n" + " ".join(second_parts) if second_parts else "")
+
+
+def build_day_summary(conn, day: date) -> dict:
+    """Structured live-day contract consumed by the native Days UI."""
+    from file_memory_git import collect_git_activity, collect_worktree_activity
+    from file_memory_tracker import _fmt_hours, collect_time
+
+    rows = collect_day_entries(conn, day)
+    base = str(_resolve_base_dir())
+    internal_rows = conn.execute(
+        """
+        SELECT id, file_path, summary, why, linked_to, origin, importance, tags, saved_at
+        FROM entries
+        WHERE date(saved_at)=? AND file_path LIKE ?
+          AND COALESCE(tags,'') NOT LIKE '%journal%'
+          AND (COALESCE(tags,'') LIKE '%conversation%'
+               OR COALESCE(tags,'') LIKE '%note%')
+        ORDER BY datetime(saved_at) ASC
+        """,
+        (day.isoformat(), f"{base}%"),
+    ).fetchall()
+    display_rows = sorted(rows + list(internal_rows), key=lambda row: row["saved_at"] or "")
+    from file_memory_activity import record_inferred_markers
+
+    record_inferred_markers(conn, day, entries=display_rows)
+    if day == date.today():
+        record_inferred_markers(conn, day - timedelta(days=1))
+    learned = _collect_learned(conn, day)
+    git_activity = collect_git_activity(day)
+    worktrees = collect_worktree_activity() if day == date.today() else []
+    time_rollup = collect_time(conn, day)
+    timeline_start = datetime.combine(day, datetime.min.time()).isoformat()
+    timeline_end = (datetime.combine(day, datetime.min.time())
+                    + timedelta(days=1)).isoformat()
+    activity_rows = conn.execute(
+        """
+        SELECT id, event_type, occurred_at, app, window_title, doc_path,
+               project_path, volume_path, inferred, payload
+        FROM activity_events
+        WHERE datetime(occurred_at) >= datetime(?) AND datetime(occurred_at) < datetime(?)
+          AND event_type IN (
+            'app_activated','input','command_start','command_end','file_changed',
+            'volume_mounted','volume_unmounted','system_sleep','system_wake',
+            'session_inactive','session_active','screen_capture','collector_started',
+            'inferred_activity','session_start','session_end'
+          )
+        ORDER BY datetime(occurred_at) DESC LIMIT 160
+        """,
+        (timeline_start, timeline_end),
+    ).fetchall()
+    activity_timeline = []
+    seen_timeline = set()
+    timeline_type_counts: Counter = Counter()
+    labels = {
+        "app_activated": "App opened",
+        "input": "Interaction",
+        "command_start": "Terminal task started",
+        "command_end": "Terminal task finished",
+        "file_changed": "File changed",
+        "volume_mounted": "Drive connected",
+        "volume_unmounted": "Drive disconnected",
+        "system_sleep": "Mac slept",
+        "system_wake": "Mac woke",
+        "session_inactive": "Session locked",
+        "session_active": "Session resumed",
+        "screen_capture": "Context captured",
+        "collector_started": "Tracking started",
+        "inferred_activity": "Earlier work evidence",
+        "session_start": "Work session started",
+        "session_end": "Work session ended",
+    }
+    for event in activity_rows:
+        try:
+            details = json.loads(event["payload"] or "{}")
+        except ValueError:
+            details = {}
+        raw_path = event["doc_path"] or event["volume_path"]
+        command = details.get("command") if isinstance(details, dict) else None
+        inferred_detail = details.get("subject") or details.get("summary") \
+            if isinstance(details, dict) else None
+        detail = command or inferred_detail or event["window_title"] or event["project_path"] \
+            or (Path(raw_path).name if raw_path else "") or event["app"] or ""
+        label = labels.get(event["event_type"], event["event_type"].replace("_", " ").title())
+        if event["event_type"] == "app_activated" and event["app"]:
+            label = event["app"]
+        elif event["event_type"] == "file_changed" and raw_path:
+            label = f"Changed {Path(raw_path).name or raw_path}"
+        elif event["event_type"].startswith("volume_") and raw_path:
+            detail = raw_path
+        minute = (event["occurred_at"] or "")[:16]
+        dedupe = (event["event_type"], event["app"], raw_path, minute)
+        if dedupe in seen_timeline:
+            continue
+        if event["event_type"] == "file_changed" and timeline_type_counts["file_changed"] >= 5:
+            continue
+        if event["event_type"] == "input" and timeline_type_counts["input"] >= 2:
+            continue
+        seen_timeline.add(dedupe)
+        timeline_type_counts[event["event_type"]] += 1
+        activity_timeline.append({
+            "id": event["id"], "type": event["event_type"],
+            "occurred_at": event["occurred_at"], "label": label,
+            "detail": str(detail)[:180], "app": event["app"],
+            "path": raw_path, "project": event["project_path"],
+            "inferred": bool(event["inferred"]),
+        })
+        if len(activity_timeline) >= 20:
+            break
+    conversations = conn.execute(
+        """
+        SELECT COUNT(DISTINCT file_path) AS c FROM entries
+        WHERE date(saved_at)=? AND COALESCE(tags,'') LIKE '%conversation%'
+        """,
+        (day.isoformat(),),
+    ).fetchone()["c"]
+
+    topic_counts: Counter = Counter()
+    topic_labels = {}
+    for row in rows:
+        candidates = list((row["tags"] or "").split(","))
+        if row["linked_to"]:
+            candidates.append(row["linked_to"])
+        for raw in candidates:
+            label = raw.strip()
+            if not label or label.lower() in {"png", "jpg", "jpeg", "image"}:
+                continue
+            key = label.lower()
+            topic_counts[key] += 1
+            topic_labels.setdefault(key, label)
+
+    screenshots = sum(
+        1 for row in rows if Path(row["file_path"]).suffix.lower() in IMAGE_EXTS
+    )
+    notes = sum(
+        1 for row in display_rows
+        if "note" in (row["tags"] or "").lower()
+        or (Path(row["file_path"]).suffix.lower() in {".md", ".txt"}
+            and "conversation" not in (row["tags"] or "").lower())
+    )
+    commits = sum(len(repo["commits"]) for repo in git_activity)
+    working_changes = sum(repo["changes"] for repo in worktrees)
+    projects_changed = len({repo.get("repo") or repo.get("name", "")
+                            for repo in git_activity + worktrees if repo})
+    active_seconds = int(time_rollup.get("engaged_seconds")
+                         or time_rollup.get("total_seconds") or 0)
+    signal = len(rows) + conversations * 2 + commits * 2 + min(working_changes, 5)
+    collector_status = time_rollup.get("collector_status") or "unobserved"
+    activity_signal = "Live" if collector_status == "healthy" else (
+        "Gaps" if collector_status in {"stale", "legacy"} else collector_status.title()
+    )
+
+    payload = {
+        "date": day.isoformat(),
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "narrative": compose_live_narrative(
+            day, rows, time_rollup, git_activity, worktrees, learned, conversations,
+            activity_timeline,
+        ),
+        "items_captured": len(display_rows),
+        "screenshots": screenshots,
+        "conversations": conversations,
+        "notes": notes,
+        "active_seconds": active_seconds,
+        "active_time": _fmt_hours(active_seconds) if active_seconds else "—",
+        # Kept for older clients; this is collector truth, never a claim about
+        # the user's cognitive focus.
+        "focus_level": activity_signal,
+        "engaged_seconds": active_seconds,
+        "engaged_time": _fmt_hours(active_seconds) if active_seconds else "—",
+        "focused_seconds": int(time_rollup.get("focused_seconds") or 0),
+        "focused_time": _fmt_hours(int(time_rollup.get("focused_seconds") or 0))
+            if time_rollup.get("focused_seconds") else "—",
+        "runtime_seconds": int(time_rollup.get("runtime_seconds") or 0),
+        "runtime_time": _fmt_hours(int(time_rollup.get("runtime_seconds") or 0))
+            if time_rollup.get("runtime_seconds") else "—",
+        "session_seconds": int(time_rollup.get("session_seconds") or 0),
+        "session_time": _fmt_hours(int(time_rollup.get("session_seconds") or 0))
+            if time_rollup.get("session_seconds") else "—",
+        "observed_seconds": int(time_rollup.get("observed_seconds") or 0),
+        "observed_time": _fmt_hours(int(time_rollup.get("observed_seconds") or 0))
+            if time_rollup.get("observed_seconds") else "—",
+        "unknown_seconds": int(time_rollup.get("unknown_seconds") or 0),
+        "unknown_time": _fmt_hours(int(time_rollup.get("unknown_seconds") or 0))
+            if time_rollup.get("unknown_seconds") else "0m",
+        "coverage_percent": float(time_rollup.get("coverage_percent") or 0),
+        "tracking_since": time_rollup.get("tracking_since"),
+        "last_observed_at": time_rollup.get("last_observed_at"),
+        "collector_status": collector_status,
+        "collector_message": time_rollup.get("collector_message") or "No collector evidence",
+        "permissions": time_rollup.get("permissions") or {},
+        "missing_permissions": time_rollup.get("missing_permissions") or [],
+        "watch_roots": time_rollup.get("watch_roots") or {},
+        "unavailable_roots": time_rollup.get("unavailable_roots") or [],
+        "activity_event_count": int(time_rollup.get("event_count") or 0),
+        "projects_changed": projects_changed,
+        "work_session_seconds": int(time_rollup.get("work_session_seconds") or 0),
+        "work_session_time": _fmt_hours(int(time_rollup.get("work_session_seconds") or 0))
+            if time_rollup.get("work_session_seconds") else "—",
+        "work_session_started_at": time_rollup.get("work_session_started_at"),
+        "activity_timeline": activity_timeline,
+        "top_topics": [topic_labels[key] for key, _count in topic_counts.most_common(5)],
+        "commits": commits,
+        "working_changes": working_changes,
+        "apps": [{"name": name, "seconds": seconds}
+                 for name, seconds in time_rollup.get("apps", [])[:8]],
+        "projects": [{"name": name, "seconds": seconds}
+                     for name, seconds in time_rollup.get("projects", [])[:8]],
+        "entries": [],
+    }
+    from file_memory_storage import ensure_preview_cache, preview_cache_path
+
+    for row in display_rows:
+        entry = dict(row)
+        source = Path(entry["file_path"])
+        preview = preview_cache_path(source)
+        # Existing captures get repaired lazily when this process can read the
+        # source; future captures are cached immediately by remember_file().
+        if not preview.is_file():
+            preview = ensure_preview_cache(source) or preview
+        entry["thumbnail_path"] = str(preview) if preview.is_file() else None
+        payload["entries"].append(entry)
+    return payload
+
+
+def live_summary_path(day: date) -> Path:
+    return _resolve_base_dir() / "live" / f"{day.isoformat()}.json"
+
+
+def write_live_summary(conn, day: date) -> tuple[Path, dict]:
+    payload = build_day_summary(conn, day)
+    path = live_summary_path(day)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
+    return path, payload
+
+
 def write_journal(conn, day: date, *, use_ai: bool = True) -> tuple[Path, Optional[int]]:
     """Generate + store the journal; returns (path, entry_id or None)."""
     from file_memory_storage import add_entry_relation, remember_file
@@ -323,6 +701,91 @@ def _journal_plist(hour: int, minute: int) -> dict:
         "StandardOutPath": str(log_dir / "journal.out.log"),
         "StandardErrorPath": str(log_dir / "journal.err.log"),
     }
+
+
+def _scribe_plist(interval: int = 300) -> dict:
+    project_dir = Path(__file__).resolve().parent
+    log_dir = _resolve_base_dir() / "logs"
+    return {
+        "Label": SCRIBE_AGENT_LABEL,
+        "ProgramArguments": [
+            "/usr/bin/python3", str(project_dir / "file_memory.py"),
+            "day-summary", "--write",
+        ],
+        "RunAtLoad": True,
+        "StartInterval": max(60, int(interval)),
+        "ProcessType": "Background",
+        "LowPriorityIO": True,
+        "EnvironmentVariables": {"PYTHONUNBUFFERED": "1"},
+        "StandardOutPath": str(log_dir / "scribe.out.log"),
+        "StandardErrorPath": str(log_dir / "scribe.err.log"),
+    }
+
+
+def cmd_day_summary(args: argparse.Namespace) -> None:
+    from file_memory_storage import ensure_db
+
+    target = date.today()
+    if getattr(args, "date", None):
+        parsed = parse_datetime(args.date)
+        target = parsed.date() if parsed else target
+    conn = ensure_db()
+    if getattr(args, "write", False):
+        path, payload = write_live_summary(conn, target)
+    else:
+        path = live_summary_path(target)
+        payload = build_day_summary(conn, target)
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, default=str))
+    else:
+        print(f"Live day summary refreshed: {path}")
+        print(payload["narrative"])
+
+
+def cmd_scribe(args: argparse.Namespace) -> None:
+    action = getattr(args, "action", "status")
+    domain = f"gui/{os.getuid()}"
+    plist_path = Path.home() / "Library" / "LaunchAgents" / f"{SCRIBE_AGENT_LABEL}.plist"
+    if action == "install":
+        (_resolve_base_dir() / "logs").mkdir(parents=True, exist_ok=True)
+        plist_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(plist_path, "wb") as handle:
+            plistlib.dump(_scribe_plist(getattr(args, "interval", 300)), handle)
+        subprocess.run(
+            ["launchctl", "bootout", f"{domain}/{SCRIBE_AGENT_LABEL}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+        )
+        result = subprocess.run(
+            ["launchctl", "bootstrap", domain, str(plist_path)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15,
+        )
+        if result.returncode != 0:
+            raise ValueError(f"launchctl bootstrap failed: {result.stdout.strip()}")
+        print(f"Live scribe armed: refreshes every {max(60, int(args.interval))} seconds")
+        print(f"Draft: {_resolve_base_dir() / 'live' / 'YYYY-MM-DD.json'}")
+        return
+    if action == "uninstall":
+        subprocess.run(
+            ["launchctl", "bootout", f"{domain}/{SCRIBE_AGENT_LABEL}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+        )
+        if plist_path.exists():
+            plist_path.unlink()
+        print("Live scribe disarmed.")
+        return
+
+    result = subprocess.run(
+        ["launchctl", "print", f"{domain}/{SCRIBE_AGENT_LABEL}"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15,
+    )
+    if not plist_path.exists():
+        print("Live scribe is not installed. Run: file_memory.py scribe install")
+    elif result.returncode == 0:
+        state = "running" if "state = running" in result.stdout else "waiting between refreshes"
+        print(f"Live scribe installed: {state}")
+        print(f"Plist: {plist_path}")
+    else:
+        print("Live scribe is installed but not loaded. Re-run: file_memory.py scribe install")
 
 
 def cmd_journal(args: argparse.Namespace) -> None:

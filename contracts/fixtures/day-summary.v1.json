@@ -1,0 +1,17 @@
+{
+  "schemaVersion": "list.day-summary.v1",
+  "date": "2026-08-11",
+  "generatedAt": "2026-08-12T04:00:00Z",
+  "narrative": "Work centered on LIST. Direct activity evidence backs the measured time.",
+  "itemsCaptured": 1,
+  "screenshots": 1,
+  "conversations": 0,
+  "notes": 0,
+  "projectsObserved": 1,
+  "topTopics": ["file_memory"],
+  "apps": [{ "name": "Terminal", "seconds": 300 }],
+  "projects": [{ "name": "/Users/list/file_memory", "seconds": 300 }],
+  "entries": [{ "id": "entry-1", "location": "/Users/list/Desktop/Screenshot.png", "title": "Screenshot.png", "summary": "LIST Days view", "why": "Product evidence", "tags": ["screenshot"], "project": "file_memory", "savedAt": "2026-08-11T12:00:00", "thumbnailLocation": "/Users/list/Desktop/Screenshot.png", "sourceKind": "image" }],
+  "activityTimeline": [{ "id": "activity-1", "eventType": "file_changed", "occurredAt": "2026-08-11T12:00:00", "label": "Changed README.md", "detail": "README.md", "app": "Terminal", "location": "/Users/list/file_memory/README.md", "project": "/Users/list/file_memory", "inferred": false }],
+  "receipt": { "mode": "evidence", "eventsExamined": 60, "observedSeconds": 300, "engagedSeconds": 300, "focusedSeconds": 300, "runtimeSeconds": 0, "sessionSeconds": 600, "unknownSeconds": 300, "coveragePercent": 50.0, "trackingSince": "2026-08-11T11:55:00", "lastObservedAt": "2026-08-11T12:05:00", "collectorStatus": "healthy", "collectorMessage": "Collector is live", "permissions": { "accessibility": true }, "missingPermissions": [], "watchRoots": { "/Users/list/file_memory": "watching" }, "unavailableRoots": [], "sourceRecordsModified": 0 }
+}

@@ -16,10 +16,15 @@ section, and stats. Nothing ever leaves the machine.
 """
 
 import argparse
+import ctypes
+import ctypes.util
+import os
 import plistlib
 import re
 import subprocess
 import sys
+import time
+import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -28,7 +33,7 @@ from typing import Optional
 from file_memory_config import _resolve_base_dir, iso_now
 
 TRACKER_AGENT_LABEL = "com.filememory.tracker"
-SAMPLE_INTERVAL = 15.0
+SAMPLE_INTERVAL = 5.0
 IDLE_LIMIT_SECONDS = 150.0
 _warned_no_titles = False
 
@@ -55,6 +60,65 @@ def frontmost_app() -> Optional[str]:
     return match.group(1) if match else None
 
 
+@dataclass
+class FrontmostContext:
+    app: Optional[str]
+    title: Optional[str]
+    bundle_id: Optional[str] = None
+    process_id: Optional[int] = None
+    doc_path: Optional[str] = None
+
+
+def frontmost_context() -> FrontmostContext:
+    """Capture app and window from one System Events transaction.
+
+    A single request prevents the old race where the active application was
+    sampled before a switch and its title after the switch.  When
+    Accessibility is unavailable, fall back to app-only evidence.
+    """
+    global _warned_no_titles
+    script = """
+tell application "System Events"
+    set p to first application process whose frontmost is true
+    set appName to name of p
+    set appPID to unix id of p
+    set bundleID to ""
+    set windowName to ""
+    set documentPath to ""
+    try
+        set bundleID to bundle identifier of p
+    end try
+    try
+        set w to front window of p
+        set windowName to name of w
+        try
+            set documentPath to value of attribute "AXDocument" of w
+        end try
+    end try
+    return appName & tab & appPID & tab & bundleID & tab & windowName & tab & documentPath
+end tell
+"""
+    out = _run(["osascript", "-e", script], timeout=4.0).rstrip("\n")
+    if out:
+        parts = out.split("\t", 4)
+        parts += [""] * (5 - len(parts))
+        try:
+            pid = int(parts[1])
+        except (TypeError, ValueError):
+            pid = None
+        return FrontmostContext(
+            app=parts[0] or None, process_id=pid, bundle_id=parts[2] or None,
+            title=parts[3] or None, doc_path=parts[4] or None,
+        )
+    if not _warned_no_titles:
+        _warned_no_titles = True
+        print(
+            "[file_memory] Accessibility unavailable; recording app-level "
+            "evidence and marking document permission false.", file=sys.stderr,
+        )
+    return FrontmostContext(app=frontmost_app(), title=None)
+
+
 def frontmost_window_title() -> Optional[str]:
     """Window title via System Events — requires Accessibility/Automation.
     Returns None (loudly, once) when the grant is missing."""
@@ -78,9 +142,21 @@ def frontmost_window_title() -> Optional[str]:
 
 
 def idle_seconds() -> float:
-    out = _run(["ioreg", "-c", "IOHIDSystem", "-d", "4"], timeout=5.0)
-    match = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', out)
-    return int(match.group(1)) / 1_000_000_000 if match else 0.0
+    """Seconds since any session input using CoreGraphics' public API."""
+    try:
+        path = ctypes.util.find_library("CoreGraphics") or \
+            "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+        core_graphics = ctypes.CDLL(path)
+        function = core_graphics.CGEventSourceSecondsSinceLastEventType
+        function.argtypes = [ctypes.c_int32, ctypes.c_uint32]
+        function.restype = ctypes.c_double
+        # kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType
+        value = float(function(0, 0xFFFFFFFF))
+        if value >= 0:
+            return value
+    except (AttributeError, OSError, TypeError, ValueError):
+        pass
+    return 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -160,8 +236,6 @@ def match_doc_path(conn, title: Optional[str]) -> Optional[str]:
 def store_sessions(conn, sessions: list) -> int:
     stored = 0
     for session in sessions:
-        if session["seconds"] < 20:
-            continue  # sub-sample blips are noise
         conn.execute(
             """
             INSERT INTO activity_sessions(app, window_title, doc_path,
@@ -192,39 +266,10 @@ def _fmt_hours(seconds: int) -> str:
 
 
 def collect_time(conn, day: date) -> dict:
-    """Day rollup for the capsule and `hours`: totals, apps, projects, files."""
-    start = datetime.combine(day, datetime.min.time()).isoformat()
-    end = (datetime.combine(day, datetime.min.time()) + timedelta(days=1)).isoformat()
-    rows = conn.execute(
-        """
-        SELECT app, window_title, doc_path, SUM(seconds) AS secs, COUNT(*) AS sessions
-        FROM activity_sessions
-        WHERE datetime(started_at) >= datetime(?) AND datetime(started_at) < datetime(?)
-        GROUP BY app, window_title, doc_path
-        """,
-        (start, end),
-    ).fetchall()
-    total = sum(r["secs"] for r in rows)
-    apps: dict = {}
-    files: dict = {}
-    projects: dict = {}
-    for row in rows:
-        apps[row["app"]] = apps.get(row["app"], 0) + row["secs"]
-        if row["doc_path"]:
-            files[row["doc_path"]] = files.get(row["doc_path"], 0) + row["secs"]
-            project_row = conn.execute(
-                "SELECT linked_to FROM entries WHERE file_path=? AND "
-                "COALESCE(linked_to,'') != '' ORDER BY datetime(saved_at) DESC LIMIT 1",
-                (row["doc_path"],),
-            ).fetchone()
-            project = (project_row["linked_to"] if project_row else None) or "unassigned"
-            projects[project] = projects.get(project, 0) + row["secs"]
-    return {
-        "total_seconds": total,
-        "apps": sorted(apps.items(), key=lambda kv: -kv[1]),
-        "files": sorted(files.items(), key=lambda kv: -kv[1]),
-        "projects": sorted(projects.items(), key=lambda kv: -kv[1]),
-    }
+    """Day rollup from immutable evidence, with legacy rows as fallback."""
+    from file_memory_activity import activity_rollup
+
+    return activity_rollup(conn, day)
 
 
 def cmd_hours(args: argparse.Namespace) -> None:
@@ -288,9 +333,6 @@ def _tracker_plist() -> dict:
 
 
 def cmd_track(args: argparse.Namespace) -> None:
-    import os
-    import time
-
     domain = f"gui/{os.getuid()}"
     plist_path = Path.home() / "Library" / "LaunchAgents" / f"{TRACKER_AGENT_LABEL}.plist"
 
@@ -323,15 +365,45 @@ def cmd_track(args: argparse.Namespace) -> None:
 
     conn = ensure_db()
     coalescer = Coalescer()
+    from file_memory_activity import PYTHON_SOURCE, record_event, record_heartbeat
+
+    instance_id = str(uuid.uuid4())
+    started_at = datetime.now()
+    samples_since_checkpoint = 0
     print(f"[file_memory] tracker sampling every {int(SAMPLE_INTERVAL)}s "
           f"(idle cutoff {int(IDLE_LIMIT_SECONDS)}s)")
     try:
         while True:
-            title = frontmost_window_title()
-            coalescer.feed(Sample(
-                at=datetime.now(), app=frontmost_app(),
-                title=title, idle=idle_seconds(),
-            ))
+            sampled_at = datetime.now()
+            context = frontmost_context()
+            idle = idle_seconds()
+            record_event(
+                conn, "snapshot", source=PYTHON_SOURCE, instance_id=instance_id,
+                occurred_at=sampled_at, monotonic_seconds=time.monotonic(),
+                app=context.app, bundle_id=context.bundle_id,
+                process_id=context.process_id, window_title=context.title,
+                doc_path=context.doc_path, idle_seconds=idle,
+                confidence=1.0 if context.title else 0.65,
+                payload={"accessibility": bool(context.title)}, commit=False,
+            )
+            record_heartbeat(
+                conn, source=PYTHON_SOURCE, instance_id=instance_id,
+                started_at=started_at, observed_at=sampled_at,
+                monotonic_seconds=time.monotonic(), status="running",
+                permissions={"accessibility": bool(context.title),
+                             "input": True, "screen_recording": False},
+                details={"sample_interval": SAMPLE_INTERVAL}, commit=False,
+            )
+            conn.commit()
+            coalescer.feed(Sample(at=sampled_at, app=context.app,
+                                  title=context.title, idle=idle))
+            samples_since_checkpoint += 1
+            # Persist long uninterrupted sessions while they are still in
+            # progress. Without this checkpoint, a user staying in one editor
+            # for hours would appear as zero active time until focus changed.
+            if samples_since_checkpoint >= 4:
+                coalescer.flush()
+                samples_since_checkpoint = 0
             done = coalescer.drain()
             if done:
                 stored = store_sessions(conn, done)

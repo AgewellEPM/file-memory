@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://list.enterprise/contracts/events/v1/event.schema.json",
+  "title": "LIST observed event v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion", "id", "organizationId", "machineId", "source",
+    "eventType", "observedAt", "capturedAt", "permissions", "writeOccurred",
+    "confidence"
+  ],
+  "properties": {
+    "schemaVersion": { "const": "list.event.v1" },
+    "id": { "type": "string", "minLength": 1 },
+    "organizationId": { "type": "string", "minLength": 1 },
+    "networkId": { "type": ["string", "null"] },
+    "machineId": { "type": "string", "minLength": 1 },
+    "environmentId": { "type": ["string", "null"] },
+    "applicationId": { "type": ["string", "null"] },
+    "source": { "type": "string", "minLength": 1 },
+    "eventType": {
+      "enum": ["file.created", "file.modified", "file.opened", "screen.observed", "application.focused", "record.extracted", "conversation.message", "system.status"]
+    },
+    "originalLocation": { "type": ["string", "null"] },
+    "observedAt": { "type": "string", "format": "date-time" },
+    "capturedAt": { "type": "string", "format": "date-time" },
+    "contentHash": { "type": ["string", "null"], "pattern": "^[a-f0-9]{64}$" },
+    "extractionMethod": { "type": ["string", "null"] },
+    "permissions": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+    "writeOccurred": { "type": "boolean" },
+    "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+    "projectIds": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+    "personIds": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+    "topicIds": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+    "payload": { "type": "object" }
+  }
+}
+

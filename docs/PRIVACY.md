@@ -31,13 +31,28 @@ terms, because a tool like this deserves scrutiny.
   tags Finder itself uses), so Spotlight can find them. Opt out with
   `--no-finder-tags`.
 
-## Activity tracking (opt-in via `track --install`)
+## Activity evidence
 
-The tracker records which app was frontmost, the window title (only if you
-grant Accessibility), the matched document, and durations — locally, in
-the same SQLite catalog. This powers hours-per-project and the Day
-Capsule's TIME section. It never transmits anything; disarm any time with
-`track --uninstall`.
+When List's collector is enabled, it writes an append-only local ledger of
+app activation, focused window/document (Accessibility permission), idle
+duration, interaction *type* (click, key, scroll), sleep/wake, drive
+mount/unmount, and filesystem change events. It never stores key contents or
+mouse coordinates. Days separately reports engaged time, session span,
+collector coverage, background command runtime, and unknown gaps.
+
+Optional zsh integration records command start/end, exit status, terminal,
+working directory, and Git root. The default **redacted** policy stores only
+the executable name and a short command hash. Full command text is opt-in;
+command collection can also be disabled.
+
+ScreenCaptureKit transition snapshots require **Deep** privacy mode,
+"Screens on Transitions," and Screen Recording permission. They are off by
+default, stored locally, respect excluded apps, and follow the configured
+retention period.
+
+Pause or resume in Settings → Activity & Privacy, or with
+`file_memory.py activity pause|resume`. Raw evidence defaults to 90-day
+retention. Pausing does not rewrite or delete prior history.
 
 ## Telemetry
 
@@ -47,7 +62,9 @@ to `localhost:11434` (Ollama). Verify with Little Snitch — we invite it.
 
 ## Permissions
 
-Watching Desktop/Downloads under launchd requires macOS Full Disk Access
-for `/usr/bin/python3` (macOS TCC). The tool tells you loudly when access
-is missing (`file_memory.py doctor`); it never attempts to work around a
-denial.
+The native collector has its own macOS permission identity. Accessibility is
+needed for window/document context, Input Monitoring for passive interaction
+types, Screen Recording only for opt-in transition captures, and Full Disk
+Access for protected folders. List exposes the real grant state and unknown
+coverage; it never attempts to work around a denial. Filesystem events prove a
+change occurred, not that every file was read or opened.

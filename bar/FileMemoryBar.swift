@@ -4,19 +4,25 @@
 // actions). Design: docs/UX_BAR_PLAN.md. Thin UI over the CLI's --json.
 
 import AppKit
+import AVFoundation
+import Darwin
 import Foundation
+import ServiceManagement
 
 weak var gAppDelegate: AppDelegate?
 
-// MARK: - Palette — refined dark (KIST-style: deep navy, flat bordered
+// MARK: - Palette — refined dark (List-style: deep navy, flat bordered
 // cards, subtle blue accent, NO glow). The glow was the "neon knockoff"
 // cheapness; it's gone.
 
 enum Neon {
-    static let bg = NSColor(srgbRed: 0.039, green: 0.055, blue: 0.090, alpha: 1)    // #0a0e17 deep navy
-    static let panel = NSColor(srgbRed: 0.078, green: 0.102, blue: 0.157, alpha: 1) // #141a28 card
-    static let border = NSColor(srgbRed: 0.140, green: 0.176, blue: 0.267, alpha: 1) // #242d44
-    static let cyan = NSColor(srgbRed: 0.231, green: 0.510, blue: 0.965, alpha: 1)  // #3b82f6 accent blue
+    static let bg = NSColor(srgbRed: 0.018, green: 0.035, blue: 0.059, alpha: 1)    // #05090f stage
+    static let header = NSColor(srgbRed: 0.012, green: 0.027, blue: 0.047, alpha: 1) // #03070c
+    static let sidebar = NSColor(srgbRed: 0.024, green: 0.047, blue: 0.078, alpha: 1) // #060c14
+    static let panel = NSColor(srgbRed: 0.035, green: 0.059, blue: 0.094, alpha: 1) // #090f18 card
+    static let elevated = NSColor(srgbRed: 0.047, green: 0.075, blue: 0.118, alpha: 1)
+    static let border = NSColor(srgbRed: 0.110, green: 0.153, blue: 0.220, alpha: 1) // #1c2738
+    static let cyan = NSColor(srgbRed: 0.110, green: 0.455, blue: 0.965, alpha: 1)  // #1c74f6 accent blue
     static let pink = NSColor(srgbRed: 0.659, green: 0.333, blue: 0.969, alpha: 1)  // #a855f7 (soft purple accent)
     static let purple = NSColor(srgbRed: 0.659, green: 0.333, blue: 0.969, alpha: 1)
     static let green = NSColor(srgbRed: 0.133, green: 0.773, blue: 0.369, alpha: 1)  // #22c55e
@@ -28,14 +34,38 @@ enum Neon {
     // Glow is intentionally a no-op now — flat, refined, no neon bloom.
     static func glow(_ view: NSView, _ color: NSColor, radius: CGFloat = 8, opacity: Float = 0.8) {}
 
-    // Card styling: the KIST look — subtle panel fill + thin border.
+    // Content surfaces use transparent interiors with a quiet outline. This
+    // preserves the signed-off grouping without stacking opaque gray boxes.
     static func card(_ view: NSView, radius: CGFloat = 10) {
         view.wantsLayer = true
-        view.layer?.backgroundColor = panel.cgColor
+        view.layer?.backgroundColor = NSColor.clear.cgColor
         view.layer?.cornerRadius = radius
         view.layer?.borderWidth = 1
         view.layer?.borderColor = border.cgColor
+        view.layer?.shadowOpacity = 0
     }
+
+    static func unframed(_ view: NSView) {
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.clear.cgColor
+        view.layer?.borderWidth = 0
+        view.layer?.shadowOpacity = 0
+    }
+
+    // Captured-item previews stay transparent with one quiet outline. Their
+    // filled category badges carry the stronger color treatment.
+    static func capturedCard(_ view: NSView, radius: CGFloat = 10) {
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.clear.cgColor
+        view.layer?.cornerRadius = radius
+        view.layer?.borderWidth = 1
+        view.layer?.borderColor = border.cgColor
+        view.layer?.shadowOpacity = 0
+    }
+}
+
+final class TopAlignedStackView: NSStackView {
+    override var isFlipped: Bool { true }
 }
 
 // MARK: - Backend bridge
@@ -50,6 +80,7 @@ struct FMEntry: Decodable {
     let tags: String?
     let importance: Int?
     let saved_at: String?
+    let thumbnail_path: String?
 }
 
 struct FMIndexedFile: Decodable {
@@ -75,7 +106,108 @@ struct FMChatResponse: Decodable {
     let error: String?
 }
 
+struct FMResearchSource: Decodable {
+    let file_path: String
+    let name: String
+    let summary: String
+    let project: String?
+}
+
+struct FMResearchResponse: Decodable {
+    let query: String
+    let summary: String
+    let provider: String?
+    let project_paths: [String]?
+    let sources: [FMResearchSource]
+    let entries: [FMEntry]
+    let error: String?
+}
+
 struct FMInfo: Decodable { let version: String; let base_dir: String }
+
+// MARK: Perslis estate / physical legacy lab
+
+private struct PerslisSystemRegistry: Decodable {
+    let vm_dir: String?
+    let systems: [String: PerslisRegisteredSystem]
+}
+
+private struct PerslisRegisteredSystem: Decodable {
+    let kind: String?
+    let backend: String?
+    let image: String?
+    let qmp: String?
+    let name: String?
+    let ready_hint: String?
+    let notes: String?
+    let vnc_display: Int?
+    let profile: String?
+    let memory_mb: Int?
+    let smp: Int?
+    let cpu: String?
+}
+
+// Everything needed to boot a registered QEMU system exactly as the
+// registry describes it — no guessed profiles, no default flags.
+private struct VMLaunchSpec {
+    let systemID: String
+    let imagePath: String
+    let profile: String?
+    let vncDisplay: Int?
+    let qmpSocket: String?
+    let memoryMB: Int?
+    let smp: Int?
+    let cpu: String?
+}
+
+private struct PhysicalLabNetworkPlane: Codable {
+    var state: String
+    var detail: String
+}
+
+private struct PhysicalLabMachine: Codable {
+    var perslis_id: String
+    var os: String
+    var hostname: String
+    var address: String
+    var vnc_port: Int?
+    var video: String
+    var input: [String]
+    var network: String
+    var disk: String
+    var known_apps: [String]
+    var baseline_image: String
+    var transports: [String]
+    var automation_level: String
+    var observed: Bool
+    var connected: Bool
+    var authorized_to_operate: Bool
+}
+
+private struct PhysicalLabRegistry: Codable {
+    var schema: String
+    var target_slots: Int
+    var default_policy: String
+    var network_planes: [String: PhysicalLabNetworkPlane]
+    var machines: [PhysicalLabMachine]
+}
+
+private struct EstateMachineRow {
+    let id: String
+    let name: String
+    let operatingSystem: String
+    let transport: String
+    let physical: Bool
+    let observed: Bool
+    let connected: Bool
+    let authorization: String
+    let evidence: String
+    let detail: String
+    let blocker: String?
+    let vncHost: String?
+    let vncPort: Int?
+    var vm: VMLaunchSpec? = nil
+}
 
 struct FMDay: Decodable {
     let date: String
@@ -87,6 +219,62 @@ struct FMDay: Decodable {
 }
 struct FMDays: Decodable { let days: [FMDay]; let today: String }
 
+struct FMDayDigest: Decodable {
+    let date: String
+    let generated_at: String
+    let narrative: String
+    let items_captured: Int
+    let screenshots: Int
+    let conversations: Int
+    let notes: Int
+    let active_seconds: Int
+    let active_time: String
+    let focus_level: String
+    let engaged_seconds: Int?
+    let engaged_time: String?
+    let focused_seconds: Int?
+    let focused_time: String?
+    let runtime_seconds: Int?
+    let runtime_time: String?
+    let session_seconds: Int?
+    let session_time: String?
+    let observed_seconds: Int?
+    let observed_time: String?
+    let unknown_seconds: Int?
+    let unknown_time: String?
+    let coverage_percent: Double?
+    let tracking_since: String?
+    let last_observed_at: String?
+    let collector_status: String?
+    let collector_message: String?
+    let permissions: [String: Bool]?
+    let missing_permissions: [String]?
+    let watch_roots: [String: String]?
+    let unavailable_roots: [String]?
+    let activity_event_count: Int?
+    let projects_changed: Int?
+    let activity_timeline: [FMActivityTimelineEvent]?
+    let work_session_seconds: Int?
+    let work_session_time: String?
+    let work_session_started_at: String?
+    let top_topics: [String]
+    let commits: Int
+    let working_changes: Int
+    let entries: [FMEntry]
+}
+
+struct FMActivityTimelineEvent: Decodable {
+    let id: Int
+    let type: String
+    let occurred_at: String
+    let label: String
+    let detail: String
+    let app: String?
+    let path: String?
+    let project: String?
+    let inferred: Bool
+}
+
 struct FMViewRelation: Decodable {
     let relation: String
     let from: String?
@@ -97,6 +285,21 @@ struct FMViewResponse: Decodable {
     let file_path: String
     let entries: [FMEntry]
     let relations: [FMViewRelation]
+    let preview: FMFilePreview?
+}
+
+struct FMPreviewChild: Decodable {
+    let name: String
+    let file_path: String
+    let is_directory: Bool
+}
+
+struct FMFilePreview: Decodable {
+    let kind: String
+    let text: String?
+    let size: Int?
+    let truncated: Bool
+    let children: [FMPreviewChild]
 }
 
 struct FMPlan: Decodable {
@@ -119,11 +322,38 @@ struct FMStats: Decodable {
     let today_conversations: Int
     let today_learned: Int
     let today_active_seconds: Int?
+    let today_session_seconds: Int?
+    let today_observed_seconds: Int?
+    let today_unknown_seconds: Int?
+    let activity_coverage_percent: Double?
+    let activity_status: String?
+    let activity_message: String?
+    let activity_tracking_since: String?
+    let activity_permissions: [String: Bool]?
+    let activity_missing_permissions: [String]?
+    let activity_unavailable_roots: [String]?
     let storage_bytes: Int
     let base_dir: String
     let topics: [FMTopic]
     let projects: [FMProject]
     let active_projects: [FMProject]?
+}
+
+struct FMDriveStatus {
+    let name: String
+    let path: String
+    let totalBytes: Int64
+    let availableBytes: Int64
+    let isInternal: Bool
+    let isRemovable: Bool
+}
+
+struct FMSystemSnapshot {
+    let power: String
+    let thermal: String
+    let memoryUsed: UInt64
+    let memoryTotal: UInt64
+    let drives: [FMDriveStatus]
 }
 
 struct FMGraphNode: Decodable {
@@ -146,6 +376,63 @@ struct FMGraph: Decodable {
     let edges: [FMGraphEdge]
 }
 
+struct FMFacet: Decodable {
+    let id: Int
+    let label: String
+    let kind: String
+    let count: Int
+    let temperature: Double
+    let last_seen: String?
+    let paths: [String]
+}
+
+struct FMFacetsResponse: Decodable {
+    let kind: String
+    let title: String
+    let facets: [FMFacet]
+    let empty_message: String
+}
+
+struct FMExplainEvidence: Decodable {
+    let kind: String
+    let label: String
+    let detail: String
+    let date: String?
+    let source: String
+    let confidence: Double
+    let path: String?
+}
+
+struct FMExplainRelated: Decodable {
+    let path: String
+    let label: String
+    let relation: String
+    let confidence: Double
+    let evidence: String
+}
+
+struct FMExplainApp: Decodable {
+    let name: String
+    let events: Int
+    let last_seen: String?
+}
+
+struct FMExplainResponse: Decodable {
+    let file_path: String
+    let exists: Bool
+    let explanation: String
+    let project: String?
+    let project_path: String?
+    let day: String?
+    let first_seen: String?
+    let last_seen: String?
+    let apps: [FMExplainApp]
+    let topics: [String]
+    let people: [String]
+    let related: [FMExplainRelated]
+    let evidence: [FMExplainEvidence]
+}
+
 struct FMProvider: Decodable {
     let name: String
     let ready: Bool
@@ -160,14 +447,53 @@ struct FMModels: Decodable {
     let providers: [FMProvider]
 }
 
+struct FMActivitySettings: Decodable {
+    let enabled: Bool
+    let paused: Bool
+    let privacy_mode: String
+    let command_capture: String
+    let screen_capture: String
+    let watch_external_volumes: Bool
+    let retention_days: Int
+}
+
+struct FMActivityToday: Decodable {
+    let engaged_seconds: Int
+    let session_seconds: Int
+    let observed_seconds: Int
+    let unknown_seconds: Int
+    let coverage_percent: Double
+    let collector_status: String
+    let collector_message: String
+    let tracking_since: String?
+    let permissions: [String: Bool]
+    let missing_permissions: [String]
+}
+
+struct FMActivityStatusResponse: Decodable {
+    let settings: FMActivitySettings
+    let today: FMActivityToday
+}
+
 enum Backend {
+    private static let processLock = NSLock()
+    private static var keyedProcesses: [String: Process] = [:]
+
     static var projectDir: URL {
         URL(fileURLWithPath: Bundle.main.bundlePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
     }
 
-    static func runData(_ args: [String], completion: @escaping (Data?, String?) -> Void) {
+    static func cancel(_ key: String) {
+        processLock.lock()
+        let process = keyedProcesses.removeValue(forKey: key)
+        processLock.unlock()
+        if process?.isRunning == true { process?.terminate() }
+    }
+
+    static func runData(_ args: [String], key: String? = nil,
+                        completion: @escaping (Data?, String?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
@@ -180,9 +506,20 @@ enum Backend {
                 DispatchQueue.main.async { completion(nil, error.localizedDescription) }
                 return
             }
+            if let key = key {
+                processLock.lock()
+                let previous = keyedProcesses.updateValue(process, forKey: key)
+                processLock.unlock()
+                if previous?.isRunning == true { previous?.terminate() }
+            }
             let data = out.fileHandleForReading.readDataToEndOfFile()
             let errData = err.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
+            if let key = key {
+                processLock.lock()
+                if keyedProcesses[key] === process { keyedProcesses.removeValue(forKey: key) }
+                processLock.unlock()
+            }
             DispatchQueue.main.async {
                 let errText = process.terminationStatus == 0 ? nil
                     : (String(data: errData, encoding: .utf8) ?? "backend error")
@@ -191,9 +528,9 @@ enum Backend {
         }
     }
 
-    static func decode<T: Decodable>(_ args: [String], _ type: T.Type,
+    static func decode<T: Decodable>(_ args: [String], _ type: T.Type, key: String? = nil,
                                      completion: @escaping (T?, String?) -> Void) {
-        runData(args) { data, err in
+        runData(args, key: key) { data, err in
             if err == nil, let data = data,
                let value = try? JSONDecoder().decode(type, from: data) {
                 completion(value, nil)
@@ -422,16 +759,21 @@ final class GraphCanvas: NSView {
 
 // MARK: - Main view controller
 
-final class MainViewController: NSViewController, NSSearchFieldDelegate,
+final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeechSynthesizerDelegate,
                                NSTableViewDataSource, NSTableViewDelegate {
-    enum Mode: Int { case home = 0, files = 1, days = 2, chat = 3, graph = 4 }
+    enum Mode: Int {
+        case home = 0, files = 1, days = 2, chat = 3, graph = 4, people = 5
+        case network = 6
+        case virtualMachines = 7
+    }
     enum Grouping: String { case none = "None", project = "Project", kind = "Kind", date = "Date" }
 
     private var mode: Mode = .home
     private var baseDir: URL?
 
     // Finder-anatomy shell
-    private let sidebarStack = NSStackView()
+    private let sidebarStack = TopAlignedStackView()
+    private let sidebarScroll = NSScrollView()
     private var modeButtons: [Mode: NSButton] = [:]
     private let titleLabel = NSTextField(labelWithString: "Home")
     private let backButton = NSButton()
@@ -440,17 +782,38 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     private var historyIndex = -1
     private var navigating = false
     private var scopeButtons: [NSButton] = []
+    private var topModeButtons: [Mode: NSButton] = [:]
     private var activeScope = "All Memory"
     private var scopeRow = NSStackView()
+    private var contentToolbar = NSView()
     private let searchField = NSSearchField()
     private let gearButton = NSButton()
     private let statusLabel = NSTextField(labelWithString: "")
     private let spinner = NSProgressIndicator()
     private let contentContainer = NSView()
+    private weak var liveStatusCard: NSView?
+    private var latestStats: FMStats?
+    private var statusRefreshTimer: Timer?
+    private let listCore = ListCoreClient()
+    private var listCoreHealth: ListCoreHealth?
+    private var lastDayRefresh = Date.distantPast
+    private var storageExpanded = false
+    private var daysReloadGeneration = 0
 
     // Home
     private var homeView = NSView()
     private let homeStack = NSStackView()
+
+    // Network is Perslis's estate control plane. It unifies the existing VM
+    // registry with an explicitly inventoried physical lab; it never treats a
+    // registered address as authorization to operate that machine.
+    private var networkView = NSView()
+    private let networkStack = TopAlignedStackView()
+
+    // Virtual Machines is the focused view of the Perslis VM registry —
+    // the virtual half of the estate without the physical-lab planes.
+    private var vmView = NSView()
+    private let vmStack = TopAlignedStackView()
 
     // Files (native NSTableView — real selection, keyboard nav, reliable clicks)
     struct FileRow {
@@ -463,6 +826,14 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     }
     private var filesView = NSView()
     private let filesTable = NSTableView()
+    private let researchPanel = NSStackView()
+    private var researchText = NSTextView()
+    private let researchSpinner = NSProgressIndicator()
+    private let researchComposer = NSTextField()
+    private let researchAskButton = NSButton()
+    private let researchComposerRow = NSStackView()
+    private var researchScopePath: String?
+    private var researchGeneration = 0
     private var filesData: [FileRow] = []
     private var lastResponse: FMResponse?
     private var selectedPath: String?
@@ -472,7 +843,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     private var toolbarButtons: [NSButton] = []
 
     // Persistent calendar sidebar (always visible, slides in/out)
-    private let daysListStack = NSStackView()   // holds calendar + day cards
+    private let daysListStack = TopAlignedStackView()   // holds calendar + day cards
     private var calendarSidebar = NSView()
     private var calendarWidth: NSLayoutConstraint!
     private var calendarVisible = true
@@ -482,23 +853,48 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     private var daysView = NSView()
     private var journalText = NSTextView()
     private let writeTodayButton = NSButton()
+    private let dayContentStack = TopAlignedStackView()
+    private let dayContentScroll = NSScrollView()
+    private var selectedDayISO: String?
+    private var currentDayDigest: FMDayDigest?
+    private var loadedDays: [FMDay] = []
+    private var loadedToday = ""
+    private var calendarMonthOffset = 0
 
-    // Graph
+    // Topics and People are calm projections of the shared evidence graph.
+    // The raw graph canvas remains available to the implementation, but the
+    // primary UI speaks in human concepts instead of database nodes.
     private var graphWrapper = NSView()
     private let graphCanvas = GraphCanvas()
     private let graphLegend = NSTextField(labelWithString: "")
+    private let topicStack = TopAlignedStackView()
+    private var peopleView = NSView()
+    private let peopleStack = TopAlignedStackView()
+
+    // Native physical viewers are separate, narrowly scoped Perslis processes.
+    // Retaining them here keeps their authenticated bridge sessions alive.
+    private var physicalViewerProcesses: [String: Process] = [:]
+    private var vmLaunchSpecs: [String: VMLaunchSpec] = [:]
+    private var vmProcesses: [String: Process] = [:]
+    private var vmViewerProcesses: [String: Process] = [:]
 
     // Detail
     private var detailView = NSView()
     private var detailText = NSTextView()
+    private let detailComposer = NSTextField()
     private var detailPath: String?
     private var detailReturnMode: Mode = .files
+    private var latestExplanation: FMExplainResponse?
+    private var undoFileAction: (() -> Void)?
 
     // Chat
     private var chatView = NSView()
     private var transcript = NSTextView()
     private let composer = NSTextField()
     private let sendButton = NSButton()
+    private let speechButton = NSButton()
+    private let speechSynthesizer = AVSpeechSynthesizer()
+    private var latestChatReply = ""
     private let sessionPopup = NSPopUpButton()
     private var lastComposerText = ""
     private let railStack = NSStackView()
@@ -512,12 +908,13 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     // MARK: layout
 
     override func loadView() {
-        searchField.placeholderString = "Search files, days, topics…  ⌘K"
+        searchField.placeholderString = "Search files, images, projects, and memory…"
         searchField.delegate = self
         searchField.target = self
         searchField.action = #selector(searchSubmitted)
         searchField.translatesAutoresizingMaskIntoConstraints = false
-        searchField.widthAnchor.constraint(equalToConstant: 210).isActive = true
+        searchField.widthAnchor.constraint(equalToConstant: 480).isActive = true
+        searchField.controlSize = .large
 
         gearButton.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Menu")
         gearButton.bezelStyle = .texturedRounded
@@ -532,6 +929,9 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         buildChatView()
         buildDetailView()
         buildGraphView()
+        buildPeopleView()
+        buildNetworkView()
+        buildVirtualMachinesView()
 
         spinner.style = .spinning
         spinner.controlSize = .small
@@ -544,50 +944,81 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         statusRow.orientation = .horizontal
         statusRow.spacing = 6
 
-        let toolbar = buildToolbar()
+        let appHeader = buildAppHeader()
+        contentToolbar = buildToolbar()
         scopeRow = buildScopeRow()
 
-        let mainColumn = NSStackView(views: [toolbar, scopeRow, contentContainer, statusRow])
+        let mainColumn = NSStackView(views: [contentToolbar, scopeRow, contentContainer, statusRow])
         mainColumn.orientation = .vertical
         mainColumn.alignment = .leading
-        mainColumn.spacing = 8
-        mainColumn.edgeInsets = NSEdgeInsets(top: 30, left: 14, bottom: 10, right: 16)
-        for sub in [toolbar, scopeRow, contentContainer, statusRow] {
-            sub.widthAnchor.constraint(equalTo: mainColumn.widthAnchor, constant: -26).isActive = true
+        mainColumn.distribution = .fill
+        mainColumn.spacing = 12
+        mainColumn.edgeInsets = NSEdgeInsets(top: 22, left: 22, bottom: 12, right: 22)
+        for sub in [contentToolbar, scopeRow, contentContainer, statusRow] {
+            sub.widthAnchor.constraint(equalTo: mainColumn.widthAnchor, constant: -44).isActive = true
         }
-        contentContainer.heightAnchor.constraint(equalToConstant: 540).isActive = true
+        contentContainer.heightAnchor.constraint(greaterThanOrEqualToConstant: 440).isActive = true
+        contentContainer.setContentHuggingPriority(.init(rawValue: 1), for: .vertical)
 
         let sidebar = buildSidebar()
         let calendar = buildCalendarSidebar()
 
-        let split = NSStackView(views: [sidebar, calendar, mainColumn])
-        split.orientation = .horizontal
-        split.alignment = .top
-        split.spacing = 0
-        split.translatesAutoresizingMaskIntoConstraints = false
+        let body = NSStackView(views: [sidebar, calendar, mainColumn])
+        body.orientation = .horizontal
+        body.alignment = .top
+        body.spacing = 0
+        body.translatesAutoresizingMaskIntoConstraints = false
         mainColumn.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        mainColumn.setContentHuggingPriority(.init(rawValue: 1), for: .vertical)
+
+        let shell = NSStackView(views: [appHeader, body])
+        shell.orientation = .vertical
+        shell.alignment = .leading
+        shell.spacing = 0
+        shell.translatesAutoresizingMaskIntoConstraints = false
+        appHeader.widthAnchor.constraint(equalTo: shell.widthAnchor).isActive = true
+        body.widthAnchor.constraint(equalTo: shell.widthAnchor).isActive = true
+        body.setContentHuggingPriority(.init(rawValue: 1), for: .vertical)
 
         let container = NSView()
-        container.addSubview(split)
+        container.wantsLayer = true
+        container.layer?.backgroundColor = Neon.bg.cgColor
+        container.addSubview(shell)
         NSLayoutConstraint.activate([
-            split.topAnchor.constraint(equalTo: container.topAnchor),
-            split.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            split.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            split.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            container.widthAnchor.constraint(equalToConstant: 1180),
-            sidebar.heightAnchor.constraint(equalTo: split.heightAnchor),
-            calendar.heightAnchor.constraint(equalTo: split.heightAnchor),
+            shell.topAnchor.constraint(equalTo: container.topAnchor),
+            shell.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            shell.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            shell.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            container.widthAnchor.constraint(greaterThanOrEqualToConstant: 1180),
+            container.widthAnchor.constraint(lessThanOrEqualToConstant: 1400),
+            container.heightAnchor.constraint(greaterThanOrEqualToConstant: 620),
+            sidebar.heightAnchor.constraint(equalTo: body.heightAnchor),
+            calendar.heightAnchor.constraint(equalTo: body.heightAnchor),
+            mainColumn.heightAnchor.constraint(equalTo: body.heightAnchor),
         ])
 
         // Only the main column carries the black stage; the sidebar's
         // vibrant material frosts against the desktop for the native look.
         mainColumn.wantsLayer = true
         mainColumn.layer?.backgroundColor = Neon.bg.cgColor
-        Neon.glow(searchField, Neon.cyan, radius: 7, opacity: 0.35)
+        let atmosphere = CAGradientLayer()
+        atmosphere.colors = [
+            NSColor(srgbRed: 0.025, green: 0.075, blue: 0.110, alpha: 1).cgColor,
+            Neon.bg.cgColor,
+            NSColor(srgbRed: 0.050, green: 0.065, blue: 0.090, alpha: 1).cgColor,
+        ]
+        atmosphere.locations = [0, 0.56, 1]
+        atmosphere.startPoint = CGPoint(x: 0, y: 1)
+        atmosphere.endPoint = CGPoint(x: 1, y: 0)
+        atmosphere.frame = mainColumn.bounds
+        atmosphere.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        mainColumn.layer?.insertSublayer(atmosphere, at: 0)
 
         view = container
 
-        showMode(.home)
+        // The signed-off experience is journal-first: opening List should
+        // immediately answer "what did I do?" instead of showing utilities.
+        showMode(.days)
         Backend.decode(["info"], FMInfo.self) { [weak self] info, _ in
             guard let self = self else { return }
             if let info = info {
@@ -596,6 +1027,13 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
             } else {
                 self.setStatus("backend unavailable — run doctor from ⚙")
             }
+        }
+        // Days is the launch view, so Home may never run its stats request.
+        // Populate the shared sidebar immediately so real active projects and
+        // memory totals are present no matter which screen opens first.
+        Backend.decode(["stats", "--json"], FMStats.self) { [weak self] stats, _ in
+            guard let self = self, let stats = stats else { return }
+            self.rebuildSidebar(stats: stats)
         }
     }
 
@@ -611,10 +1049,13 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     }
 
     private func attr(_ text: String, _ color: NSColor, size: CGFloat = 13,
-                      bold: Bool = false) -> NSAttributedString {
-        NSAttributedString(string: text, attributes: [
+                      bold: Bool = false, mono: Bool = false) -> NSAttributedString {
+        let font = mono
+            ? NSFont.monospacedSystemFont(ofSize: size, weight: bold ? .semibold : .regular)
+            : (bold ? NSFont.boldSystemFont(ofSize: size) : NSFont.systemFont(ofSize: size))
+        return NSAttributedString(string: text, attributes: [
             .foregroundColor: color,
-            .font: bold ? NSFont.boldSystemFont(ofSize: size) : NSFont.systemFont(ofSize: size),
+            .font: font,
         ])
     }
 
@@ -630,14 +1071,18 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     private func sidebarButton(_ title: String, symbol: String?, action: Selector,
                                id: String) -> NSButton {
         let button = NSButton(title: title, target: self, action: action)
-        button.bezelStyle = .inline
+        button.bezelStyle = .regularSquare
+        button.isBordered = false
         button.alignment = .left
-        button.contentTintColor = Neon.text
+        button.contentTintColor = Neon.dim
+        button.font = .systemFont(ofSize: 13, weight: .medium)
         if let symbol = symbol {
             button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
             button.imagePosition = .imageLeading
         }
         button.identifier = NSUserInterfaceItemIdentifier(id)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.heightAnchor.constraint(equalToConstant: 34).isActive = true
         return button
     }
 
@@ -645,28 +1090,29 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         sidebarStack.orientation = .vertical
         sidebarStack.alignment = .leading
         sidebarStack.spacing = 3
-        sidebarStack.edgeInsets = NSEdgeInsets(top: 30, left: 14, bottom: 14, right: 12)
+        sidebarStack.edgeInsets = NSEdgeInsets(top: 20, left: 14, bottom: 14, right: 12)
         sidebarStack.translatesAutoresizingMaskIntoConstraints = false
 
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.drawsBackground = false
-        scroll.documentView = sidebarStack
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        sidebarStack.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
+        sidebarScroll.hasVerticalScroller = true
+        sidebarScroll.autohidesScrollers = true
+        sidebarScroll.drawsBackground = false
+        sidebarScroll.documentView = sidebarStack
+        sidebarScroll.translatesAutoresizingMaskIntoConstraints = false
+        sidebarStack.widthAnchor.constraint(equalTo: sidebarScroll.widthAnchor).isActive = true
 
-        // KIST sidebar: a solid dark panel (not vibrant frost), 230pt.
+        // List sidebar: a quiet, solid navigation plane under the app header.
         let container = NSView()
         container.wantsLayer = true
-        container.layer?.backgroundColor = Neon.bg.blended(withFraction: 0.5, of: .black)?.cgColor
+        container.layer?.backgroundColor = Neon.sidebar.cgColor
+        container.layer?.borderWidth = 0
         container.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(scroll)
+        container.addSubview(sidebarScroll)
         NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: container.topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            container.widthAnchor.constraint(equalToConstant: 230),
+            sidebarScroll.topAnchor.constraint(equalTo: container.topAnchor),
+            sidebarScroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            sidebarScroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            sidebarScroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            container.widthAnchor.constraint(equalToConstant: 240),
         ])
         rebuildSidebar(stats: nil)
         return container
@@ -675,9 +1121,13 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     private func fullWidth(_ view: NSView) {
         view.translatesAutoresizingMaskIntoConstraints = false
         sidebarStack.addArrangedSubview(view)
-        view.leadingAnchor.constraint(equalTo: sidebarStack.leadingAnchor).isActive = true
+        // Arranged views with explicit width constraints bypass NSStackView's
+        // edgeInsets, so apply the sidebar gutter here as well. This keeps nav
+        // icons, actions, projects, and status cards off both window edges.
+        view.leadingAnchor.constraint(equalTo: sidebarStack.leadingAnchor,
+                                      constant: 14).isActive = true
         view.trailingAnchor.constraint(equalTo: sidebarStack.trailingAnchor,
-                                       constant: -6).isActive = true
+                                       constant: -14).isActive = true
     }
 
     private func navItem(_ title: String, symbol: String, target: Mode) -> NSButton {
@@ -698,42 +1148,30 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     }
 
     private func rebuildSidebar(stats: FMStats?) {
+        if let stats = stats { latestStats = stats }
         sidebarStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         modeButtons.removeAll()
 
-        // Brand lockup: icon + wordmark.
-        let logo = NSImageView()
-        let iconURL = Backend.projectDir.appendingPathComponent("bar/assets/menubar-icon.png")
-        logo.image = NSImage(contentsOf: iconURL)
-        logo.translatesAutoresizingMaskIntoConstraints = false
-        logo.widthAnchor.constraint(equalToConstant: 22).isActive = true
-        logo.heightAnchor.constraint(equalToConstant: 22).isActive = true
-        let word = NSTextField(labelWithString: "file_memory")
-        word.font = .systemFont(ofSize: 16, weight: .bold)
-        word.textColor = Neon.text
-        let brand = NSStackView(views: [logo, word])
-        brand.orientation = .horizontal
-        brand.spacing = 8
-        sidebarStack.addArrangedSubview(brand)
-        sidebarStack.setCustomSpacing(18, after: brand)
-
         // Overview (Home)
         fullWidth(navItem("Overview", symbol: "house", target: .home))
+        fullWidth(navItem("Network", symbol: "network", target: .network))
         sidebarStack.setCustomSpacing(14, after: sidebarStack.arrangedSubviews.last!)
 
-        // MEMORY section — KIST order.
+        // MEMORY section — List order.
         sidebarStack.addArrangedSubview(sidebarHeader("MEMORY"))
-        fullWidth(navItem("Logs", symbol: "calendar", target: .days))
+        fullWidth(navItem("Days", symbol: "calendar", target: .days))
         fullWidth(navItem("Chat", symbol: "bubble.left.and.bubble.right", target: .chat))
         fullWidth(navItem("Files", symbol: "doc.text", target: .files))
-        fullWidth(navItem("Graph", symbol: "point.3.connected.trianglepath.dotted", target: .graph))
+        fullWidth(navItem("Topics", symbol: "globe", target: .graph))
+        fullWidth(navItem("People", symbol: "person.2", target: .people))
+        fullWidth(navItem("Virtual Machines", symbol: "desktopcomputer", target: .virtualMachines))
 
         // ACTIVE PROJECTS — REAL git repos with recent commits (what you're
         // actually building), not the capture tool's internal buckets.
         let dotColors: [NSColor] = [Neon.orange, Neon.green, Neon.cyan, Neon.purple, Neon.red]
         let projects = stats?.active_projects ?? []
         if !projects.isEmpty {
-            sidebarStack.setCustomSpacing(16, after: sidebarStack.arrangedSubviews.last!)
+            sidebarStack.setCustomSpacing(10, after: sidebarStack.arrangedSubviews.last!)
             sidebarStack.addArrangedSubview(sidebarHeader("ACTIVE PROJECTS"))
             for (index, project) in projects.prefix(6).enumerated() {
                 fullWidth(projectRow(project.name, count: project.count,
@@ -742,20 +1180,27 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         }
 
         // QUICK ACTIONS — bordered pill buttons.
-        sidebarStack.setCustomSpacing(16, after: sidebarStack.arrangedSubviews.last!)
+        sidebarStack.setCustomSpacing(10, after: sidebarStack.arrangedSubviews.last!)
         sidebarStack.addArrangedSubview(sidebarHeader("QUICK ACTIONS"))
         fullWidth(quickAction("Capture Screenshot", symbol: "camera", shortcut: "⌘S",
                               action: #selector(quickCapture)))
         fullWidth(quickAction("New Note", symbol: "square.and.pencil", shortcut: "⌘N",
                               action: #selector(quickNote)))
-        fullWidth(quickAction("Ask", symbol: "sparkle.magnifyingglass", shortcut: "⌘J",
+        fullWidth(quickAction("Ask List", symbol: "sparkle.magnifyingglass", shortcut: "⌘J",
                               action: #selector(quickAsk)))
 
         // SYSTEM STATUS card.
-        sidebarStack.setCustomSpacing(16, after: sidebarStack.arrangedSubviews.last!)
-        fullWidth(statusCard(stats))
+        sidebarStack.setCustomSpacing(10, after: sidebarStack.arrangedSubviews.last!)
+        let liveCard = statusCard(stats ?? latestStats)
+        fullWidth(liveCard)
+        liveStatusCard = liveCard
 
         highlightSidebar()
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.sidebarScroll.contentView.scroll(to: .zero)
+            self.sidebarScroll.reflectScrolledClipView(self.sidebarScroll.contentView)
+        }
     }
 
     private func projectRow(_ name: String, count: Int, color: NSColor) -> NSView {
@@ -772,7 +1217,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         let row = NSStackView(views: [dot, label, NSView(), count])
         row.orientation = .horizontal
         row.spacing = 9
-        row.edgeInsets = NSEdgeInsets(top: 5, left: 4, bottom: 5, right: 2)
+        row.edgeInsets = NSEdgeInsets(top: 2, left: 4, bottom: 2, right: 2)
         let click = NSClickGestureRecognizer(target: self, action: #selector(projectClicked(_:)))
         row.addGestureRecognizer(click)
         row.identifier = NSUserInterfaceItemIdentifier("query:\(name)")
@@ -799,7 +1244,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         let row = NSStackView(views: [icon, label, NSView(), key])
         row.orientation = .horizontal
         row.spacing = 9
-        row.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
+        row.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
         Neon.card(row, radius: 8)
         let click = NSClickGestureRecognizer(target: self, action: action)
         row.addGestureRecognizer(click)
@@ -808,63 +1253,299 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
 
     private func statusRow(_ label: String, _ value: String) -> NSView {
         let l = NSTextField(labelWithString: label)
-        l.font = .systemFont(ofSize: 12)
+        l.font = .systemFont(ofSize: 11)
         l.textColor = Neon.dim
         let v = NSTextField(labelWithString: value)
-        v.font = .systemFont(ofSize: 12, weight: .semibold)
+        v.font = .systemFont(ofSize: 11, weight: .semibold)
         v.textColor = Neon.text
+        v.alignment = .right
+        v.lineBreakMode = .byTruncatingTail
+        v.toolTip = value
         let row = NSStackView(views: [l, NSView(), v])
         row.orientation = .horizontal
+        row.spacing = 6
         return row
     }
 
+    private func compactDuration(_ seconds: Int) -> String {
+        guard seconds > 0 else { return "0m" }
+        let hours = seconds / 3600
+        let minutes = (seconds % 3600) / 60
+        return hours > 0 ? "\(hours)h \(minutes)m" : "\(max(1, minutes))m"
+    }
+
     private func statusCard(_ stats: FMStats?) -> NSView {
+        let system = liveSystemSnapshot()
         let header = NSTextField(labelWithString: "SYSTEM STATUS")
         header.font = .boldSystemFont(ofSize: 10)
         header.textColor = Neon.dim
-        let dismiss = NSTextField(labelWithString: "✕")
-        dismiss.font = .systemFont(ofSize: 11)
-        dismiss.textColor = Neon.dim
-        let headerRow = NSStackView(views: [header, NSView(), dismiss])
+        let collectorStatus = stats?.activity_status ?? "unobserved"
+        let collectorHealthy = collectorStatus == "healthy"
+        let live = NSTextField(labelWithString: collectorHealthy ? "TRACKING" : collectorStatus.uppercased())
+        live.font = .systemFont(ofSize: 9, weight: .semibold)
+        live.textColor = collectorHealthy ? Neon.green : Neon.orange
+        let headerRow = NSStackView(views: [header, NSView(), live])
         headerRow.orientation = .horizontal
-        let active = NSTextField(labelWithString: "● Active")
+        let active = NSTextField(labelWithString: "● " + system.power)
         active.font = .systemFont(ofSize: 13, weight: .semibold)
         active.textColor = Neon.green
-        let sub = NSTextField(labelWithString: "Local-first · all systems go")
+        let sub = NSTextField(labelWithString: "Thermals: \(system.thermal) · refreshed now")
         sub.font = .systemFont(ofSize: 11)
         sub.textColor = Neon.dim
 
         let stack = NSStackView(views: [headerRow, active, sub])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 3
+        stack.spacing = 2
         stack.setCustomSpacing(9, after: sub)
         headerRow.translatesAutoresizingMaskIntoConstraints = false
 
-        if let stats = stats {
-            stack.addArrangedSubview(divider())
-            stack.addArrangedSubview(statusRow("Memory Items", "\(stats.entries)"))
-            stack.addArrangedSubview(statusRow("Files Tracked", "\(stats.files_tracked)"))
-            stack.addArrangedSubview(statusRow("Graph Nodes", "\(stats.nodes)"))
-            stack.addArrangedSubview(statusRow("Today Captured", "\(stats.today_captures)"))
-            stack.addArrangedSubview(divider())
-            let mb = Double(stats.storage_bytes) / 1_000_000.0
-            stack.addArrangedSubview(statusRow("Storage", String(format: "%.0f MB used", mb)))
-            // Storage progress bar (fraction of ~500MB soft budget, capped).
-            let fraction = min(1.0, mb / 500.0)
-            stack.addArrangedSubview(progressBar(fraction))
+        // Normal mode stays calm and personal. Collector provenance,
+        // coverage, unknown time, root access, and permissions live in the
+        // Activity & Privacy inspector on Days instead of competing here.
+        live.toolTip = stats?.activity_message ?? collectorStatus
+        stack.addArrangedSubview(divider())
+        let coreValue: String
+        if let core = listCoreHealth, core.status == "ok" {
+            coreValue = "Live · v\(core.version)"
+        } else {
+            coreValue = "Connecting"
+        }
+        stack.addArrangedSubview(statusRow("LIST Core", coreValue))
+        let memoryLabel = system.memoryUsed > 0
+            ? "\(byteText(system.memoryUsed)) / \(byteText(system.memoryTotal))"
+            : byteText(system.memoryTotal)
+        stack.addArrangedSubview(statusRow("RAM", memoryLabel))
+        let memoryFraction = system.memoryTotal > 0
+            ? CGFloat(Double(system.memoryUsed) / Double(system.memoryTotal)) : 0
+        stack.addArrangedSubview(progressBar(memoryFraction, color: Neon.purple))
+
+        let storageHeader = NSTextField(labelWithString: "CONNECTED STORAGE")
+        storageHeader.font = .boldSystemFont(ofSize: 9)
+        storageHeader.textColor = Neon.dim
+        let storageToggle = NSButton(title: "\(system.drives.count)  \(storageExpanded ? "⌃" : "⌄")",
+                                     target: self, action: #selector(toggleStorageDetails))
+        storageToggle.isBordered = false
+        storageToggle.font = .systemFont(ofSize: 9, weight: .semibold)
+        storageToggle.contentTintColor = Neon.cyan
+        let storageHeaderRow = NSStackView(views: [storageHeader, NSView(), storageToggle])
+        storageHeaderRow.orientation = .horizontal
+        storageHeaderRow.alignment = .centerY
+        stack.setCustomSpacing(10, after: stack.arrangedSubviews.last!)
+        stack.addArrangedSubview(storageHeaderRow)
+        storageHeaderRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        if system.drives.isEmpty {
+            let none = NSTextField(labelWithString: "No mounted drives reported")
+            none.font = .systemFont(ofSize: 10)
+            none.textColor = Neon.dim
+            stack.addArrangedSubview(none)
+        } else if storageExpanded {
+            for drive in system.drives {
+                stack.addArrangedSubview(driveStatusView(drive))
+            }
+        } else {
+            stack.addArrangedSubview(compactDriveSummary(system.drives))
         }
         let card = NSView()
         stack.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
-            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
+            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 10),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -10),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
         ])
         Neon.card(card, radius: 10)
         return card
+    }
+
+    private func compactDriveSummary(_ drives: [FMDriveStatus]) -> NSView {
+        let names = drives.map { $0.name }.joined(separator: " · ")
+        let title = NSTextField(labelWithString: names)
+        title.font = .systemFont(ofSize: 10, weight: .medium)
+        title.textColor = Neon.text
+        title.lineBreakMode = .byTruncatingTail
+        let total = drives.reduce(Int64(0)) { $0 + $1.totalBytes }
+        let available = drives.reduce(Int64(0)) { $0 + $1.availableBytes }
+        let detail = NSTextField(labelWithString:
+            "\(byteText(available)) free of \(byteText(total))")
+        detail.font = .systemFont(ofSize: 9)
+        detail.textColor = Neon.dim
+        let used = max(0, total - available)
+        let fraction = total > 0 ? CGFloat(Double(used) / Double(total)) : 0
+        let stack = NSStackView(views: [title, detail, progressBar(fraction, color: Neon.cyan)])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 3
+        title.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        return stack
+    }
+
+    @objc private func toggleStorageDetails() {
+        storageExpanded.toggle()
+        guard let old = liveStatusCard,
+              let index = sidebarStack.arrangedSubviews.firstIndex(of: old) else { return }
+        let replacement = statusCard(latestStats)
+        old.removeFromSuperview()
+        replacement.translatesAutoresizingMaskIntoConstraints = false
+        sidebarStack.insertArrangedSubview(replacement, at: index)
+        replacement.leadingAnchor.constraint(equalTo: sidebarStack.leadingAnchor).isActive = true
+        replacement.trailingAnchor.constraint(equalTo: sidebarStack.trailingAnchor,
+                                                constant: -6).isActive = true
+        liveStatusCard = replacement
+    }
+
+    private func systemCommand(_ executable: String, _ arguments: [String]) -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = Pipe()
+        do { try process.run() } catch { return "" }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    private func liveSystemSnapshot() -> FMSystemSnapshot {
+        let battery = systemCommand("/usr/bin/pmset", ["-g", "batt"])
+        let source = battery.contains("AC Power") ? "AC Power" : "Battery"
+        let percentage = battery.split(whereSeparator: { $0.isWhitespace })
+            .first(where: { $0.contains("%") })
+            .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ";")) }
+        let power = percentage.map { "\(source) · \($0)" } ?? source
+
+        let thermal: String
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: thermal = "Nominal"
+        case .fair: thermal = "Warm"
+        case .serious: thermal = "High"
+        case .critical: thermal = "Critical"
+        @unknown default: thermal = "Unknown"
+        }
+
+        let totalMemory = ProcessInfo.processInfo.physicalMemory
+        let vm = systemCommand("/usr/bin/vm_stat", [])
+        var pageSize: UInt64 = 4096
+        var pages: [String: UInt64] = [:]
+        for line in vm.components(separatedBy: "\n") {
+            if line.contains("page size of") {
+                let values = line.split(whereSeparator: { !$0.isNumber })
+                    .compactMap { UInt64($0) }
+                if let size = values.last { pageSize = size }
+                continue
+            }
+            let halves = line.split(separator: ":", maxSplits: 1)
+            guard halves.count == 2 else { continue }
+            let number = halves[1].trimmingCharacters(in: .whitespaces)
+                .replacingOccurrences(of: ".", with: "")
+            pages[String(halves[0])] = UInt64(number) ?? 0
+        }
+        let usedPages = (pages["Pages active"] ?? 0)
+            + (pages["Pages wired down"] ?? 0)
+            + (pages["Pages occupied by compressor"] ?? 0)
+        let usedMemory = min(totalMemory, usedPages * pageSize)
+
+        let keys: Set<URLResourceKey> = [
+            .volumeNameKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey,
+            .volumeIsInternalKey, .volumeIsRemovableKey,
+        ]
+        let mounted = FileManager.default.mountedVolumeURLs(
+            includingResourceValuesForKeys: Array(keys), options: [.skipHiddenVolumes]) ?? []
+        var seen: Set<String> = []
+        var drives: [FMDriveStatus] = []
+        for url in mounted {
+            let path = url.path
+            guard path == "/" || path.hasPrefix("/Volumes/") else { continue }
+            guard !seen.contains(path), let values = try? url.resourceValues(forKeys: keys),
+                  let total = values.volumeTotalCapacity, total > 0 else { continue }
+            seen.insert(path)
+            let available = values.volumeAvailableCapacity ?? 0
+            drives.append(FMDriveStatus(
+                name: values.volumeName ?? (path == "/" ? "Macintosh HD" : url.lastPathComponent),
+                path: path,
+                totalBytes: Int64(total),
+                availableBytes: Int64(max(0, available)),
+                isInternal: values.volumeIsInternal ?? (path == "/"),
+                isRemovable: values.volumeIsRemovable ?? false
+            ))
+        }
+        drives.sort {
+            if $0.path == "/" { return true }
+            if $1.path == "/" { return false }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+        return FMSystemSnapshot(power: power, thermal: thermal,
+                                memoryUsed: usedMemory, memoryTotal: totalMemory,
+                                drives: drives)
+    }
+
+    private func byteText(_ bytes: UInt64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .memory
+        formatter.allowedUnits = bytes >= 1_000_000_000 ? [.useGB] : [.useMB]
+        formatter.includesUnit = true
+        return formatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))))
+    }
+
+    private func byteText(_ bytes: Int64) -> String {
+        byteText(UInt64(max(0, bytes)))
+    }
+
+    private func driveStatusView(_ drive: FMDriveStatus) -> NSView {
+        let name = NSTextField(labelWithString: drive.name)
+        name.font = .systemFont(ofSize: 11, weight: .semibold)
+        name.textColor = Neon.text
+        name.lineBreakMode = .byTruncatingTail
+        let kindText = drive.isInternal ? "INTERNAL" : (drive.isRemovable ? "USB" : "EXTERNAL")
+        let kind = NSTextField(labelWithString: kindText)
+        kind.font = .systemFont(ofSize: 8, weight: .semibold)
+        kind.textColor = drive.isInternal ? Neon.cyan : Neon.orange
+        let title = NSStackView(views: [name, NSView(), kind])
+        title.orientation = .horizontal
+        title.alignment = .centerY
+
+        let available = NSTextField(labelWithString:
+            "\(byteText(drive.availableBytes)) free of \(byteText(drive.totalBytes))")
+        available.font = .systemFont(ofSize: 9)
+        available.textColor = Neon.dim
+        let used = max(0, drive.totalBytes - drive.availableBytes)
+        let fraction = drive.totalBytes > 0 ? CGFloat(Double(used) / Double(drive.totalBytes)) : 0
+        let stack = NSStackView(views: [title, available,
+                                        progressBar(fraction,
+                                                    color: drive.isInternal ? Neon.cyan : Neon.orange)])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 3
+        title.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        return stack
+    }
+
+    private func refreshLiveStatusCard() {
+        listCore.health { [weak self] result in
+            guard let self = self else { return }
+            if case let .success(health) = result { self.listCoreHealth = health }
+            self.replaceLiveStatusCard()
+        }
+        Backend.decode(["stats", "--json"], FMStats.self) { [weak self] stats, _ in
+            guard let self = self else { return }
+            if let stats = stats { self.latestStats = stats }
+            self.replaceLiveStatusCard()
+        }
+    }
+
+    private func replaceLiveStatusCard() {
+        guard let old = liveStatusCard,
+              let index = sidebarStack.arrangedSubviews.firstIndex(of: old) else { return }
+        let replacement = statusCard(latestStats)
+        old.removeFromSuperview()
+        replacement.translatesAutoresizingMaskIntoConstraints = false
+        sidebarStack.insertArrangedSubview(replacement, at: index)
+        replacement.leadingAnchor.constraint(equalTo: sidebarStack.leadingAnchor).isActive = true
+        replacement.trailingAnchor.constraint(equalTo: sidebarStack.trailingAnchor,
+                                                constant: -6).isActive = true
+        liveStatusCard = replacement
     }
 
     private func divider() -> NSView {
@@ -877,18 +1558,18 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         return line
     }
 
-    private func progressBar(_ fraction: CGFloat) -> NSView {
+    private func progressBar(_ fraction: CGFloat, color: NSColor = Neon.cyan) -> NSView {
         let track = NSView()
         track.wantsLayer = true
         track.layer?.backgroundColor = Neon.border.cgColor
         track.layer?.cornerRadius = 3
         track.translatesAutoresizingMaskIntoConstraints = false
         track.heightAnchor.constraint(equalToConstant: 6).isActive = true
-        track.widthAnchor.constraint(equalToConstant: 182).isActive = true
+        track.widthAnchor.constraint(equalToConstant: 180).isActive = true
 
         let fill = NSView()
         fill.wantsLayer = true
-        fill.layer?.backgroundColor = Neon.cyan.cgColor
+        fill.layer?.backgroundColor = color.cgColor
         fill.layer?.cornerRadius = 3
         fill.translatesAutoresizingMaskIntoConstraints = false
         track.addSubview(fill)
@@ -940,7 +1621,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
             // Remove any previous gradient before re-applying.
             button.layer?.sublayers?.filter { $0 is CAGradientLayer }.forEach { $0.removeFromSuperlayer() }
             if selected {
-                // Filled blue gradient pill (KIST's selected state).
+                // Filled blue gradient pill (List's selected state).
                 let gradient = CAGradientLayer()
                 gradient.frame = button.bounds
                 gradient.cornerRadius = 7
@@ -966,6 +1647,20 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
                 string: button.title,
                 attributes: [.foregroundColor: color,
                              .font: NSFont.systemFont(ofSize: 13, weight: selected ? .semibold : .medium)])
+        }
+        for (buttonMode, button) in topModeButtons {
+            let selected = buttonMode == mode
+            button.layer?.backgroundColor = selected ? Neon.cyan.cgColor : NSColor.clear.cgColor
+            button.layer?.borderWidth = selected ? 1 : 0
+            button.layer?.borderColor = selected
+                ? Neon.cyan.blended(withFraction: 0.18, of: .white)?.cgColor : NSColor.clear.cgColor
+            button.attributedTitle = NSAttributedString(
+                string: button.title,
+                attributes: [
+                    .foregroundColor: selected ? NSColor.white : Neon.text,
+                    .font: NSFont.systemFont(ofSize: 13,
+                                             weight: selected ? .semibold : .medium),
+                ])
         }
     }
 
@@ -997,6 +1692,147 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         runSearch()
     }
 
+    private func brandMark() -> NSView {
+        let outer = NSView()
+        outer.translatesAutoresizingMaskIntoConstraints = false
+        outer.wantsLayer = true
+        outer.layer?.cornerRadius = 7
+        outer.layer?.borderWidth = 2
+        outer.layer?.borderColor = Neon.cyan.cgColor
+        outer.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        outer.heightAnchor.constraint(equalToConstant: 24).isActive = true
+
+        let inner = NSView()
+        inner.translatesAutoresizingMaskIntoConstraints = false
+        inner.wantsLayer = true
+        inner.layer?.cornerRadius = 4
+        inner.layer?.borderWidth = 1.5
+        inner.layer?.borderColor = Neon.cyan.withAlphaComponent(0.75).cgColor
+        outer.addSubview(inner)
+        NSLayoutConstraint.activate([
+            inner.widthAnchor.constraint(equalToConstant: 11),
+            inner.heightAnchor.constraint(equalToConstant: 11),
+            inner.centerXAnchor.constraint(equalTo: outer.centerXAnchor),
+            inner.centerYAnchor.constraint(equalTo: outer.centerYAnchor),
+        ])
+        return outer
+    }
+
+    private func topNavButton(_ title: String, mode target: Mode) -> NSButton {
+        let button = NSButton(title: title, target: self, action: #selector(topModePicked(_:)))
+        button.identifier = NSUserInterfaceItemIdentifier("top-mode:\(target.rawValue)")
+        button.isBordered = false
+        button.font = .systemFont(ofSize: 13, weight: .medium)
+        button.wantsLayer = true
+        button.layer?.cornerRadius = 7
+        button.contentTintColor = Neon.text
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.heightAnchor.constraint(equalToConstant: 32).isActive = true
+        button.widthAnchor.constraint(greaterThanOrEqualToConstant: 58).isActive = true
+        topModeButtons[target] = button
+        return button
+    }
+
+    private func headerIconButton(_ symbol: String, description: String,
+                                  action: Selector) -> NSButton {
+        let button = NSButton()
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
+        button.toolTip = description
+        button.target = self
+        button.action = action
+        button.isBordered = false
+        button.contentTintColor = Neon.text
+        button.wantsLayer = true
+        button.layer?.cornerRadius = 18
+        button.layer?.borderWidth = 1
+        button.layer?.borderColor = Neon.border.cgColor
+        button.layer?.backgroundColor = NSColor.clear.cgColor
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        return button
+    }
+
+    private func buildAppHeader() -> NSView {
+        let wordmark = NSTextField(labelWithString: "LIST")
+        wordmark.font = .systemFont(ofSize: 20, weight: .bold)
+        wordmark.textColor = NSColor(srgbRed: 0.68, green: 0.80, blue: 1.0, alpha: 1)
+        let brand = NSStackView(views: [brandMark(), wordmark])
+        brand.orientation = .horizontal
+        brand.alignment = .centerY
+        brand.spacing = 10
+
+        let files = topNavButton("Files", mode: .files)
+        let days = topNavButton("Days", mode: .days)
+        let chat = topNavButton("Chat", mode: .chat)
+        let search = NSButton(title: "Search  ›", target: self, action: #selector(topSearchPicked))
+        search.isBordered = false
+        search.font = .systemFont(ofSize: 13, weight: .medium)
+        search.contentTintColor = Neon.text
+
+        searchField.wantsLayer = true
+        searchField.layer?.cornerRadius = 9
+        searchField.layer?.borderWidth = 1
+        searchField.layer?.borderColor = Neon.border.cgColor
+        searchField.backgroundColor = Neon.panel
+        searchField.textColor = Neon.text
+
+        let health = headerIconButton("bolt.fill", description: "System status",
+                                      action: #selector(runDoctor))
+        health.contentTintColor = Neon.cyan
+        gearButton.isBordered = false
+        gearButton.bezelStyle = .regularSquare
+        gearButton.wantsLayer = true
+        gearButton.layer?.cornerRadius = 18
+        gearButton.layer?.borderWidth = 1
+        gearButton.layer?.borderColor = Neon.border.cgColor
+        gearButton.layer?.backgroundColor = Neon.panel.cgColor
+        gearButton.translatesAutoresizingMaskIntoConstraints = false
+        gearButton.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        gearButton.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        gearButton.contentTintColor = Neon.text
+
+        let row = NSStackView(views: [brand, files, days, chat, search, NSView(),
+                                      searchField, gearButton, health])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 12
+        row.translatesAutoresizingMaskIntoConstraints = false
+
+        let header = NSView()
+        header.wantsLayer = true
+        header.layer?.backgroundColor = Neon.header.cgColor
+        header.translatesAutoresizingMaskIntoConstraints = false
+        header.heightAnchor.constraint(equalToConstant: 68).isActive = true
+        header.addSubview(row)
+        let separator = NSView()
+        separator.wantsLayer = true
+        separator.layer?.backgroundColor = Neon.border.cgColor
+        separator.translatesAutoresizingMaskIntoConstraints = false
+        header.addSubview(separator)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 30),
+            row.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -18),
+            row.bottomAnchor.constraint(equalTo: header.bottomAnchor, constant: -10),
+            separator.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 12),
+            separator.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -12),
+            separator.bottomAnchor.constraint(equalTo: header.bottomAnchor),
+            separator.heightAnchor.constraint(equalToConstant: 1),
+        ])
+        return header
+    }
+
+    @objc private func topModePicked(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue.split(separator: ":").last,
+              let raw = Int(id), let target = Mode(rawValue: raw) else { return }
+        showMode(target)
+    }
+
+    @objc private func topSearchPicked() {
+        showMode(.files)
+        view.window?.makeFirstResponder(searchField)
+    }
+
     private func buildToolbar() -> NSView {
         for (button, symbol) in [(backButton, "chevron.left"), (forwardButton, "chevron.right")] {
             button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
@@ -1010,17 +1846,9 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         titleLabel.font = .boldSystemFont(ofSize: 15)
         titleLabel.textColor = Neon.text
 
-        // Calendar slide-in/out toggle.
-        calendarToggle.image = NSImage(systemSymbolName: "calendar", accessibilityDescription: "Calendar")
-        calendarToggle.bezelStyle = .texturedRounded
-        calendarToggle.target = self
-        calendarToggle.action = #selector(toggleCalendar)
-        calendarToggle.contentTintColor = Neon.cyan
-
-        // Toolbar is just: calendar-toggle · back/forward · title · search · gear.
+        // Page-level navigation lives below the persistent product header.
         toolbarButtons = []
-        let row = NSStackView(views: [calendarToggle, backButton, forwardButton, titleLabel, NSView(),
-                                      searchField, gearButton])
+        let row = NSStackView(views: [backButton, forwardButton, titleLabel, NSView()])
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 12
@@ -1167,7 +1995,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         stack.alignment = .leading
         stack.spacing = 4
         stack.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 14, right: 16)
-        Neon.card(stack, radius: 12)   // flat subtle card, KIST style
+        Neon.card(stack, radius: 12)   // flat subtle card, List style
         stack.widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
         return stack
     }
@@ -1197,7 +2025,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         return parts.prefix(6).joined(separator: "\n\n")
     }
 
-    // A KIST-style captured-item card: thumbnail + name + why + category tag.
+    // A List-style captured-item card: thumbnail + name + why + category tag.
     private func captureCard(_ entry: FMEntry) -> NSView {
         let thumb = NSImageView()
         thumb.translatesAutoresizingMaskIntoConstraints = false
@@ -1209,9 +2037,10 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         thumb.layer?.masksToBounds = true
         let ext = (entry.file_path as NSString).pathExtension.lowercased()
         let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp"]
+        let displayPath = entry.thumbnail_path ?? entry.file_path
         if ["png","jpg","jpeg","gif","heic","webp","tiff","bmp"].contains(ext),
-           FileManager.default.fileExists(atPath: entry.file_path),
-           let img = NSImage(contentsOfFile: entry.file_path) {
+           FileManager.default.fileExists(atPath: displayPath),
+           let img = NSImage(contentsOfFile: displayPath) {
             thumb.image = img
         } else {
             thumb.image = NSWorkspace.shared.icon(forFile: entry.file_path)
@@ -1250,7 +2079,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
             row.leadingAnchor.constraint(equalTo: card.leadingAnchor),
             row.trailingAnchor.constraint(equalTo: card.trailingAnchor),
         ])
-        Neon.card(card, radius: 10)
+        Neon.capturedCard(card, radius: 10)
         card.identifier = NSUserInterfaceItemIdentifier(entry.file_path)
         let click = NSClickGestureRecognizer(target: self, action: #selector(captureCardClicked(_:)))
         card.addGestureRecognizer(click)
@@ -1301,15 +2130,20 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
             self.homeStack.addArrangedSubview(heading)
             self.homeStack.setCustomSpacing(16, after: heading)
 
-            // KIST stat-card row (flat cards, colored numbers).
+            // List stat-card row (flat cards, colored numbers).
             let activeSecs = stats.today_active_seconds ?? 0
             let activeLabel = activeSecs > 0
                 ? "\(activeSecs / 3600)h \(String(format: "%02dm", (activeSecs % 3600) / 60))" : "—"
+            let sessionSecs = stats.today_session_seconds ?? 0
+            let sessionLabel = sessionSecs > 0
+                ? "\(sessionSecs / 3600)h \(String(format: "%02dm", (sessionSecs % 3600) / 60))" : "—"
+            let coverageLabel = stats.activity_coverage_percent
+                .map { String(format: "%.0f%%", $0) } ?? "—"
             let cards = NSStackView(views: [
                 self.statCard(number: "\(stats.today_captures)", caption: "ITEMS CAPTURED", color: Neon.cyan),
-                self.statCard(number: activeLabel, caption: "ACTIVE TIME", color: Neon.orange),
-                self.statCard(number: "\(stats.today_learned)", caption: "LEARNED", color: Neon.purple),
-                self.statCard(number: "\(stats.nodes)", caption: "GRAPH NODES", color: Neon.green),
+                self.statCard(number: activeLabel, caption: "ENGAGED", color: Neon.purple),
+                self.statCard(number: sessionLabel, caption: "SESSION", color: Neon.green),
+                self.statCard(number: coverageLabel, caption: "OBSERVED COVERAGE", color: Neon.orange),
                 self.statCard(number: "\(stats.entries)", caption: "MEMORY ITEMS", color: Neon.cyan),
             ])
             cards.orientation = .horizontal
@@ -1389,7 +2223,11 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
             Backend.decode(["search", "", "--json", "--limit", "6"], FMResponse.self) { [weak self] resp, _ in
                 guard let self = self, let entries = resp?.entries else { return }
                 for entry in entries.prefix(6) {
-                    self.homeStack.addArrangedSubview(self.captureCard(entry))
+                    let card = self.captureCard(entry)
+                    self.homeStack.addArrangedSubview(card)
+                    card.leadingAnchor.constraint(equalTo: self.homeStack.leadingAnchor).isActive = true
+                    card.trailingAnchor.constraint(equalTo: self.homeStack.trailingAnchor,
+                                                   constant: -8).isActive = true
                 }
             }
             self.setStatus("overview · \(stats.entries) memories · \(stats.nodes) graph nodes", busy: false)
@@ -1430,28 +2268,110 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
 
         // Right-click menu carries the actions that used to be toolbar buttons.
         let menu = NSMenu()
-        for (title, sel) in [
-            ("Show Details", #selector(ctxDetails)),
-            ("Open", #selector(ctxOpen)),
-            ("Reveal in Finder", #selector(ctxReveal)),
-            ("Edit Tags…", #selector(ctxEditTags)),
-            ("Share…", #selector(ctxShare)),
-            ("Copy Path", #selector(ctxCopyPath)),
-        ] {
-            let item = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+        func add(_ title: String, _ selector: Selector) {
+            let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
             item.target = self
             menu.addItem(item)
-            if title == "Reveal in Finder" || title == "Share…" { menu.addItem(.separator()) }
         }
+        add("Why Is This Here?", #selector(ctxExplain))
+        add("Show Details", #selector(ctxDetails))
+        add("Quick Look", #selector(ctxQuickLook))
+        add("Open", #selector(ctxOpen))
+        add("Reveal in Finder", #selector(ctxReveal))
+        menu.addItem(.separator())
+        add("Rename…", #selector(ctxRename))
+        add("Move To…", #selector(ctxMove))
+        add("Duplicate", #selector(ctxDuplicate))
+        add("New Folder…", #selector(ctxNewFolder))
+        add("Move to Trash…", #selector(ctxTrash))
+        add("Undo Last File Action", #selector(undoLastFileAction))
+        menu.addItem(.separator())
+        add("Edit Tags…", #selector(ctxEditTags))
+        add("Share…", #selector(ctxShare))
+        add("Copy Path", #selector(ctxCopyPath))
         filesTable.menu = menu
 
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.drawsBackground = false
-        scroll.documentView = filesTable
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        filesView = scroll
-        pinToContainer(scroll)
+        let tableScroll = NSScrollView()
+        tableScroll.hasVerticalScroller = true
+        tableScroll.drawsBackground = false
+        tableScroll.documentView = filesTable
+        tableScroll.translatesAutoresizingMaskIntoConstraints = false
+
+        let answerTitle = NSTextField(labelWithString: "🧠  CAPTAIN RESEARCH")
+        answerTitle.font = .boldSystemFont(ofSize: 11)
+        answerTitle.textColor = Neon.cyan
+        researchSpinner.style = .spinning
+        researchSpinner.controlSize = .small
+        researchSpinner.isDisplayedWhenStopped = false
+        researchSpinner.contentFilters = []
+        let answerHint = NSTextField(labelWithString: "Grounded in the clickable local files below")
+        answerHint.font = .systemFont(ofSize: 10)
+        answerHint.textColor = Neon.dim
+        let answerHeader = NSStackView(views: [answerTitle, researchSpinner, NSView(), answerHint])
+        answerHeader.orientation = .horizontal
+        answerHeader.alignment = .centerY
+
+        let answerScroll = NSTextView.scrollableTextView()
+        researchText = answerScroll.documentView as! NSTextView
+        researchText.isEditable = false
+        researchText.isSelectable = true
+        researchText.backgroundColor = .clear
+        researchText.textColor = Neon.text
+        researchText.font = .systemFont(ofSize: 13)
+        researchText.textContainerInset = NSSize(width: 8, height: 8)
+        researchText.linkTextAttributes = [
+            .foregroundColor: Neon.cyan,
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+        ]
+        answerScroll.drawsBackground = false
+        answerScroll.hasVerticalScroller = true
+        answerScroll.borderType = .noBorder
+        answerScroll.heightAnchor.constraint(equalToConstant: 245).isActive = true
+
+        researchPanel.orientation = .vertical
+        researchPanel.alignment = .leading
+        researchPanel.spacing = 4
+        researchPanel.addArrangedSubview(answerHeader)
+        researchPanel.addArrangedSubview(answerScroll)
+        answerHeader.widthAnchor.constraint(equalTo: researchPanel.widthAnchor).isActive = true
+        answerScroll.widthAnchor.constraint(equalTo: researchPanel.widthAnchor).isActive = true
+        researchPanel.isHidden = true
+
+        let promptGlyph = NSTextField(labelWithString: "›")
+        promptGlyph.font = .monospacedSystemFont(ofSize: 20, weight: .bold)
+        promptGlyph.textColor = Neon.cyan
+        researchComposer.placeholderString = "Ask a follow-up about these grounded files…"
+        researchComposer.font = .systemFont(ofSize: 12)
+        researchComposer.textColor = Neon.text
+        researchComposer.backgroundColor = Neon.panel.withAlphaComponent(0.35)
+        researchComposer.focusRingType = .none
+        researchComposer.bezelStyle = .roundedBezel
+        researchComposer.target = self
+        researchComposer.action = #selector(researchFollowupSubmitted)
+        researchAskButton.title = "Ask"
+        researchAskButton.bezelStyle = .rounded
+        researchAskButton.contentTintColor = Neon.cyan
+        researchAskButton.target = self
+        researchAskButton.action = #selector(researchFollowupSubmitted)
+        researchComposerRow.orientation = .horizontal
+        researchComposerRow.alignment = .centerY
+        researchComposerRow.spacing = 7
+        researchComposerRow.addArrangedSubview(promptGlyph)
+        researchComposerRow.addArrangedSubview(researchComposer)
+        researchComposerRow.addArrangedSubview(researchAskButton)
+        researchComposer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        researchComposerRow.isHidden = true
+
+        let filesColumn = NSStackView(views: [researchPanel, tableScroll, researchComposerRow])
+        filesColumn.orientation = .vertical
+        filesColumn.alignment = .leading
+        filesColumn.spacing = 10
+        researchPanel.widthAnchor.constraint(equalTo: filesColumn.widthAnchor).isActive = true
+        tableScroll.widthAnchor.constraint(equalTo: filesColumn.widthAnchor).isActive = true
+        researchComposerRow.widthAnchor.constraint(equalTo: filesColumn.widthAnchor).isActive = true
+        tableScroll.setContentHuggingPriority(.defaultLow, for: .vertical)
+        filesView = filesColumn
+        pinToContainer(filesColumn)
     }
 
     // MARK: NSTableView data source / delegate
@@ -1498,7 +2418,8 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         thumb.layer?.masksToBounds = true
         let ext = (item.path as NSString).pathExtension.lowercased()
         let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp"]
-        if item.exists, imageExts.contains(ext), let img = NSImage(contentsOfFile: item.path) {
+        let displayPath = item.entry?.thumbnail_path ?? item.path
+        if item.exists, imageExts.contains(ext), let img = NSImage(contentsOfFile: displayPath) {
             thumb.image = img
         } else {
             thumb.image = NSWorkspace.shared.icon(forFile: item.path)
@@ -1539,6 +2460,14 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
             button.isEnabled = enabled
             button.contentTintColor = enabled ? Neon.cyan : Neon.dim
         }
+        if let path = selectedPath, mode == .files {
+            // Files is an inspector: one click opens a readable preview;
+            // double-click remains supported for familiar Finder behavior.
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.selectedPath == path, self.mode == .files else { return }
+                self.showDetail(path)
+            }
+        }
     }
 
     @objc private func tableDoubleClicked() {
@@ -1553,7 +2482,17 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         guard index >= 0, index < filesData.count, !filesData[index].isHeader else { return nil }
         return (filesData[index].path, filesData[index].entry)
     }
+    @objc private func ctxExplain() { if let (p, _) = contextPath() { showWhy(path: p) } }
     @objc private func ctxDetails() { if let (p, _) = contextPath() { showDetail(p) } }
+    @objc private func ctxQuickLook() {
+        guard let (path, _) = contextPath() else { return }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/qlmanage")
+        process.arguments = ["-p", path]
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        try? process.run()
+    }
     @objc private func ctxOpen() { if let (p, _) = contextPath() { NSWorkspace.shared.open(URL(fileURLWithPath: p)) } }
     @objc private func ctxReveal() {
         if let (p, _) = contextPath() {
@@ -1591,6 +2530,179 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
                 self?.setStatus(error == nil ? "tags saved (Finder too)" : "tag failed", busy: false)
                 self?.runSearch()
             }
+        }
+    }
+
+    private func reconcilePathChange(_ action: String, _ source: URL, _ destination: URL) {
+        Backend.runData(["path-changed", action, source.path, destination.path, "--json"]) {
+            [weak self] _, error in
+            self?.lastResponse = nil
+            self?.runSearch()
+            self?.setStatus(error == nil ? "file index updated" : "file moved; index will rescan", busy: false)
+        }
+    }
+
+    private func installUndo(_ description: String, action: @escaping () -> Void) {
+        undoFileAction = action
+        setStatus("\(description) · Undo available from the file menu", busy: false)
+    }
+
+    @objc private func undoLastFileAction() {
+        guard let action = undoFileAction else {
+            setStatus("nothing to undo", busy: false)
+            return
+        }
+        undoFileAction = nil
+        action()
+    }
+
+    private func moveFile(_ source: URL, to destination: URL, offerUndo: Bool = true) {
+        guard !FileManager.default.fileExists(atPath: destination.path) else {
+            setStatus("destination already exists", busy: false)
+            return
+        }
+        do {
+            try FileManager.default.moveItem(at: source, to: destination)
+            reconcilePathChange("moved", source, destination)
+            if offerUndo {
+                installUndo("Moved \(source.lastPathComponent)") { [weak self] in
+                    self?.moveFile(destination, to: source, offerUndo: false)
+                }
+            }
+        } catch {
+            setStatus("move failed — \(error.localizedDescription)", busy: false)
+        }
+    }
+
+    @objc private func ctxRename() {
+        guard let (path, _) = contextPath() else { return }
+        let source = URL(fileURLWithPath: path)
+        let alert = NSAlert()
+        alert.messageText = "Rename \(source.lastPathComponent)"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        field.stringValue = source.lastPathComponent
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Rename")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !name.contains("/") else {
+            setStatus("name cannot be empty or contain /", busy: false); return
+        }
+        moveFile(source, to: source.deletingLastPathComponent().appendingPathComponent(name))
+    }
+
+    @objc private func ctxMove() {
+        guard let (path, _) = contextPath() else { return }
+        let source = URL(fileURLWithPath: path)
+        let panel = NSOpenPanel()
+        panel.title = "Move \(source.lastPathComponent) To"
+        panel.prompt = "Move Here"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        moveFile(source, to: folder.appendingPathComponent(source.lastPathComponent))
+    }
+
+    private func uniqueCopyURL(for source: URL) -> URL {
+        let parent = source.deletingLastPathComponent()
+        let ext = source.pathExtension
+        let stem = source.deletingPathExtension().lastPathComponent
+        for number in 1...999 {
+            let suffix = number == 1 ? " copy" : " copy \(number)"
+            var candidate = parent.appendingPathComponent(stem + suffix)
+            if !ext.isEmpty { candidate.appendPathExtension(ext) }
+            if !FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+        }
+        return parent.appendingPathComponent(UUID().uuidString + (ext.isEmpty ? "" : ".\(ext)"))
+    }
+
+    @objc private func ctxDuplicate() {
+        guard let (path, _) = contextPath() else { return }
+        let source = URL(fileURLWithPath: path)
+        let destination = uniqueCopyURL(for: source)
+        do {
+            try FileManager.default.copyItem(at: source, to: destination)
+            reconcilePathChange("copied", source, destination)
+            installUndo("Duplicated \(source.lastPathComponent)") { [weak self] in
+                guard let self = self else { return }
+                var trashed: NSURL?
+                do {
+                    try FileManager.default.trashItem(at: destination, resultingItemURL: &trashed)
+                    if let trashURL = trashed as URL? {
+                        self.reconcilePathChange("moved", destination, trashURL)
+                    }
+                } catch {
+                    self.setStatus("undo failed — \(error.localizedDescription)", busy: false)
+                }
+            }
+        } catch {
+            setStatus("duplicate failed — \(error.localizedDescription)", busy: false)
+        }
+    }
+
+    @objc private func ctxNewFolder() {
+        guard let (path, _) = contextPath() else { return }
+        let selected = URL(fileURLWithPath: path)
+        var isDirectory: ObjCBool = false
+        FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+        let parent = isDirectory.boolValue ? selected : selected.deletingLastPathComponent()
+        let alert = NSAlert()
+        alert.messageText = "New Folder"
+        alert.informativeText = parent.path
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        field.stringValue = "New Folder"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Create")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !name.contains("/") else { return }
+        let folder = parent.appendingPathComponent(name, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            installUndo("Created \(name)") { [weak self] in
+                do {
+                    let contents = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+                    guard contents.isEmpty else {
+                        self?.setStatus("folder is no longer empty; undo cancelled", busy: false); return
+                    }
+                    var ignored: NSURL?
+                    try FileManager.default.trashItem(at: folder, resultingItemURL: &ignored)
+                    self?.runSearch()
+                } catch {
+                    self?.setStatus("undo failed — \(error.localizedDescription)", busy: false)
+                }
+            }
+            runSearch()
+        } catch {
+            setStatus("folder creation failed — \(error.localizedDescription)", busy: false)
+        }
+    }
+
+    @objc private func ctxTrash() {
+        guard let (path, _) = contextPath() else { return }
+        let source = URL(fileURLWithPath: path)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Move \(source.lastPathComponent) to Trash?"
+        alert.informativeText = "You can undo this file action from LIST while the original location remains free."
+        alert.addButton(withTitle: "Move to Trash")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        var trashed: NSURL?
+        do {
+            try FileManager.default.trashItem(at: source, resultingItemURL: &trashed)
+            guard let destination = trashed as URL? else {
+                setStatus("moved to Trash", busy: false); runSearch(); return
+            }
+            reconcilePathChange("moved", source, destination)
+            installUndo("Moved \(source.lastPathComponent) to Trash") { [weak self] in
+                self?.moveFile(destination, to: source, offerUndo: false)
+            }
+        } catch {
+            setStatus("trash failed — \(error.localizedDescription)", busy: false)
         }
     }
 
@@ -1683,9 +2795,23 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
 
     @objc func runSearch() {
         let query = searchField.stringValue
-        var args = ["search", query, "--json", "--limit", "40"]
+        let naturalQuestion = looksLikeQuestion(query)
         let dayFormatter = DateFormatter()
         dayFormatter.dateFormat = "yyyy-MM-dd"
+        if naturalQuestion {
+            var retrievalQuery = query
+            if activeScope == "Today" { retrievalQuery += " today" }
+            if activeScope == "This Week" { retrievalQuery += " this week" }
+            runResearch(retrievalQuery)
+            return
+        }
+        researchGeneration += 1
+        Backend.cancel("research")
+        Backend.cancel("research-scan")
+        researchPanel.isHidden = true
+        researchComposerRow.isHidden = true
+        researchScopePath = nil
+        var args = ["search", query, "--json", "--limit", "40"]
         if activeScope == "Today" {
             args += ["--since", dayFormatter.string(from: Date())]
         } else if activeScope == "This Week" {
@@ -1694,7 +2820,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
             ) ?? Date()
             args += ["--since", dayFormatter.string(from: monday)]
         }
-        setStatus(query.isEmpty ? "loading…" : "searching…", busy: true)
+        setStatus(query.isEmpty ? "loading…" : "searching files and memory…", busy: true)
         Backend.decode(args, FMResponse.self) { [weak self] response, error in
             guard let self = self else { return }
             var filtered = response
@@ -1711,6 +2837,226 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
             }
             self.renderFiles(response: filtered, error: error)
         }
+    }
+
+    private func runResearch(_ query: String, path: String? = nil) {
+        researchGeneration += 1
+        let generation = researchGeneration
+        Backend.cancel("research")
+        Backend.cancel("research-scan")
+        researchPanel.isHidden = false
+        researchComposerRow.isHidden = false
+        if let path = path, !path.isEmpty { researchScopePath = path }
+        researchSpinner.startAnimation(nil)
+        researchText.textStorage?.setAttributedString(researchProgress(
+            sources: [], summary: nil, complete: false, locating: true
+        ))
+        filesData = []
+        filesTable.reloadData()
+        var args = ["research", query, "--json", "--limit", "40"]
+        if let path = path, !path.isEmpty { args += ["--path", path] }
+        setStatus("researching local and connected drives…", busy: true)
+        Backend.decode(args + ["--scan-only"], FMResearchResponse.self,
+                       key: "research-scan") { [weak self] response, error in
+            guard let self = self, generation == self.researchGeneration else { return }
+            guard let response = response else {
+                let failure = NSMutableAttributedString()
+                failure.append(self.researchLine(
+                    "⚠  Grounding scan was interrupted — retrying through the full research path…",
+                    color: Neon.orange, size: 13, bold: true
+                ))
+                if let error = error {
+                    failure.append(self.researchLine(error, color: Neon.dim, size: 11))
+                }
+                self.researchText.textStorage?.setAttributedString(failure)
+                self.finishResearch(args, generation: generation)
+                return
+            }
+            if self.researchScopePath == nil {
+                self.researchScopePath = response.project_paths?.first
+            }
+            self.researchText.textStorage?.setAttributedString(self.researchProgress(
+                sources: response.sources,
+                summary: response.summary,
+                complete: false,
+                locating: false
+            ))
+            self.renderFiles(
+                response: FMResponse(entries: response.entries, files: nil),
+                error: response.error
+            )
+            self.setStatus("grounded \(response.sources.count) files · synthesizing full answer…", busy: true)
+            self.finishResearch(args, generation: generation)
+        }
+    }
+
+    @objc private func researchFollowupSubmitted() {
+        let question = researchComposer.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !question.isEmpty else { return }
+        researchComposer.stringValue = ""
+        runResearch(question, path: researchScopePath)
+    }
+
+    private func finishResearch(_ args: [String], generation: Int) {
+        Backend.decode(args, FMResearchResponse.self, key: "research") { [weak self] response, error in
+            guard let self = self, generation == self.researchGeneration else { return }
+            guard let response = response else {
+                let current = NSMutableAttributedString(
+                    attributedString: self.researchText.attributedString()
+                )
+                current.append(self.researchLine(
+                    "\n⚠  Deep synthesis unavailable — the grounded project files above are still ready.",
+                    color: Neon.orange, size: 12, bold: true
+                ))
+                if let error = error {
+                    current.append(self.researchLine(error, color: Neon.dim, size: 10))
+                }
+                self.researchText.textStorage?.setAttributedString(current)
+                self.researchSpinner.stopAnimation(nil)
+                self.setStatus("grounded files loaded · synthesis unavailable", busy: false)
+                return
+            }
+            self.researchSpinner.stopAnimation(nil)
+            self.researchText.textStorage?.setAttributedString(self.researchProgress(
+                sources: response.sources,
+                summary: response.summary,
+                complete: true,
+                locating: false
+            ))
+            self.renderFiles(
+                response: FMResponse(entries: response.entries, files: nil),
+                error: response.error
+            )
+            let sourceCount = response.sources.count
+            self.setStatus(
+                "research grounded in \(sourceCount) local source\(sourceCount == 1 ? "" : "s") · double-click a file for details",
+                busy: false
+            )
+        }
+    }
+
+    private func researchLine(_ string: String, color: NSColor, size: CGFloat = 12,
+                              bold: Bool = false, mono: Bool = false) -> NSAttributedString {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 2
+        style.paragraphSpacing = 4
+        let font: NSFont
+        if mono {
+            font = .monospacedSystemFont(ofSize: size, weight: bold ? .semibold : .regular)
+        } else {
+            font = .systemFont(ofSize: size, weight: bold ? .semibold : .regular)
+        }
+        return NSAttributedString(
+            string: string.hasSuffix("\n") ? string : string + "\n",
+            attributes: [.foregroundColor: color, .font: font, .paragraphStyle: style]
+        )
+    }
+
+    private func researchProgress(sources: [FMResearchSource], summary: String?,
+                                  complete: Bool, locating: Bool) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        out.append(researchLine(
+            "RESEARCH  →  GROUND  →  READ  →  SYNTHESIZE",
+            color: Neon.purple, size: 10, bold: true, mono: true
+        ))
+        if locating {
+            out.append(researchLine("◌  🔎  Locate", color: Neon.cyan, size: 13, bold: true))
+            out.append(researchLine(
+                "    Searching this Mac, saved memory, Git repositories, and mounted drives…",
+                color: Neon.text, size: 12
+            ))
+            out.append(researchLine("○  📁  Ground", color: Neon.dim, size: 12))
+            out.append(researchLine("○  📚  Read", color: Neon.dim, size: 12))
+            out.append(researchLine("○  ✨  Synthesize", color: Neon.dim, size: 12))
+            return out
+        }
+
+        out.append(researchLine("✓  🔎  Locate", color: Neon.green, size: 12, bold: true))
+        out.append(researchLine(
+            "✓  📁  Ground     \(sources.count) exact local source file\(sources.count == 1 ? "" : "s")",
+            color: Neon.green, size: 12, bold: true
+        ))
+        out.append(researchLine("✓  📚  Read       repository documentation + structure", color: Neon.green, size: 12, bold: true))
+        out.append(researchLine(
+            complete ? "✓  ✨  Synthesize  evidence-backed answer complete"
+                     : "◌  ✨  Synthesize  building the full explanation…",
+            color: complete ? Neon.green : Neon.orange, size: 12, bold: true
+        ))
+
+        if !sources.isEmpty {
+            out.append(researchLine("\n📚  FILES READ", color: Neon.cyan, size: 11, bold: true))
+            for source in sources.prefix(14) {
+                let line = researchLine("↳  \(source.file_path)", color: Neon.cyan, size: 10, mono: true)
+                let mutable = NSMutableAttributedString(attributedString: line)
+                if let range = line.string.range(of: source.file_path) {
+                    let nsRange = NSRange(range, in: line.string)
+                    mutable.addAttribute(.link, value: URL(fileURLWithPath: source.file_path), range: nsRange)
+                }
+                out.append(mutable)
+            }
+        }
+        if let summary = summary, !summary.isEmpty {
+            out.append(researchLine(
+                complete ? "\n✦  RESEARCH RESULT" : "\n◈  GROUNDING PREVIEW",
+                color: complete ? Neon.pink : Neon.purple, size: 12, bold: true
+            ))
+            out.append(researchMarkdown(summary))
+        }
+        return out
+    }
+
+    private func researchMarkdown(_ raw: String) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        for rawLine in raw.components(separatedBy: .newlines) {
+            var line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty {
+                out.append(NSAttributedString(string: "\n"))
+                continue
+            }
+            if line.allSatisfy({ $0 == "-" }) { continue }
+            line = line.replacingOccurrences(of: "**", with: "")
+                .replacingOccurrences(of: "`", with: "")
+            if line.hasPrefix("### ") {
+                out.append(researchLine("◈  " + String(line.dropFirst(4)), color: Neon.purple, size: 13, bold: true))
+            } else if line.hasPrefix("## ") {
+                out.append(researchLine("📁  " + String(line.dropFirst(3)), color: Neon.cyan, size: 16, bold: true))
+            } else if line.hasPrefix("# ") {
+                out.append(researchLine("✦  " + String(line.dropFirst(2)), color: Neon.pink, size: 18, bold: true))
+            } else if line.hasPrefix("Found ") {
+                out.append(researchLine("✓  " + line, color: Neon.green, size: 13, bold: true))
+            } else if line == "Evidence files:" {
+                out.append(researchLine("🔗  EVIDENCE FILES", color: Neon.cyan, size: 11, bold: true))
+            } else if line.hasPrefix("Open any evidence") {
+                out.append(researchLine("💡  " + line, color: Neon.orange, size: 11, bold: true))
+            } else if line.hasPrefix("- /") {
+                let pathLine = String(line.dropFirst(2))
+                let attributed = NSMutableAttributedString(
+                    attributedString: researchLine("↳  " + pathLine, color: Neon.cyan, size: 10, mono: true)
+                )
+                let path = pathLine.components(separatedBy: " — ").first ?? pathLine
+                if let range = attributed.string.range(of: path) {
+                    attributed.addAttribute(.link, value: URL(fileURLWithPath: path),
+                                            range: NSRange(range, in: attributed.string))
+                }
+                out.append(attributed)
+            } else if line.hasPrefix("- ") {
+                out.append(researchLine("•  " + String(line.dropFirst(2)), color: Neon.text, size: 12))
+            } else if line.hasPrefix("|") && line.hasSuffix("|") {
+                let cells = line.split(separator: "|").map {
+                    $0.trimmingCharacters(in: .whitespaces)
+                }.filter { !$0.isEmpty && !$0.allSatisfy({ $0 == "-" || $0 == ":" }) }
+                if !cells.isEmpty {
+                    out.append(researchLine("•  " + cells.joined(separator: "  —  "), color: Neon.text, size: 11))
+                }
+            } else if ["Location:", "Branch / state:", "Tracked files:", "Top-level"].contains(where: {
+                line.hasPrefix($0)
+            }) {
+                out.append(researchLine(line, color: Neon.cyan, size: 11, bold: true, mono: line.hasPrefix("Location:")))
+            } else {
+                out.append(researchLine(line, color: Neon.text, size: 12))
+            }
+        }
+        return out
     }
 
     private func groupKey(_ entry: FMEntry) -> String {
@@ -1787,50 +3133,1271 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         tableViewSelectionDidChange(Notification(name: NSTableView.selectionDidChangeNotification))
         let total = response.entries.count + (response.files?.count ?? 0)
         setStatus(total == 0
-                  ? "nothing found — try Chat: “banking screenshots last week”"
+                  ? "nothing found — try an exact project, folder, or file name"
                   : "\(total) result(s) · click selects · double-click for details", busy: false)
     }
 
-    // MARK: graph mode
+    // MARK: Topics + People — human projections of the evidence graph
 
-    private func buildGraphView() {
-        graphCanvas.translatesAutoresizingMaskIntoConstraints = false
-        graphCanvas.onNodeSelected = { [weak self] node in
-            guard let self = self else { return }
-            if let path = node.filePath, !path.isEmpty {
-                self.showDetail(path)
-            } else {
-                self.searchField.stringValue = node.label
-                self.showMode(.files)
-                self.runSearch()
-            }
-        }
-        graphLegend.font = .systemFont(ofSize: 10)
-        graphLegend.textColor = Neon.dim
-        graphLegend.stringValue =
-            "● files (cyan)   ● claims/memories (pink)   ● contexts/topics (purple) — " +
-            "size+glow = warmth · click a node"
-        let column = NSStackView(views: [graphLegend, graphCanvas])
-        column.orientation = .vertical
-        column.alignment = .leading
-        column.spacing = 6
-        graphCanvas.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
-        graphLegend.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
-        graphWrapper = column
-        pinToContainer(column)
+    private func semanticScroll(stack: TopAlignedStackView) -> NSScrollView {
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 0
+        stack.edgeInsets = NSEdgeInsets(top: 2, left: 4, bottom: 24, right: 12)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.documentView = stack
+        stack.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
+        return scroll
     }
 
-    private func loadGraph() {
-        setStatus("mapping the memory graph…", busy: true)
-        Backend.decode(["graph", "--json"], FMGraph.self) { [weak self] graph, error in
-            guard let self = self else { return }
-            guard let graph = graph else {
-                self.setStatus("graph failed — \(error?.prefix(60) ?? "")", busy: false)
+    private func buildGraphView() {
+        let scroll = semanticScroll(stack: topicStack)
+        graphWrapper = scroll
+        pinToContainer(scroll)
+    }
+
+    private func buildPeopleView() {
+        let scroll = semanticScroll(stack: peopleStack)
+        peopleView = scroll
+        pinToContainer(scroll)
+    }
+
+    // MARK: Perslis Network / Physical Legacy Lab
+
+    private var physicalLabRegistryURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".perslis/physical-lab/machines.json")
+    }
+
+    private func buildNetworkView() {
+        networkStack.orientation = .vertical
+        networkStack.alignment = .leading
+        networkStack.spacing = 12
+        networkStack.edgeInsets = NSEdgeInsets(top: 2, left: 4, bottom: 28, right: 12)
+        networkStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.documentView = networkStack
+        networkStack.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
+        networkView = scroll
+        pinToContainer(scroll)
+    }
+
+    private func buildVirtualMachinesView() {
+        vmStack.orientation = .vertical
+        vmStack.alignment = .leading
+        vmStack.spacing = 12
+        vmStack.edgeInsets = NSEdgeInsets(top: 2, left: 4, bottom: 28, right: 12)
+        vmStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.documentView = vmStack
+        vmStack.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
+        vmView = scroll
+        pinToContainer(scroll)
+    }
+
+    private func loadVirtualMachines() {
+        vmStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        // The physical-lab registry is only needed here because
+        // loadEstateMachines takes the whole estate; virtual rows come from
+        // ~/.perslis/legacy-registry.json regardless of physical-lab state.
+        let physical = (try? loadPhysicalLabRegistry()) ?? defaultPhysicalLabRegistry()
+        let machines = loadEstateMachines(physical: physical).filter { !$0.physical }
+        let readyCount = machines.filter { $0.blocker == nil }.count
+
+        let heading = NSTextField(labelWithString: "Virtual Machines")
+        heading.font = .boldSystemFont(ofSize: 25)
+        heading.textColor = Neon.text
+        let subtitle = NSTextField(wrappingLabelWithString:
+            "Registered Perslis systems. Open boots the identity-gated native runtime window (viewer + control built in, reuses a running guest); View Screen / Control attach the bridge viewer over loopback VNC.")
+        subtitle.font = .systemFont(ofSize: 12)
+        subtitle.textColor = Neon.dim
+        subtitle.maximumNumberOfLines = 2
+        let headingText = NSStackView(views: [heading, subtitle])
+        headingText.orientation = .vertical
+        headingText.alignment = .leading
+        headingText.spacing = 4
+        headingText.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let refresh = networkButton("Refresh", symbol: "arrow.clockwise",
+                                    action: #selector(refreshVirtualMachines), primary: true)
+        let open = networkButton("Open VM Registry", symbol: "doc.text.magnifyingglass",
+                                 action: #selector(openVMRegistry))
+        let actions = NSStackView(views: [refresh, open])
+        actions.orientation = .horizontal
+        actions.alignment = .centerY
+        actions.spacing = 7
+        let header = NSStackView(views: [headingText, NSView(), actions])
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.spacing = 12
+        vmStack.addArrangedSubview(header)
+        header.widthAnchor.constraint(equalTo: vmStack.widthAnchor, constant: -16).isActive = true
+
+        let summary = NSStackView(views: [
+            networkSummaryCard("\(machines.count)", "REGISTERED", "Perslis VM registry", Neon.cyan),
+            networkSummaryCard("\(readyCount)", "MEDIA READY", "runtime image present", Neon.green),
+            networkSummaryCard("\(machines.count - readyCount)", "BLOCKED", "media or runtime missing", Neon.orange),
+        ])
+        summary.orientation = .horizontal
+        summary.distribution = .fillEqually
+        summary.spacing = 9
+        vmStack.addArrangedSubview(summary)
+        summary.widthAnchor.constraint(equalTo: vmStack.widthAnchor, constant: -16).isActive = true
+
+        vmStack.addArrangedSubview(homeHeader("REGISTERED VIRTUAL MACHINES"))
+        if machines.isEmpty {
+            let empty = NSTextField(wrappingLabelWithString:
+                "No virtual machines are registered. Systems appear here from ~/.perslis/legacy-registry.json — register one with perslis, then Refresh.")
+            empty.font = .systemFont(ofSize: 11)
+            empty.textColor = Neon.orange
+            let emptyCard = NSStackView(views: [empty])
+            emptyCard.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
+            Neon.card(emptyCard, radius: 10)
+            vmStack.addArrangedSubview(emptyCard)
+            emptyCard.widthAnchor.constraint(equalTo: vmStack.widthAnchor, constant: -16).isActive = true
+        }
+        for machine in machines {
+            let card = estateMachineCard(machine)
+            vmStack.addArrangedSubview(card)
+            card.widthAnchor.constraint(equalTo: vmStack.widthAnchor, constant: -16).isActive = true
+        }
+        setStatus("\(machines.count) virtual machines · \(readyCount) media-ready", busy: false)
+    }
+
+    @objc private func refreshVirtualMachines() {
+        loadVirtualMachines()
+    }
+
+    private func perslisLauncherURL() -> URL? {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let candidate = home.appendingPathComponent("bin/perslis")
+        return FileManager.default.isExecutableFile(atPath: candidate.path)
+            ? candidate : nil
+    }
+
+    // Open a registered system through `perslis hw legacy open` — the same
+    // identity-gated single-target service behind the legacy_launch MCP tool.
+    // It owns the golden image, per-target lock, and QMP identity, reuses a
+    // running guest, and presents the native Legacy Runtime window (viewer +
+    // keyboard/mouse control built in). Fail-closed with named reasons.
+    @objc private func launchVirtualMachine(_ sender: NSButton) {
+        let route = sender.identifier?.rawValue.split(separator: "|").map(String.init) ?? []
+        guard route.count == 2, route[0] == "vm-launch",
+              let spec = vmLaunchSpecs[route[1]] else {
+            setStatus("VM open route is incomplete", busy: false)
+            return
+        }
+        if let running = vmProcesses[spec.systemID], running.isRunning {
+            setStatus("\(spec.systemID) open is already in progress", busy: false)
+            return
+        }
+        guard let launcher = perslisLauncherURL() else {
+            setStatus("~/bin/perslis launcher is not installed", busy: false)
+            return
+        }
+        let process = Process()
+        process.executableURL = launcher
+        process.arguments = ["hw", "legacy", "open", spec.systemID, "--json"]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = output
+        // Drain continuously — an un-drained pipe wedged perslis launches for
+        // hours once; never give a child a pipe nobody reads.
+        var collected = Data()
+        let collectQueue = DispatchQueue(label: "vm-open-drain")
+        output.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if !chunk.isEmpty { collectQueue.sync { collected.append(chunk) } }
+        }
+        process.terminationHandler = { [weak self] finished in
+            output.fileHandleForReading.readabilityHandler = nil
+            let text = collectQueue.sync {
+                String(data: collected, encoding: .utf8) ?? ""
+            }
+            DispatchQueue.main.async {
+                self?.vmProcesses.removeValue(forKey: spec.systemID)
+                if finished.terminationStatus == 0 {
+                    self?.setStatus("\(spec.systemID) · runtime window open", busy: false)
+                } else {
+                    // Surface perslis's named fail-closed reason, not a shrug.
+                    let reason = text.split(separator: "\n")
+                        .first { $0.contains("error") || $0.contains("reason") }
+                        .map(String.init) ?? "open failed (exit \(finished.terminationStatus))"
+                    self?.setStatus("\(spec.systemID) · \(reason.prefix(160))", busy: false)
+                }
+                if self?.mode == .virtualMachines { self?.loadVirtualMachines() }
+            }
+        }
+        do {
+            try process.run()
+            vmProcesses[spec.systemID] = process
+            setStatus("\(spec.systemID) · opening identity-gated runtime window…", busy: true)
+        } catch {
+            setStatus("could not open \(spec.systemID): \(error.localizedDescription)", busy: false)
+        }
+    }
+
+    private func openVMViewer(systemID: String, port: Int, allowInput: Bool) {
+        let key = "\(systemID):\(allowInput ? "control" : "view")"
+        if let running = vmViewerProcesses[key], running.isRunning {
+            setStatus("\(systemID) viewer is already open", busy: false)
+            return
+        }
+        let bundled = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/MacOS/PerslisBridgeViewer")
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let candidates = [
+            bundled,
+            home.appendingPathComponent("bin/perslis-bridge-viewer"),
+            home.appendingPathComponent(
+                "perslis-vanilla-wt/.build/release/perslis-bridge-viewer")
+        ]
+        guard let executable = candidates.first(where: {
+            FileManager.default.isExecutableFile(atPath: $0.path)
+        }) else {
+            setStatus("Perslis Bridge Viewer is not built or installed", busy: false)
+            return
+        }
+        var arguments = ["--machine-id", systemID,
+                         "--host", "127.0.0.1", "--port", "\(port)"]
+        if allowInput { arguments.append("--allow-input") }
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { [weak self] finished in
+            DispatchQueue.main.async {
+                self?.vmViewerProcesses.removeValue(forKey: key)
+                self?.setStatus(
+                    finished.terminationStatus == 0
+                        ? "\(systemID) viewer closed"
+                        : "\(systemID) viewer stopped — is the VM running?",
+                    busy: false
+                )
+            }
+        }
+        do {
+            try process.run()
+            vmViewerProcesses[key] = process
+            setStatus(allowInput
+                ? "\(systemID) · opening viewer with keyboard/mouse control…"
+                : "\(systemID) · opening observe-only viewer…", busy: true)
+        } catch {
+            setStatus("could not open \(systemID) viewer: \(error.localizedDescription)", busy: false)
+        }
+    }
+
+    @objc private func viewVirtualMachineScreen(_ sender: NSButton) {
+        let route = sender.identifier?.rawValue.split(separator: "|").map(String.init) ?? []
+        guard route.count == 3, route[0] == "vm-view", let port = Int(route[2]),
+              (1...65_535).contains(port) else {
+            setStatus("VM view route is incomplete", busy: false)
+            return
+        }
+        openVMViewer(systemID: route[1], port: port, allowInput: false)
+    }
+
+    @objc private func controlVirtualMachine(_ sender: NSButton) {
+        let route = sender.identifier?.rawValue.split(separator: "|").map(String.init) ?? []
+        guard route.count == 3, route[0] == "vm-control", let port = Int(route[2]),
+              (1...65_535).contains(port) else {
+            setStatus("VM control route is incomplete", busy: false)
+            return
+        }
+        openVMViewer(systemID: route[1], port: port, allowInput: true)
+    }
+
+    @objc private func openVMRegistry() {
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".perslis/legacy-registry.json")
+        NSWorkspace.shared.open(url)
+    }
+
+    private func defaultPhysicalLabRegistry() -> PhysicalLabRegistry {
+        PhysicalLabRegistry(
+            schema: "perslis.physical-lab.v1",
+            target_slots: 8,
+            default_policy: "L0-observe",
+            network_planes: [
+                "control": PhysicalLabNetworkPlane(
+                    state: "ready",
+                    detail: "This Mac is the modern Perslis control host."
+                ),
+                "broker": PhysicalLabNetworkPlane(
+                    state: "not-configured",
+                    detail: "No disposable legacy protocol broker is registered."
+                ),
+                "legacyLAN": PhysicalLabNetworkPlane(
+                    state: "not-configured",
+                    detail: "No isolated, default-deny legacy LAN is registered."
+                ),
+                "hardwareManagement": PhysicalLabNetworkPlane(
+                    state: "not-configured",
+                    detail: "No hardware KVM management lane is registered."
+                ),
+            ],
+            machines: []
+        )
+    }
+
+    private func loadPhysicalLabRegistry() throws -> PhysicalLabRegistry {
+        let url = physicalLabRegistryURL
+        if !FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try savePhysicalLabRegistry(defaultPhysicalLabRegistry())
+        }
+        let data = try Data(contentsOf: url)
+        return try JSONDecoder().decode(PhysicalLabRegistry.self, from: data)
+    }
+
+    private func savePhysicalLabRegistry(_ registry: PhysicalLabRegistry) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(registry)
+        try FileManager.default.createDirectory(
+            at: physicalLabRegistryURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try data.write(to: physicalLabRegistryURL, options: .atomic)
+    }
+
+    private func readJSONDictionary(_ url: URL) -> [String: Any] {
+        guard let data = try? Data(contentsOf: url),
+              let value = try? JSONSerialization.jsonObject(with: data),
+              let dictionary = value as? [String: Any] else { return [:] }
+        return dictionary
+    }
+
+    private func loadEstateMachines(physical: PhysicalLabRegistry) -> [EstateMachineRow] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let registryURL = home.appendingPathComponent(".perslis/legacy-registry.json")
+        var rows: [EstateMachineRow] = []
+
+        if let data = try? Data(contentsOf: registryURL),
+           let registry = try? JSONDecoder().decode(PerslisSystemRegistry.self, from: data) {
+            let vmRoot = ((registry.vm_dir ?? "") as NSString).expandingTildeInPath
+            let labels: [String: String] = [
+                "win31": "Windows 3.1", "win95": "Windows 95", "win98": "Windows 98 SE",
+                "winnt4": "Windows NT 4", "win2000": "Windows 2000", "winxp": "Windows XP",
+                "win7": "Windows 7", "win8": "Windows 8", "win10": "Windows 10",
+                "win11": "Windows 11", "dos": "FreeDOS", "ps1": "PlayStation 1",
+                "cobol": "COBOL / Win95",
+            ]
+            for id in registry.systems.keys.sorted() {
+                guard let system = registry.systems[id] else { continue }
+                let imageText = system.image ?? ""
+                let expanded = (imageText as NSString).expandingTildeInPath
+                let imagePath: String
+                if expanded.isEmpty || expanded.hasPrefix("/") {
+                    imagePath = expanded
+                } else {
+                    imagePath = URL(fileURLWithPath: vmRoot)
+                        .appendingPathComponent(expanded).path
+                }
+                let requiresImage = system.kind == "vm" || system.kind == "pending-direct-build"
+                let ready = !requiresImage || (!imagePath.isEmpty &&
+                    FileManager.default.fileExists(atPath: imagePath))
+                // Registration is not a health proof. A separate transport
+                // session must establish Connected state.
+                let connected = false
+                let transport = system.backend == "qemu" ? "QMP + framebuffer" :
+                    (system.kind == "dos-run" ? "Local runtime" :
+                    (system.kind == "emulator" ? "Local emulator" : "Perslis adapter"))
+                let blocker = ready ? nil : (system.ready_hint ?? "Required runtime media is unavailable.")
+                // Every registry system is openable through the identity-gated
+                // `perslis hw legacy open` service; it fail-closes with a named
+                // reason when media or identity is missing.
+                let launchSpec = VMLaunchSpec(
+                    systemID: id,
+                    imagePath: imagePath,
+                    profile: system.profile,
+                    vncDisplay: system.vnc_display,
+                    qmpSocket: system.qmp,
+                    memoryMB: system.memory_mb,
+                    smp: system.smp,
+                    cpu: system.cpu
+                )
+                rows.append(EstateMachineRow(
+                    id: id.uppercased(),
+                    name: system.name ?? labels[id] ?? id,
+                    operatingSystem: labels[id] ?? id,
+                    transport: transport,
+                    physical: false,
+                    observed: true,
+                    connected: connected,
+                    authorization: "Not active",
+                    evidence: "Registry evidence",
+                    detail: system.notes ?? system.ready_hint ?? "Registered Perslis system.",
+                    blocker: blocker,
+                    vncHost: nil,
+                    vncPort: nil,
+                    vm: launchSpec
+                ))
+            }
+        }
+
+        for machine in physical.machines.sorted(by: { $0.perslis_id < $1.perslis_id }) {
+            let transport = machine.transports.isEmpty
+                ? "No transport" : machine.transports.joined(separator: " + ")
+            var blockers: [String] = []
+            if machine.baseline_image.trimmingCharacters(in: .whitespaces).isEmpty {
+                blockers.append("baseline drive image required before modification")
+            }
+            if !machine.connected { blockers.append("no live transport health proof") }
+            if !machine.authorized_to_operate { blockers.append("operation authorization not granted") }
+            rows.append(EstateMachineRow(
+                id: machine.perslis_id,
+                name: machine.hostname.isEmpty ? machine.perslis_id : machine.hostname,
+                operatingSystem: machine.os,
+                transport: transport,
+                physical: true,
+                observed: machine.observed,
+                connected: machine.connected,
+                authorization: machine.authorized_to_operate
+                    ? machine.automation_level : "Observe only",
+                evidence: machine.baseline_image.isEmpty
+                    ? "Baseline missing" : (machine.baseline_image as NSString).lastPathComponent,
+                detail: [machine.video, machine.input.joined(separator: "/"), machine.network, machine.disk]
+                    .filter { !$0.isEmpty }.joined(separator: " · "),
+                blocker: blockers.isEmpty ? nil : blockers.joined(separator: " · "),
+                vncHost: machine.address.isEmpty ? nil : machine.address,
+                vncPort: machine.vnc_port
+            ))
+        }
+        return rows
+    }
+
+    private func networkButton(_ title: String, symbol: String, action: Selector,
+                               primary: Bool = false) -> NSButton {
+        let button = NSButton(title: title, target: self, action: action)
+        button.bezelStyle = primary ? .texturedRounded : .rounded
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        button.imagePosition = .imageLeading
+        button.contentTintColor = primary ? Neon.cyan : Neon.dim
+        return button
+    }
+
+    private func networkSummaryCard(_ number: String, _ caption: String,
+                                    _ detail: String, _ color: NSColor) -> NSView {
+        let numberLabel = NSTextField(labelWithString: number)
+        numberLabel.font = .boldSystemFont(ofSize: 24)
+        numberLabel.textColor = color
+        let captionLabel = NSTextField(labelWithString: caption)
+        captionLabel.font = .systemFont(ofSize: 10, weight: .semibold)
+        captionLabel.textColor = Neon.text
+        let detailLabel = NSTextField(labelWithString: detail)
+        detailLabel.font = .systemFont(ofSize: 10)
+        detailLabel.textColor = Neon.dim
+        detailLabel.lineBreakMode = .byTruncatingTail
+        let stack = NSStackView(views: [numberLabel, captionLabel, detailLabel])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 3
+        stack.edgeInsets = NSEdgeInsets(top: 12, left: 13, bottom: 11, right: 13)
+        stack.widthAnchor.constraint(greaterThanOrEqualToConstant: 140).isActive = true
+        Neon.card(stack, radius: 10)
+        return stack
+    }
+
+    private func networkPlaneCard(_ title: String, plane: PhysicalLabNetworkPlane,
+                                  symbol: String) -> NSView {
+        let icon = NSImageView(image: NSImage(systemSymbolName: symbol,
+                                             accessibilityDescription: title) ?? NSImage())
+        icon.contentTintColor = plane.state == "ready" ? Neon.green : Neon.orange
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        let titleLabel = NSTextField(labelWithString: title)
+        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.textColor = Neon.text
+        let status = NSTextField(labelWithString: plane.state.uppercased())
+        status.font = .monospacedSystemFont(ofSize: 9, weight: .semibold)
+        status.textColor = plane.state == "ready" ? Neon.green : Neon.orange
+        let detail = NSTextField(wrappingLabelWithString: plane.detail)
+        detail.font = .systemFont(ofSize: 10)
+        detail.textColor = Neon.dim
+        detail.maximumNumberOfLines = 2
+        let text = NSStackView(views: [titleLabel, status, detail])
+        text.orientation = .vertical
+        text.alignment = .leading
+        text.spacing = 2
+        let row = NSStackView(views: [icon, text])
+        row.orientation = .horizontal
+        row.alignment = .top
+        row.spacing = 9
+        row.edgeInsets = NSEdgeInsets(top: 11, left: 12, bottom: 11, right: 12)
+        row.widthAnchor.constraint(greaterThanOrEqualToConstant: 200).isActive = true
+        Neon.card(row, radius: 10)
+        return row
+    }
+
+    private func estateMachineCard(_ machine: EstateMachineRow) -> NSView {
+        let symbol = machine.physical ? "server.rack" : "desktopcomputer"
+        let icon = NSImageView(image: NSImage(systemSymbolName: symbol,
+                                             accessibilityDescription: machine.id) ?? NSImage())
+        icon.contentTintColor = machine.connected ? Neon.green : (machine.physical ? Neon.orange : Neon.cyan)
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 30).isActive = true
+
+        let title = NSTextField(labelWithString: "\(machine.id)   \(machine.operatingSystem)")
+        title.font = .systemFont(ofSize: 13, weight: .semibold)
+        title.textColor = Neon.text
+        let route = NSTextField(labelWithString: "\(machine.transport)  ·  \(machine.evidence)")
+        route.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
+        route.textColor = Neon.cyan
+        route.lineBreakMode = .byTruncatingTail
+        let detail = NSTextField(wrappingLabelWithString: machine.detail)
+        detail.font = .systemFont(ofSize: 10)
+        detail.textColor = Neon.dim
+        detail.maximumNumberOfLines = 2
+        let text = NSStackView(views: [title, route, detail])
+        text.orientation = .vertical
+        text.alignment = .leading
+        text.spacing = 3
+        text.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let observed = pill(machine.observed ? "Observed" : "Not observed",
+                            color: machine.observed ? Neon.green : Neon.dim)
+        let connected = pill(machine.connected ? "Connected" : "Disconnected",
+                             color: machine.connected ? Neon.green : Neon.orange)
+        let authorized = pill(machine.authorization,
+                              color: machine.authorization == "Observe only" ? Neon.orange : Neon.cyan)
+        let states = NSStackView(views: [observed, connected, authorized])
+        states.orientation = .horizontal
+        states.alignment = .centerY
+        states.spacing = 6
+
+        let top = NSStackView(views: [icon, text, NSView(), states])
+        top.orientation = .horizontal
+        top.alignment = .centerY
+        top.spacing = 10
+        let content = NSStackView(views: [top])
+        content.orientation = .vertical
+        content.alignment = .leading
+        content.spacing = 7
+        if let blocker = machine.blocker, !blocker.isEmpty {
+            let blocked = NSTextField(wrappingLabelWithString: "BLOCKED  ·  \(blocker)")
+            blocked.font = .systemFont(ofSize: 10, weight: .semibold)
+            blocked.textColor = Neon.orange
+            blocked.maximumNumberOfLines = 2
+            content.addArrangedSubview(blocked)
+        }
+        if machine.physical, let host = machine.vncHost, !host.isEmpty {
+            let viewScreen = networkButton(
+                "View Screen", symbol: "rectangle.inset.filled",
+                action: #selector(openPhysicalMachineScreen(_:)), primary: true
+            )
+            viewScreen.identifier = NSUserInterfaceItemIdentifier(
+                "physical-vnc|\(machine.id)|\(host)|\(machine.vncPort ?? 5900)"
+            )
+            let check = networkButton(
+                "Check Link", symbol: "wave.3.right",
+                action: #selector(probePhysicalMachine(_:))
+            )
+            check.identifier = NSUserInterfaceItemIdentifier("physical-probe|\(machine.id)")
+            let note = NSTextField(labelWithString:
+                "Authenticated bridge · observe-only · signed evidence")
+            note.font = .monospacedSystemFont(ofSize: 9, weight: .medium)
+            note.textColor = Neon.green
+            let controls = NSStackView(views: [viewScreen, check, note, NSView()])
+            controls.orientation = .horizontal
+            controls.alignment = .centerY
+            controls.spacing = 8
+            content.addArrangedSubview(controls)
+        }
+        if !machine.physical, let vm = machine.vm {
+            vmLaunchSpecs[vm.systemID] = vm
+            var buttons: [NSView] = []
+            let qmpLive = vm.qmpSocket.map {
+                FileManager.default.fileExists(atPath: $0)
+            } ?? false
+            let launch = networkButton(
+                "Open", symbol: "play.rectangle",
+                action: #selector(launchVirtualMachine(_:)), primary: true
+            )
+            launch.identifier = NSUserInterfaceItemIdentifier("vm-launch|\(vm.systemID)")
+            launch.toolTip = "Open \(vm.systemID) in its native Perslis Legacy Runtime window (viewer + control built in). Reuses a running guest."
+            buttons.append(launch)
+            if let display = vm.vncDisplay {
+                let port = 5900 + display
+                let viewScreen = networkButton(
+                    "View Screen", symbol: "rectangle.inset.filled",
+                    action: #selector(viewVirtualMachineScreen(_:)), primary: qmpLive
+                )
+                viewScreen.identifier = NSUserInterfaceItemIdentifier(
+                    "vm-view|\(vm.systemID)|\(port)")
+                let control = networkButton(
+                    "Control", symbol: "keyboard",
+                    action: #selector(controlVirtualMachine(_:))
+                )
+                control.identifier = NSUserInterfaceItemIdentifier(
+                    "vm-control|\(vm.systemID)|\(port)")
+                buttons.append(viewScreen)
+                buttons.append(control)
+            }
+            let note = NSTextField(labelWithString: qmpLive
+                ? "QMP socket present · loopback VNC :\(vm.vncDisplay ?? 0)"
+                : "Identity-gated open · native runtime window")
+            note.font = .monospacedSystemFont(ofSize: 9, weight: .medium)
+            note.textColor = qmpLive ? Neon.green : Neon.dim
+            buttons.append(note)
+            buttons.append(NSView())
+            let controls = NSStackView(views: buttons)
+            controls.orientation = .horizontal
+            controls.alignment = .centerY
+            controls.spacing = 8
+            content.addArrangedSubview(controls)
+        }
+        content.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
+        Neon.card(content, radius: 10)
+        return content
+    }
+
+    private func loadNetworkEstate() {
+        networkStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let physical: PhysicalLabRegistry
+        do {
+            physical = try loadPhysicalLabRegistry()
+        } catch {
+            let message = NSTextField(wrappingLabelWithString:
+                "Physical lab registry could not be loaded: \(error.localizedDescription)")
+            message.textColor = Neon.red
+            networkStack.addArrangedSubview(message)
+            setStatus("network registry unavailable", busy: false)
+            return
+        }
+        let machines = loadEstateMachines(physical: physical)
+        let physicalCount = physical.machines.count
+        let connectedCount = machines.filter(\.connected).count
+        let authorizedCount = physical.machines.filter(\.authorized_to_operate).count
+        let sealURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".perslis/session-seals")
+        let sealCount = (try? FileManager.default.contentsOfDirectory(
+            at: sealURL, includingPropertiesForKeys: nil).count) ?? 0
+
+        let heading = NSTextField(labelWithString: "Perslis Physical Legacy Lab")
+        heading.font = .boldSystemFont(ofSize: 25)
+        heading.textColor = Neon.text
+        let subtitle = NSTextField(wrappingLabelWithString:
+            "Authorized estate discovery and connection. Machine identity, policy, transport health, and evidence stay separate; registration never grants operation authority.")
+        subtitle.font = .systemFont(ofSize: 12)
+        subtitle.textColor = Neon.dim
+        subtitle.maximumNumberOfLines = 2
+        let headingText = NSStackView(views: [heading, subtitle])
+        headingText.orientation = .vertical
+        headingText.alignment = .leading
+        headingText.spacing = 4
+        headingText.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let refresh = networkButton("Refresh", symbol: "arrow.clockwise",
+                                    action: #selector(refreshNetworkEstate), primary: true)
+        let add = networkButton("Add Machine", symbol: "plus.rectangle.on.rectangle",
+                                action: #selector(addPhysicalMachine))
+        let open = networkButton("Open Registry", symbol: "doc.text.magnifyingglass",
+                                 action: #selector(openPhysicalLabRegistry))
+        let guide = networkButton("Bridge Guide", symbol: "cable.connector",
+                                  action: #selector(openPhysicalBridgeGuide))
+        let exports = networkButton("Data Exports", symbol: "tablecells",
+                                    action: #selector(openLegacyDataExports))
+        let terminal = networkButton("COBOL Terminal", symbol: "terminal",
+                                     action: #selector(openCOBOLTerminalConfig))
+        let actions = NSStackView(views: [refresh, add, open, exports, terminal, guide])
+        actions.orientation = .horizontal
+        actions.alignment = .centerY
+        actions.spacing = 7
+        let header = NSStackView(views: [headingText, NSView(), actions])
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.spacing = 12
+        networkStack.addArrangedSubview(header)
+        header.widthAnchor.constraint(equalTo: networkStack.widthAnchor, constant: -16).isActive = true
+
+        let safety = NSTextField(wrappingLabelWithString:
+            "OBSERVE-ONLY DEFAULT  ·  No network traffic occurs until Check Link or View Screen is explicitly chosen. There is no subnet scan and no machine write. Physical operation requires an image, exclusive lease, explicit policy grant, and verified read-back.")
+        safety.font = .systemFont(ofSize: 11, weight: .semibold)
+        safety.textColor = Neon.orange
+        safety.wantsLayer = true
+        safety.layer?.backgroundColor = Neon.orange.withAlphaComponent(0.08).cgColor
+        safety.layer?.cornerRadius = 8
+        networkStack.addArrangedSubview(safety)
+        safety.widthAnchor.constraint(equalTo: networkStack.widthAnchor, constant: -16).isActive = true
+
+        let summary = NSStackView(views: [
+            networkSummaryCard("\(machines.count)", "REGISTERED", "virtual + physical", Neon.cyan),
+            networkSummaryCard("\(physicalCount)/\(physical.target_slots)", "PHYSICAL INVENTORY", "preserve before control", Neon.purple),
+            networkSummaryCard("\(connectedCount)", "CONNECTED", "health-proven now", Neon.green),
+            networkSummaryCard("\(authorizedCount)", "AUTHORIZED", "physical operation grants", Neon.orange),
+            networkSummaryCard("\(sealCount)", "EVIDENCE SEALS", "durable receipts", Neon.cyan),
+        ])
+        summary.orientation = .horizontal
+        summary.distribution = .fillEqually
+        summary.spacing = 9
+        networkStack.addArrangedSubview(summary)
+        summary.widthAnchor.constraint(equalTo: networkStack.widthAnchor, constant: -16).isActive = true
+
+        networkStack.addArrangedSubview(homeHeader("NETWORK PLANES"))
+        let planeOrder: [(String, String, String)] = [
+            ("control", "Modern Control", "shield.lefthalf.filled"),
+            ("broker", "Protocol Broker", "arrow.left.arrow.right"),
+            ("legacyLAN", "Isolated Legacy LAN", "network"),
+            ("hardwareManagement", "KVM Management", "rectangle.connected.to.line.below"),
+        ]
+        let planes = NSStackView()
+        planes.orientation = .horizontal
+        planes.distribution = .fillEqually
+        planes.spacing = 9
+        for (key, label, symbol) in planeOrder {
+            let value = physical.network_planes[key] ?? PhysicalLabNetworkPlane(
+                state: "not-configured", detail: "No configuration recorded.")
+            planes.addArrangedSubview(networkPlaneCard(label, plane: value, symbol: symbol))
+        }
+        networkStack.addArrangedSubview(planes)
+        planes.widthAnchor.constraint(equalTo: networkStack.widthAnchor, constant: -16).isActive = true
+
+        networkStack.addArrangedSubview(homeHeader("CONTROL PLANE"))
+        let mapText = NSTextField(wrappingLabelWithString:
+            "Machine Registry  →  Policy Gate  →  Evidence Log  →  System Map\n" +
+            "                              ↓ Transport Router\n" +
+            "Probe / Files  →  QMP / Wine  →  RDP / VNC  →  Hardware KVM  →  Vision fallback")
+        mapText.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
+        mapText.textColor = Neon.cyan
+        mapText.maximumNumberOfLines = 4
+        let mapCard = NSStackView(views: [mapText])
+        mapCard.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
+        Neon.card(mapCard, radius: 10)
+        networkStack.addArrangedSubview(mapCard)
+        mapCard.widthAnchor.constraint(equalTo: networkStack.widthAnchor, constant: -16).isActive = true
+
+        networkStack.addArrangedSubview(homeHeader("MACHINE REGISTRY"))
+        if physicalCount == 0 {
+            let empty = NSTextField(wrappingLabelWithString:
+                "No physical machine has been claimed as discovered. Add PLS-M01 only after recording its OS, ports, disk type, and network identity. Preserve and hash its drive image before enabling any control transport.")
+            empty.font = .systemFont(ofSize: 11)
+            empty.textColor = Neon.orange
+            let emptyCard = NSStackView(views: [empty])
+            emptyCard.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
+            Neon.card(emptyCard, radius: 10)
+            networkStack.addArrangedSubview(emptyCard)
+            emptyCard.widthAnchor.constraint(equalTo: networkStack.widthAnchor, constant: -16).isActive = true
+        }
+        for machine in machines {
+            let card = estateMachineCard(machine)
+            networkStack.addArrangedSubview(card)
+            card.widthAnchor.constraint(equalTo: networkStack.widthAnchor, constant: -16).isActive = true
+        }
+
+        networkStack.addArrangedSubview(homeHeader("DATA EXCHANGE & ROUTING"))
+        let exportDirectory = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".perslis/physical-lab/exports")
+        let supported = Set(["json", "csv", "sql", "xml", "graphml"])
+        let exportFiles = ((try? FileManager.default.contentsOfDirectory(
+            at: exportDirectory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []).filter { supported.contains($0.pathExtension.lowercased()) }
+            .sorted { left, right in
+                let leftDate = (try? left.resourceValues(
+                    forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let rightDate = (try? right.resourceValues(
+                    forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return leftDate > rightDate
+            }
+        let tableLines = exportFiles.prefix(6).map(\.lastPathComponent)
+        let tablePanel = networkDataPanel(
+            title: "TABLES & SHEETS",
+            symbol: "tablecells",
+            body: tableLines.isEmpty
+                ? "No structured exports yet. Authorized transports can route observed rows here without changing the legacy application."
+                : tableLines.joined(separator: "\n"),
+            footer: "JSON  ·  CSV  ·  SQL  ·  Excel XML"
+        )
+        let routePanel = networkDataPanel(
+            title: "GRAPH & ROUTES",
+            symbol: "point.3.connected.trianglepath.dotted",
+            body: "Machine → Application → Table → Workflow\nExplicit destination only\nSource machine and evidence retained",
+            footer: "GraphML  ·  SQL scripts  ·  file exchange"
+        )
+        let dataGrid = NSStackView(views: [tablePanel, routePanel])
+        dataGrid.orientation = .horizontal
+        dataGrid.distribution = .fillEqually
+        dataGrid.alignment = .top
+        dataGrid.spacing = 10
+        networkStack.addArrangedSubview(dataGrid)
+        dataGrid.widthAnchor.constraint(equalTo: networkStack.widthAnchor, constant: -16).isActive = true
+        setStatus("network · \(machines.count) registered · \(connectedCount) connected · observe-only default",
+                  busy: false)
+    }
+
+    private func networkDataPanel(
+        title: String, symbol: String, body: String, footer: String
+    ) -> NSView {
+        let icon = NSImageView(image: NSImage(
+            systemSymbolName: symbol, accessibilityDescription: title
+        ) ?? NSImage())
+        icon.contentTintColor = Neon.cyan
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.widthAnchor.constraint(equalToConstant: 22).isActive = true
+        let heading = NSTextField(labelWithString: title)
+        heading.font = .systemFont(ofSize: 12, weight: .semibold)
+        heading.textColor = Neon.text
+        let top = NSStackView(views: [icon, heading, NSView()])
+        top.orientation = .horizontal
+        top.alignment = .centerY
+        top.spacing = 8
+        let content = NSTextField(wrappingLabelWithString: body)
+        content.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
+        content.textColor = Neon.dim
+        content.maximumNumberOfLines = 7
+        let formats = NSTextField(labelWithString: footer)
+        formats.font = .systemFont(ofSize: 10, weight: .semibold)
+        formats.textColor = Neon.green
+        let panel = NSStackView(views: [top, content, formats])
+        panel.orientation = .vertical
+        panel.alignment = .leading
+        panel.spacing = 8
+        panel.edgeInsets = NSEdgeInsets(top: 12, left: 13, bottom: 12, right: 13)
+        Neon.card(panel, radius: 10)
+        return panel
+    }
+
+    @objc private func refreshNetworkEstate() {
+        loadNetworkEstate()
+    }
+
+    @objc private func openPhysicalLabRegistry() {
+        do {
+            _ = try loadPhysicalLabRegistry()
+            NSWorkspace.shared.open(physicalLabRegistryURL)
+        } catch {
+            setStatus("could not open physical lab registry", busy: false)
+        }
+    }
+
+    @objc private func openPhysicalBridgeGuide() {
+        let guide = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("perslis-vanilla-wt/docs/PHYSICAL_LEGACY_LAN.md")
+        if FileManager.default.fileExists(atPath: guide.path) {
+            NSWorkspace.shared.open(guide)
+        } else {
+            setStatus("physical bridge guide is not installed", busy: false)
+        }
+    }
+
+    @objc private func openLegacyDataExports() {
+        let directory = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".perslis/physical-lab/exports")
+        do {
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            NSWorkspace.shared.open(directory)
+        } catch {
+            setStatus("could not open legacy data exports", busy: false)
+        }
+    }
+
+    @objc private func openCOBOLTerminalConfig() {
+        let example = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(
+                "perslis-vanilla-wt/docs/examples/tn3270-terminal.json")
+        if FileManager.default.fileExists(atPath: example.path) {
+            NSWorkspace.shared.open(example)
+            setStatus("configure the approved TN3270 host, fields, and workflow lease", busy: false)
+        } else {
+            setStatus("TN3270 configuration template is not installed", busy: false)
+        }
+    }
+
+    @objc private func openPhysicalMachineScreen(_ sender: NSButton) {
+        let route = sender.identifier?.rawValue.split(
+            separator: "|", omittingEmptySubsequences: false
+        ).map(String.init) ?? []
+        guard route.count == 4, route[0] == "physical-vnc",
+              !route[1].isEmpty, !route[2].isEmpty,
+              let port = Int(route[3]),
+              (1...65_535).contains(port) else {
+            setStatus("physical screen route is incomplete", busy: false)
+            return
+        }
+        let machineID = route[1]
+        let host = route[2]
+        if let running = physicalViewerProcesses[machineID], running.isRunning {
+            setStatus("\(machineID) viewer is already running", busy: false)
+            return
+        }
+
+        let bundled = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/MacOS/PerslisBridgeViewer")
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let candidates = [
+            bundled,
+            home.appendingPathComponent("bin/perslis-bridge-viewer"),
+            home.appendingPathComponent(
+                "perslis-vanilla-wt/.build/release/perslis-bridge-viewer")
+        ]
+        guard let executable = candidates.first(where: {
+            FileManager.default.isExecutableFile(atPath: $0.path)
+        }) else {
+            setStatus("Perslis Bridge Viewer is not built or installed", busy: false)
+            return
+        }
+
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = [
+            "--machine-id", machineID,
+            "--host", host,
+            "--port", "\(port)"
+        ]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { [weak self] finished in
+            DispatchQueue.main.async {
+                self?.physicalViewerProcesses.removeValue(forKey: machineID)
+                self?.setStatus(
+                    finished.terminationStatus == 0
+                        ? "\(machineID) viewer closed"
+                        : "\(machineID) viewer stopped with an error",
+                    busy: false
+                )
+            }
+        }
+        do {
+            try process.run()
+            physicalViewerProcesses[machineID] = process
+            setStatus("\(machineID) · opening authenticated observe-only bridge…", busy: true)
+        } catch {
+            setStatus("could not open \(machineID): \(error.localizedDescription)", busy: false)
+        }
+    }
+
+    @objc private func probePhysicalMachine(_ sender: NSButton) {
+        let route = sender.identifier?.rawValue.split(
+            separator: "|", omittingEmptySubsequences: false
+        ).map(String.init) ?? []
+        guard route.count == 2, route[0] == "physical-probe", !route[1].isEmpty else {
+            setStatus("physical link route is incomplete", busy: false)
+            return
+        }
+        let machineID = route[1]
+        let bundled = Bundle.main.bundleURL.appendingPathComponent(
+            "Contents/MacOS/PerslisEstate")
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let candidates = [
+            bundled,
+            home.appendingPathComponent("bin/perslis-estate"),
+            home.appendingPathComponent("perslis-vanilla-wt/.build/release/perslis-estate")
+        ]
+        guard let executable = candidates.first(where: {
+            FileManager.default.isExecutableFile(atPath: $0.path)
+        }) else {
+            setStatus("Perslis estate probe is not built or installed", busy: false)
+            return
+        }
+        sender.isEnabled = false
+        setStatus("\(machineID) · checking only the approved endpoint…", busy: true)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, weak sender] in
+            let process = Process()
+            let output = Pipe()
+            process.executableURL = executable
+            process.arguments = [
+                "probe", "--machine", machineID,
+                "--registry", self?.physicalLabRegistryURL.path ?? "",
+                "--timeout", "2"
+            ]
+            process.standardOutput = output
+            process.standardError = output
+            do {
+                try process.run()
+                process.waitUntilExit()
+                let data = output.fileHandleForReading.readDataToEndOfFile()
+                let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                let reachable = object?["reachable"] as? Bool ?? false
+                let message = object?["message"] as? String ?? "no probe result"
+                DispatchQueue.main.async {
+                    sender?.isEnabled = true
+                    self?.setStatus(
+                        reachable
+                            ? "\(machineID) reachable · still observe-only"
+                            : "\(machineID) unavailable · \(message.prefix(90))",
+                        busy: false
+                    )
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    sender?.isEnabled = true
+                    self?.setStatus("\(machineID) link check failed", busy: false)
+                }
+            }
+        }
+    }
+
+    @objc private func addPhysicalMachine() {
+        var registry: PhysicalLabRegistry
+        do { registry = try loadPhysicalLabRegistry() }
+        catch {
+            setStatus("physical lab registry unavailable", busy: false)
+            return
+        }
+        let claimed = Set(registry.machines.map(\.perslis_id))
+        let suggested = (1...max(8, registry.target_slots))
+            .map { String(format: "PLS-M%02d", $0) }
+            .first { !claimed.contains($0) } ?? "PLS-M\(registry.machines.count + 1)"
+
+        let id = NSTextField(string: suggested)
+        let os = NSTextField(string: "")
+        let host = NSTextField(string: "")
+        let address = NSTextField(string: "")
+        let vncPort = NSTextField(string: "5900")
+        let video = NSTextField(string: "VGA")
+        let input = NSTextField(string: "PS/2 keyboard, PS/2 mouse")
+        let network = NSTextField(string: "10/100 Ethernet")
+        let disk = NSTextField(string: "IDE")
+        let fields: [(String, NSTextField)] = [
+            ("Perslis ID", id), ("Operating system", os), ("Hostname", host),
+            ("Approved address", address), ("VNC port", vncPort),
+            ("Video", video), ("Input", input),
+            ("Network", network), ("Disk", disk),
+        ]
+        let form = NSStackView()
+        form.orientation = .vertical
+        form.alignment = .leading
+        form.spacing = 7
+        form.translatesAutoresizingMaskIntoConstraints = false
+        for (name, field) in fields {
+            let label = NSTextField(labelWithString: name)
+            label.font = .systemFont(ofSize: 11, weight: .medium)
+            label.textColor = Neon.dim
+            label.translatesAutoresizingMaskIntoConstraints = false
+            label.widthAnchor.constraint(equalToConstant: 125).isActive = true
+            field.translatesAutoresizingMaskIntoConstraints = false
+            field.widthAnchor.constraint(equalToConstant: 300).isActive = true
+            let row = NSStackView(views: [label, field])
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = 8
+            form.addArrangedSubview(row)
+        }
+        let note = NSTextField(wrappingLabelWithString:
+            "The machine is added as observed inventory only. Connected and Authorized remain false until independent health and policy proofs exist.")
+        note.font = .systemFont(ofSize: 10)
+        note.textColor = Neon.orange
+        note.maximumNumberOfLines = 3
+        note.widthAnchor.constraint(equalToConstant: 433).isActive = true
+        form.addArrangedSubview(note)
+
+        let alert = NSAlert()
+        alert.messageText = "Add Physical Legacy Machine"
+        alert.informativeText = "Record facts only; this does not probe or connect to the address."
+        alert.addButton(withTitle: "Add Observe-Only")
+        alert.addButton(withTitle: "Cancel")
+        alert.accessoryView = form
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let machineID = id.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let system = os.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let approvedAddress = address.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let approvedVNCPort = Int(vncPort.stringValue)
+        guard !machineID.isEmpty, !system.isEmpty, !claimed.contains(machineID) else {
+            setStatus("machine needs a unique Perslis ID and operating system", busy: false)
+            return
+        }
+        if !approvedAddress.isEmpty,
+           (approvedVNCPort == nil || !(1...65_535).contains(approvedVNCPort!)) {
+            setStatus("VNC port must be between 1 and 65535", busy: false)
+            return
+        }
+        registry.machines.append(PhysicalLabMachine(
+            perslis_id: machineID,
+            os: system,
+            hostname: host.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            address: approvedAddress,
+            vnc_port: approvedAddress.isEmpty ? nil : approvedVNCPort,
+            video: video.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            input: input.stringValue.split(separator: ",").map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            }.filter { !$0.isEmpty },
+            network: network.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            disk: disk.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            known_apps: [],
+            baseline_image: "",
+            transports: approvedAddress.isEmpty ? [] : ["Perslis Bridge / VNC"],
+            automation_level: "L0-observe",
+            observed: true,
+            connected: false,
+            authorized_to_operate: false
+        ))
+        do {
+            try savePhysicalLabRegistry(registry)
+            loadNetworkEstate()
+            setStatus("\(machineID) inventoried · observe only · baseline image required", busy: false)
+        } catch {
+            setStatus("could not save \(machineID): \(error.localizedDescription)", busy: false)
+        }
+    }
+
+    // Physical operation surfaces are launched from Network through the native,
+    // authenticated Perslis Bridge viewer. LIST contains no agent web console.
+
+   private func semanticHeader(_ title: String, subtitle: String,
+                                symbol: String, color: NSColor) -> NSView {
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        icon.contentTintColor = color
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        let heading = NSTextField(labelWithString: title)
+        heading.font = .systemFont(ofSize: 24, weight: .bold)
+        heading.textColor = Neon.text
+        let detail = NSTextField(wrappingLabelWithString: subtitle)
+        detail.font = .systemFont(ofSize: 12)
+        detail.textColor = Neon.dim
+        detail.maximumNumberOfLines = 2
+        let words = NSStackView(views: [heading, detail])
+        words.orientation = .vertical
+        words.alignment = .leading
+        words.spacing = 3
+        let row = NSStackView(views: [icon, words])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 12
+        row.edgeInsets = NSEdgeInsets(top: 8, left: 6, bottom: 22, right: 6)
+        return row
+    }
+
+    private func facetRow(_ facet: FMFacet, index: Int) -> NSView {
+        let colors = [Neon.cyan, Neon.purple, Neon.green, Neon.orange, Neon.red]
+        let color = colors[index % colors.count]
+        let symbol = NSImageView()
+        symbol.image = NSImage(systemSymbolName: facet.kind == "person" ? "person.fill" : "number",
+                               accessibilityDescription: facet.label)
+        symbol.contentTintColor = color
+        symbol.translatesAutoresizingMaskIntoConstraints = false
+        symbol.widthAnchor.constraint(equalToConstant: 26).isActive = true
+        symbol.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        let name = NSTextField(labelWithString: facet.label)
+        name.font = .systemFont(ofSize: 15, weight: .semibold)
+        name.textColor = Neon.text
+        let pathNames = facet.paths.prefix(3).map { ($0 as NSString).lastPathComponent }
+        let context = pathNames.isEmpty
+            ? "No linked files yet"
+            : pathNames.joined(separator: "  ·  ")
+        let detail = NSTextField(labelWithString: context)
+        detail.font = .systemFont(ofSize: 11)
+        detail.textColor = Neon.dim
+        detail.lineBreakMode = .byTruncatingMiddle
+        let words = NSStackView(views: [name, detail])
+        words.orientation = .vertical
+        words.alignment = .leading
+        words.spacing = 3
+        let count = NSTextField(labelWithString: "\(facet.count) item\(facet.count == 1 ? "" : "s")")
+        count.font = .systemFont(ofSize: 11, weight: .medium)
+        count.textColor = color
+        let chevron = NSImageView()
+        chevron.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: "Explore")
+        chevron.contentTintColor = Neon.dim
+        let row = NSStackView(views: [symbol, words, NSView(), count, chevron])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 12
+        row.edgeInsets = NSEdgeInsets(top: 13, left: 8, bottom: 13, right: 12)
+        row.identifier = NSUserInterfaceItemIdentifier("facet:\(facet.label)")
+        row.addGestureRecognizer(NSClickGestureRecognizer(target: self,
+                                                           action: #selector(facetClicked(_:))))
+        let separator = NSBox()
+        separator.boxType = .separator
+        let wrap = NSStackView(views: [row, separator])
+        wrap.orientation = .vertical
+        wrap.alignment = .leading
+        wrap.spacing = 0
+        row.widthAnchor.constraint(equalTo: wrap.widthAnchor).isActive = true
+        separator.widthAnchor.constraint(equalTo: wrap.widthAnchor).isActive = true
+        return wrap
+    }
+
+    private func loadFacets(_ kind: String, into stack: TopAlignedStackView) {
+        setStatus("organizing \(kind)…", busy: true)
+        Backend.decode(["facets", kind, "--json"], FMFacetsResponse.self) { [weak self, weak stack] result, error in
+            guard let self = self, let stack = stack else { return }
+            stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+            let isPeople = kind == "people"
+            stack.addArrangedSubview(self.semanticHeader(
+                isPeople ? "People" : "Topics",
+                subtitle: isPeople
+                    ? "Files, conversations, days, and projects connected to people—without moving the originals."
+                    : "The ideas and projects running through your files, days, and conversations.",
+                symbol: isPeople ? "person.2.fill" : "point.3.connected.trianglepath.dotted",
+                color: isPeople ? Neon.green : Neon.purple
+            ))
+            guard let result = result else {
+                let failed = NSTextField(wrappingLabelWithString: "Couldn’t load \(kind). \(error ?? "")")
+                failed.textColor = Neon.orange
+                stack.addArrangedSubview(failed)
+                self.setStatus("\(kind) unavailable", busy: false)
                 return
             }
-            self.graphCanvas.setGraph(graph)
-            self.setStatus("graph · \(graph.nodes.count) nodes · \(graph.edges.count) relations · click to drill in", busy: false)
+            if result.facets.isEmpty {
+                let emptyIcon = NSImageView()
+                emptyIcon.image = NSImage(
+                    systemSymbolName: isPeople ? "person.crop.circle.badge.plus" : "sparkles",
+                    accessibilityDescription: "No \(kind) yet"
+                )
+                emptyIcon.contentTintColor = isPeople ? Neon.green : Neon.purple
+                emptyIcon.translatesAutoresizingMaskIntoConstraints = false
+                emptyIcon.widthAnchor.constraint(equalToConstant: 42).isActive = true
+                emptyIcon.heightAnchor.constraint(equalToConstant: 42).isActive = true
+                let emptyTitle = NSTextField(labelWithString:
+                    isPeople ? "No people linked yet" : "No topics linked yet")
+                emptyTitle.font = .systemFont(ofSize: 16, weight: .semibold)
+                emptyTitle.textColor = Neon.text
+                let empty = NSTextField(wrappingLabelWithString: result.empty_message)
+                empty.font = .systemFont(ofSize: 13)
+                empty.textColor = Neon.dim
+                empty.maximumNumberOfLines = 0
+                let hint = NSTextField(wrappingLabelWithString: isPeople
+                    ? "Add a tag like person:Ada to a file or conversation. LIST will connect it here automatically."
+                    : "Meaningful project and file tags will appear here automatically.")
+                hint.font = .systemFont(ofSize: 11)
+                hint.textColor = Neon.cyan
+                hint.maximumNumberOfLines = 0
+                let emptyState = NSStackView(views: [emptyIcon, emptyTitle, empty, hint])
+                emptyState.orientation = .vertical
+                emptyState.alignment = .leading
+                emptyState.spacing = 9
+                emptyState.edgeInsets = NSEdgeInsets(top: 26, left: 10, bottom: 10, right: 10)
+                stack.addArrangedSubview(emptyState)
+                emptyState.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -24).isActive = true
+            } else {
+                for (index, facet) in result.facets.enumerated() {
+                    let row = self.facetRow(facet, index: index)
+                    stack.addArrangedSubview(row)
+                    row.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16).isActive = true
+                }
+            }
+            self.setStatus("\(result.facets.count) \(kind) · click to explore related files", busy: false)
         }
+    }
+
+    @objc private func facetClicked(_ gesture: NSClickGestureRecognizer) {
+        guard let raw = gesture.view?.identifier?.rawValue, raw.hasPrefix("facet:") else { return }
+        searchField.stringValue = String(raw.dropFirst("facet:".count))
+        showMode(.files)
+        runSearch()
     }
 
     // MARK: mode switching
@@ -1840,61 +4407,126 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         pushState("mode:\(newMode.rawValue)")
         highlightSidebar()
         scopeRow.isHidden = newMode != .files
-        titleLabel.stringValue = ["Home", "Searching \u{201C}Memory\u{201D}", "Logs", "Chat", "Memory Graph"][newMode.rawValue]
+        contentToolbar.isHidden = newMode == .days || newMode == .home
+            || newMode == .graph || newMode == .people || newMode == .network
+            || newMode == .virtualMachines
+        // The day rail is a persistent part of the shell: it keeps temporal
+        // context visible while browsing files, topics, or conversations.
+        calendarWidth.constant = (newMode == .network || newMode == .virtualMachines)
+            ? 0 : (calendarVisible ? 272 : 0)
+        switch newMode {
+        case .home: titleLabel.stringValue = "Overview"
+        case .files: titleLabel.stringValue = "Files"
+        case .days: titleLabel.stringValue = "Days"
+        case .chat: titleLabel.stringValue = "Chat"
+        case .graph: titleLabel.stringValue = "Topics"
+        case .people: titleLabel.stringValue = "People"
+        case .network: titleLabel.stringValue = "Network"
+        case .virtualMachines: titleLabel.stringValue = "Virtual Machines"
+        }
         for sub in contentContainer.subviews { sub.isHidden = true }
         switch newMode {
         case .home:
             homeView.isHidden = false
-            searchField.placeholderString = "Search files…"
+            searchField.placeholderString = "Search files, images, projects, and memory…"
             loadDashboard()
         case .files:
             filesView.isHidden = false
-            searchField.placeholderString = "Search files…"
+            searchField.placeholderString = "Search files, projects, and memory…"
             if lastResponse == nil { runSearch() }
             view.window?.makeFirstResponder(searchField)
         case .days:
             daysView.isHidden = false
-            searchField.placeholderString = "Filter days…"
-            // Calendar is the sticky sidebar; content is the journal reader.
-            // Default to today's journal unless a specific day is being shown.
-            if let base = baseDir {
-                let today = ISO8601DateFormatter.string(from: Date(), timeZone: .current,
-                    formatOptions: [.withFullDate, .withDashSeparatorInDate])
-                showJournal(url: base.appendingPathComponent("journal/\(today).md"))
-            }
+            searchField.placeholderString = "Search files, images, projects, and memory…"
+            reloadDays(filter: "")
         case .chat:
             chatView.isHidden = false
-            searchField.placeholderString = "Search files…  (chat lives below)"
+            searchField.placeholderString = "Search files, images, projects, and memory…"
             reloadSessions()
             view.window?.makeFirstResponder(composer)
         case .graph:
             graphWrapper.isHidden = false
-            searchField.placeholderString = "Search files…"
-            loadGraph()
+            searchField.placeholderString = "Search topics and connections…"
+            loadFacets("topics", into: topicStack)
+        case .people:
+            peopleView.isHidden = false
+            searchField.placeholderString = "Search people, files, and conversations…"
+            loadFacets("people", into: peopleStack)
+        case .network:
+            networkView.isHidden = false
+            searchField.placeholderString = "Search files, images, projects, and memory…"
+            loadNetworkEstate()
+        case .virtualMachines:
+            vmView.isHidden = false
+            searchField.placeholderString = "Search files, images, projects, and memory…"
+            loadVirtualMachines()
         }
     }
 
     @objc private func searchSubmitted() {
-        switch mode {
-        case .days: reloadDays(filter: searchField.stringValue)   // filters the sticky calendar
-        case .chat, .home, .graph: showMode(.files); runSearch()
-        case .files: runSearch()
+        // The product-header field is search only. Chat is entered explicitly
+        // through its tab/composer, never inferred from wording in this field.
+        if mode == .files {
+            runSearch()
+            return
         }
+        let filesAlreadyLoaded = lastResponse != nil
+        showMode(.files)
+        // showMode loads the first result set when none exists; otherwise the
+        // newly submitted query needs an explicit refresh.
+        if filesAlreadyLoaded { runSearch() }
+    }
+
+    private func looksLikeQuestion(_ raw: String) -> Bool {
+        let query = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return false }
+        if query.hasSuffix("?") { return true }
+        let openings = [
+            "what ", "why ", "how ", "when ", "where ", "which ", "who ",
+            "tell me", "show me", "give me", "summarize", "explain", "explore",
+            "walk me", "go through", "can you", "could you", "did we", "do we",
+        ]
+        if openings.contains(where: { query.hasPrefix($0) }) { return true }
+
+        // Memory queries are conversational and often typed quickly. Do not
+        // require the opening word to be perfect: "afind me the kist-loop
+        // projects whats important" is clearly research, not a filename.
+        let tokens = query.split { !$0.isLetter && !$0.isNumber }
+            .map(String.init)
+        let inquiryWords: Set<String> = [
+            "what", "whats", "why", "how", "when", "where", "which", "who",
+            "find", "show", "tell", "give", "summarize", "explain", "explore",
+            "research", "describe", "important", "worked", "working",
+        ]
+        let subjectWords: Set<String> = [
+            "project", "projects", "repo", "repos", "repository", "system",
+            "files", "folders", "work", "history",
+        ]
+        let hasInquiry = tokens.contains { token in
+            inquiryWords.contains(token)
+                || (token.count <= 6 && token.hasSuffix("find"))
+                || token == "whta" || token == "waht" || token == "wat"
+        }
+        let hasSubject = !subjectWords.isDisjoint(with: Set(tokens))
+        if tokens.count >= 4 && hasInquiry { return true }
+        if tokens.count >= 3 && hasInquiry && hasSubject { return true }
+
+        // Long prose is almost never an exact filename. Paths and obvious
+        // extensions stay in deterministic file search.
+        let looksLikePath = query.contains("/") || query.contains("\\")
+            || query.range(of: #"\.[a-z0-9]{1,8}$"#, options: .regularExpression) != nil
+        return tokens.count >= 8 && !looksLikePath
     }
 
     // Open a specific day's journal in the content (from the sticky calendar),
     // switching to Logs mode if needed.
     private func openDay(_ iso: String) {
-        guard let base = baseDir else { return }
+        selectedDayISO = iso
         if mode != .days {
-            mode = .days
-            highlightSidebar()
-            scopeRow.isHidden = true
-            titleLabel.stringValue = "Logs"
-            for sub in contentContainer.subviews { sub.isHidden = true }
-            daysView.isHidden = false
+            showMode(.days)
+        } else {
+            reloadDays(filter: "")
         }
-        showJournal(url: base.appendingPathComponent("journal/\(iso).md"))
     }
 
     private func setStatus(_ text: String, busy: Bool = false) {
@@ -1907,6 +4539,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     func showDetail(_ path: String) {
         if detailPath == nil { detailReturnMode = mode }
         detailPath = path
+        latestExplanation = nil
         pushState("detail:\(path)")
         titleLabel.stringValue = (path as NSString).lastPathComponent
         scopeRow.isHidden = true
@@ -1930,35 +4563,171 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         }
     }
 
+    private func showWhy(path: String) {
+        if detailPath == nil { detailReturnMode = mode }
+        detailPath = path
+        pushState("detail:\(path)")
+        titleLabel.stringValue = "Why · " + (path as NSString).lastPathComponent
+        scopeRow.isHidden = true
+        for sub in contentContainer.subviews { sub.isHidden = true }
+        detailView.isHidden = false
+        detailText.string = ""
+        setStatus("following local evidence…", busy: true)
+        Backend.decode(["explain", path, "--json"], FMExplainResponse.self) {
+            [weak self] response, error in
+            guard let self = self else { return }
+            guard let response = response else {
+                let out = NSMutableAttributedString()
+                out.append(self.attr("Why is this here?\n\n", Neon.cyan, size: 18, bold: true))
+                out.append(self.attr(error ?? "No local evidence was available.", Neon.orange))
+                self.detailText.textStorage?.setAttributedString(out)
+                self.setStatus("explanation unavailable", busy: false)
+                return
+            }
+            self.latestExplanation = response
+            self.detailText.textStorage?.setAttributedString(self.renderExplanation(response))
+            self.setStatus("explained from \(response.evidence.count) local evidence source(s)", busy: false)
+        }
+    }
+
     private func buildDetailView() {
         let back = NSButton(title: "← Back", target: self, action: #selector(detailBack))
         back.bezelStyle = .rounded
         back.contentTintColor = Neon.cyan
+        let research = NSButton(
+            title: "Ask AI About This", target: self, action: #selector(detailResearch)
+        )
+        research.bezelStyle = .rounded
+        research.contentTintColor = Neon.cyan
+        let why = NSButton(title: "Why Is This Here?", target: self,
+                           action: #selector(detailExplain))
+        why.bezelStyle = .rounded
+        why.contentTintColor = Neon.purple
+        let quickLook = NSButton(title: "Quick Look", target: self,
+                                 action: #selector(detailQuickLook))
+        quickLook.bezelStyle = .rounded
+        quickLook.contentTintColor = Neon.text
         let open = NSButton(title: "Open", target: self, action: #selector(detailOpen))
         open.bezelStyle = .rounded
         open.bezelColor = Neon.pink
         let reveal = NSButton(title: "Reveal in Finder", target: self, action: #selector(detailReveal))
         reveal.bezelStyle = .rounded
         reveal.contentTintColor = Neon.purple
-        let buttonRow = NSStackView(views: [back, NSView(), open, reveal])
+        let buttonRow = NSStackView(views: [back, why, research, NSView(), quickLook, open, reveal])
         buttonRow.orientation = .horizontal
         buttonRow.spacing = 8
+        let openProject = NSButton(title: "Open Project", target: self,
+                                   action: #selector(detailOpenProject))
+        let showDay = NSButton(title: "Show Day", target: self,
+                               action: #selector(detailShowDay))
+        let related = NSButton(title: "Related Files", target: self,
+                               action: #selector(detailRelatedFiles))
+        for button in [openProject, showDay, related] {
+            button.bezelStyle = .rounded
+            button.contentTintColor = Neon.dim
+        }
+        let exploreLabel = NSTextField(labelWithString: "EXPLORE")
+        exploreLabel.font = .systemFont(ofSize: 9, weight: .semibold)
+        exploreLabel.textColor = Neon.dim
+        let exploreRow = NSStackView(views: [exploreLabel, openProject, showDay, related, NSView()])
+        exploreRow.orientation = .horizontal
+        exploreRow.alignment = .centerY
+        exploreRow.spacing = 8
 
         let scroll = NSTextView.scrollableTextView()
         detailText = scroll.documentView as! NSTextView
         detailText.isEditable = false
         detailText.textContainerInset = NSSize(width: 10, height: 10)
-        detailText.backgroundColor = Neon.panel
+        detailText.backgroundColor = .clear
         detailText.textColor = Neon.text
 
-        let column = NSStackView(views: [buttonRow, scroll])
+        let promptGlyph = NSTextField(labelWithString: "›")
+        promptGlyph.font = .monospacedSystemFont(ofSize: 20, weight: .bold)
+        promptGlyph.textColor = Neon.cyan
+        detailComposer.placeholderString = "Ask about this file, code, screenshot, or project…"
+        detailComposer.font = .systemFont(ofSize: 12)
+        detailComposer.textColor = Neon.text
+        detailComposer.backgroundColor = Neon.panel.withAlphaComponent(0.35)
+        detailComposer.focusRingType = .none
+        detailComposer.bezelStyle = .roundedBezel
+        detailComposer.target = self
+        detailComposer.action = #selector(detailQuestionSubmitted)
+        let ask = NSButton(title: "Ask", target: self, action: #selector(detailQuestionSubmitted))
+        ask.bezelStyle = .rounded
+        ask.contentTintColor = Neon.cyan
+        let askRow = NSStackView(views: [promptGlyph, detailComposer, ask])
+        askRow.orientation = .horizontal
+        askRow.alignment = .centerY
+        askRow.spacing = 7
+        detailComposer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let column = NSStackView(views: [buttonRow, exploreRow, scroll, askRow])
         column.orientation = .vertical
         column.alignment = .leading
         column.spacing = 8
         buttonRow.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        exploreRow.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
         scroll.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        askRow.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
         detailView = column
         pinToContainer(column)
+    }
+
+    private func renderExplanation(_ response: FMExplainResponse) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        let name = (response.file_path as NSString).lastPathComponent
+        out.append(attr("WHY IS THIS HERE?\n", Neon.purple, size: 11, bold: true))
+        out.append(attr("\(name)\n", Neon.text, size: 22, bold: true))
+        out.append(attr("\(response.file_path)\n\n", Neon.dim, size: 11))
+        out.append(attr(response.explanation + "\n\n", Neon.text, size: 14))
+
+        func field(_ label: String, _ value: String?) {
+            guard let value = value, !value.isEmpty else { return }
+            out.append(attr(label.uppercased() + "  ", Neon.cyan, size: 10, bold: true))
+            out.append(attr(value + "\n", Neon.text, size: 12))
+        }
+        field("Project", response.project)
+        field("Day", response.day)
+        field("First seen", response.first_seen)
+        field("Last seen", response.last_seen)
+        field("Applications", response.apps.map(\.name).joined(separator: ", "))
+        field("Topics", response.topics.joined(separator: ", "))
+        field("People", response.people.joined(separator: ", "))
+
+        out.append(attr("\nEVIDENCE\n", Neon.purple, size: 11, bold: true))
+        if response.evidence.isEmpty {
+            out.append(attr("No captured evidence yet. The file remains an ordinary Mac file.\n", Neon.dim))
+        }
+        for evidence in response.evidence {
+            out.append(attr("●  \(evidence.label)\n", Neon.green, size: 12, bold: true))
+            out.append(attr("    \(evidence.detail)\n", Neon.text, size: 11))
+            let confidence = String(format: "%.0f%%", min(100, evidence.confidence * 20))
+            out.append(attr("    \(evidence.source) · \(confidence) confidence", Neon.dim, size: 10))
+            if let date = evidence.date { out.append(attr(" · \(date)", Neon.dim, size: 10)) }
+            out.append(attr("\n\n", Neon.text))
+        }
+
+        if !response.related.isEmpty {
+            out.append(attr("RELATED FILES\n", Neon.purple, size: 11, bold: true))
+            for item in response.related {
+                let line = NSMutableAttributedString(attributedString:
+                    attr("↗  \(item.label)", Neon.cyan, size: 12, bold: true))
+                if let range = line.string.range(of: item.label) {
+                    line.addAttribute(.link, value: URL(fileURLWithPath: item.path),
+                                      range: NSRange(range, in: line.string))
+                }
+                out.append(line)
+                out.append(attr("  ·  \(item.relation)\n", Neon.dim, size: 10))
+                out.append(attr("    \(item.path)\n", Neon.dim, size: 10))
+            }
+            out.append(attr("\n", Neon.text))
+        }
+        out.append(attr(
+            "The evidence graph augments this file; it never changes where the original lives. " +
+            "Ask a follow-up below to investigate its contents or project context.",
+            Neon.dim, size: 11
+        ))
+        return out
     }
 
     private func renderDetail(_ response: FMViewResponse) -> NSAttributedString {
@@ -1978,6 +4747,44 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
                                        height: img.size.height * ratio)
             out.append(NSAttributedString(attachment: attachment))
             out.append(attr("\n\n", Neon.text))
+        }
+
+        if let preview = response.preview {
+            if preview.kind == "markdown", let text = preview.text, !text.isEmpty {
+                out.append(attr("DOCUMENT PREVIEW\n", Neon.purple, size: 11, bold: true))
+                out.append(researchMarkdown(text))
+                if preview.truncated {
+                    out.append(attr("\nPreview capped for speed — Open shows the complete document.\n", Neon.orange, size: 10))
+                }
+                out.append(attr("\n", Neon.text))
+            } else if preview.kind == "source", let text = preview.text, !text.isEmpty {
+                out.append(attr("SOURCE PREVIEW\n", Neon.purple, size: 11, bold: true))
+                out.append(renderSourcePreview(text))
+                if preview.truncated {
+                    out.append(attr("\nPreview capped for speed — Open shows the complete source file.\n", Neon.orange, size: 10))
+                }
+                out.append(attr("\n", Neon.text))
+            } else if preview.kind == "directory" {
+                out.append(attr("FOLDER CONTENTS  ·  \(preview.children.count) shown\n", Neon.purple, size: 11, bold: true))
+                for child in preview.children {
+                    let icon = child.is_directory ? "📁" : "📄"
+                    let line = NSMutableAttributedString(attributedString: attr(
+                        "\(icon)  \(child.name)\n", child.is_directory ? Neon.cyan : Neon.text,
+                        size: 11
+                    ))
+                    if let range = line.string.range(of: child.name) {
+                        line.addAttribute(.link, value: URL(fileURLWithPath: child.file_path),
+                                          range: NSRange(range, in: line.string))
+                    }
+                    out.append(line)
+                }
+                if preview.truncated {
+                    out.append(attr("…more items are available in Finder.\n", Neon.dim, size: 10))
+                }
+                out.append(attr("\n", Neon.text))
+            } else if preview.kind == "binary" {
+                out.append(attr("Binary file · use Open or Reveal in Finder for its native preview.\n\n", Neon.dim, size: 11))
+            }
         }
 
         if let latest = response.entries.first {
@@ -2024,7 +4831,89 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         return out
     }
 
+    private func renderSourcePreview(_ raw: String) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        let lines = raw.components(separatedBy: .newlines)
+        for (index, sourceLine) in lines.prefix(1200).enumerated() {
+            let number = String(format: "%4d  ", index + 1)
+            out.append(attr(number, Neon.dim.withAlphaComponent(0.65), size: 10, mono: true))
+            let trimmed = sourceLine.trimmingCharacters(in: .whitespaces)
+            let color: NSColor
+            if ["//", "#", "/*", "*"].contains(where: { trimmed.hasPrefix($0) }) {
+                color = Neon.green.withAlphaComponent(0.8)
+            } else if ["import ", "from ", "class ", "struct ", "enum ", "func ", "def ", "extension "].contains(where: {
+                trimmed.hasPrefix($0)
+            }) {
+                color = Neon.purple
+            } else {
+                color = Neon.text
+            }
+            out.append(attr(sourceLine + "\n", color, size: 10, mono: true))
+        }
+        return out
+    }
+
     @objc private func detailBack() { detailPath = nil; showMode(detailReturnMode) }
+    @objc private func detailExplain() {
+        guard let path = detailPath else { return }
+        showWhy(path: path)
+    }
+    @objc private func detailQuickLook() {
+        guard let path = detailPath else { return }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/qlmanage")
+        process.arguments = ["-p", path]
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        try? process.run()
+    }
+    @objc private func detailOpenProject() {
+        guard let explanation = latestExplanation else {
+            detailExplain(); return
+        }
+        if let path = explanation.project_path {
+            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+        } else if let project = explanation.project {
+            searchField.stringValue = project
+            showMode(.files)
+            runSearch()
+        } else {
+            setStatus("no evidence-backed project assigned", busy: false)
+        }
+    }
+    @objc private func detailShowDay() {
+        guard let day = latestExplanation?.day else {
+            setStatus("run Why Is This Here to find its day", busy: false); return
+        }
+        detailPath = nil
+        openDay(day)
+    }
+    @objc private func detailRelatedFiles() {
+        guard let explanation = latestExplanation else {
+            detailExplain(); return
+        }
+        let query = explanation.project ?? explanation.topics.first
+        guard let query = query, !query.isEmpty else {
+            setStatus("no evidence-backed related files yet", busy: false); return
+        }
+        detailPath = nil
+        searchField.stringValue = query
+        showMode(.files)
+        runSearch()
+    }
+    @objc private func detailResearch() {
+        detailComposer.stringValue = "Explain this file, its role, and how it connects to the project."
+        view.window?.makeFirstResponder(detailComposer)
+    }
+    @objc private func detailQuestionSubmitted() {
+        guard let path = detailPath else { return }
+        let question = detailComposer.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !question.isEmpty else { return }
+        detailComposer.stringValue = ""
+        detailPath = nil
+        showMode(.files)
+        runResearch(question, path: path)
+    }
     @objc private func detailOpen() {
         guard let path = detailPath else { return }
         NSWorkspace.shared.open(URL(fileURLWithPath: path))
@@ -2042,7 +4931,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         daysListStack.orientation = .vertical
         daysListStack.alignment = .leading
         daysListStack.spacing = 8
-        daysListStack.edgeInsets = NSEdgeInsets(top: 30, left: 14, bottom: 10, right: 12)
+        daysListStack.edgeInsets = NSEdgeInsets(top: 22, left: 14, bottom: 14, right: 12)
         daysListStack.translatesAutoresizingMaskIntoConstraints = false
         let listScroll = NSScrollView()
         listScroll.hasVerticalScroller = true
@@ -2053,7 +4942,8 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
 
         let column = NSView()
         column.wantsLayer = true
-        column.layer?.backgroundColor = Neon.bg.blended(withFraction: 0.35, of: .black)?.cgColor
+        column.layer?.backgroundColor = Neon.header.cgColor
+        column.layer?.borderWidth = 0
         column.translatesAutoresizingMaskIntoConstraints = false
         column.addSubview(listScroll)
         NSLayoutConstraint.activate([
@@ -2062,7 +4952,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
             listScroll.leadingAnchor.constraint(equalTo: column.leadingAnchor),
             listScroll.trailingAnchor.constraint(equalTo: column.trailingAnchor),
         ])
-        calendarWidth = column.widthAnchor.constraint(equalToConstant: 260)
+        calendarWidth = column.widthAnchor.constraint(equalToConstant: 272)
         calendarWidth.isActive = true
         column.clipsToBounds = true
         calendarSidebar = column
@@ -2074,43 +4964,687 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         calendarVisible.toggle()
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.22
-            calendarWidth.animator().constant = calendarVisible ? 260 : 0
+            calendarWidth.animator().constant = calendarVisible ? 272 : 0
         }
         calendarToggle.contentTintColor = calendarVisible ? Neon.cyan : Neon.dim
     }
 
     private func buildDaysView() {
-        // Logs content is now just the journal reader (the calendar lives in
-        // the sticky sidebar). 'Write today' button on top.
-        let readerScroll = NSTextView.scrollableTextView()
-        journalText = readerScroll.documentView as! NSTextView
-        journalText.isEditable = false
-        journalText.textContainerInset = NSSize(width: 16, height: 16)
-        journalText.backgroundColor = Neon.panel
-        journalText.textColor = Neon.text
-        let readerCard = NSView()
-        readerScroll.translatesAutoresizingMaskIntoConstraints = false
-        readerCard.addSubview(readerScroll)
-        NSLayoutConstraint.activate([
-            readerScroll.topAnchor.constraint(equalTo: readerCard.topAnchor),
-            readerScroll.bottomAnchor.constraint(equalTo: readerCard.bottomAnchor),
-            readerScroll.leadingAnchor.constraint(equalTo: readerCard.leadingAnchor),
-            readerScroll.trailingAnchor.constraint(equalTo: readerCard.trailingAnchor),
-        ])
-
         writeTodayButton.title = "Write today's journal now"
         writeTodayButton.bezelStyle = .rounded
         writeTodayButton.contentTintColor = Neon.cyan
         writeTodayButton.target = self
         writeTodayButton.action = #selector(writeTodayJournal)
 
-        let column = NSStackView(views: [writeTodayButton, readerCard])
-        column.orientation = .vertical
-        column.alignment = .leading
-        column.spacing = 8
-        readerCard.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
-        daysView = column
-        pinToContainer(column)
+        dayContentStack.orientation = .vertical
+        dayContentStack.alignment = .leading
+        dayContentStack.spacing = 18
+        dayContentStack.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 18, right: 10)
+        dayContentStack.translatesAutoresizingMaskIntoConstraints = false
+
+        dayContentScroll.hasVerticalScroller = true
+        dayContentScroll.autohidesScrollers = true
+        dayContentScroll.drawsBackground = false
+        dayContentScroll.documentView = dayContentStack
+        dayContentStack.widthAnchor.constraint(equalTo: dayContentScroll.widthAnchor).isActive = true
+        daysView = dayContentScroll
+        pinToContainer(dayContentScroll)
+    }
+
+    private func longDate(_ iso: String) -> String {
+        let source = DateFormatter(); source.dateFormat = "yyyy-MM-dd"
+        let output = DateFormatter(); output.dateFormat = "MMMM d, yyyy"
+        guard let date = source.date(from: iso) else { return iso }
+        return output.string(from: date)
+    }
+
+    private func dayActionButton(_ title: String, symbol: String,
+                                 action: Selector) -> NSButton {
+        let button = NSButton(title: title, target: self, action: action)
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        button.imagePosition = .imageLeading
+        button.isBordered = false
+        button.font = .systemFont(ofSize: 12, weight: .medium)
+        button.contentTintColor = Neon.text
+        button.wantsLayer = true
+        button.layer?.backgroundColor = NSColor.clear.cgColor
+        button.layer?.borderColor = Neon.border.cgColor
+        button.layer?.borderWidth = 1
+        button.layer?.cornerRadius = 8
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        button.widthAnchor.constraint(greaterThanOrEqualToConstant: title.isEmpty ? 40 : 88).isActive = true
+        return button
+    }
+
+    private func dayMetricCard(value: String, caption: String, color: NSColor,
+                               tooltip: String? = nil) -> NSView {
+        let number = NSTextField(labelWithString: value)
+        number.font = .systemFont(ofSize: 20, weight: .semibold)
+        number.textColor = color
+        let label = NSTextField(labelWithString: caption)
+        label.font = .systemFont(ofSize: 11, weight: .medium)
+        label.textColor = Neon.dim
+        let stack = NSStackView(views: [number, label])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 4
+        stack.edgeInsets = NSEdgeInsets(top: 13, left: 16, bottom: 12, right: 12)
+        Neon.unframed(stack)
+        stack.toolTip = tooltip
+        stack.heightAnchor.constraint(equalToConstant: 72).isActive = true
+        return stack
+    }
+
+    private func journalNarrative(_ raw: String, entries: [FMEntry], iso: String) -> String {
+        var theme = ""
+        var mission = ""
+        var learned: [String] = []
+        var inLearned = false
+        for line in raw.components(separatedBy: "\n") {
+            let clean = line.trimmingCharacters(in: .whitespaces)
+            if clean.hasPrefix("**Theme:**") {
+                theme = clean.replacingOccurrences(of: "**Theme:**", with: "")
+                    .trimmingCharacters(in: .whitespaces)
+            } else if clean.hasPrefix("**Mission:**") {
+                mission = clean.replacingOccurrences(of: "**Mission:**", with: "")
+                    .trimmingCharacters(in: .whitespaces)
+            } else if clean.hasPrefix("## ") {
+                inLearned = clean.contains("LEARNED")
+            } else if inLearned && clean.hasPrefix("- ") {
+                learned.append(String(clean.dropFirst(2)))
+            }
+        }
+
+        if raw.isEmpty {
+            if entries.isEmpty {
+                return "No activity has been captured for this day yet. List will build the journal as files, notes, and conversations arrive."
+            }
+            let subjects = entries.prefix(3).compactMap { $0.summary }.joined(separator: " ")
+            return "List captured \(entries.count) item\(entries.count == 1 ? "" : "s") on \(longDate(iso)). " + subjects
+        }
+
+        var paragraphs: [String] = []
+        if !theme.isEmpty {
+            paragraphs.append("The day centered on \(theme.lowercased()). " +
+                              (mission.isEmpty ? "" : mission))
+        } else if !mission.isEmpty {
+            paragraphs.append(mission)
+        }
+        if !learned.isEmpty {
+            paragraphs.append("What stood out: " + learned.prefix(3).joined(separator: "; ") + ".")
+        }
+        return paragraphs.isEmpty ? extractSummary(raw) : paragraphs.joined(separator: "\n\n")
+    }
+
+    private func topicNames(from entries: [FMEntry]) -> [String] {
+        var counts: [String: Int] = [:]
+        for entry in entries {
+            for raw in (entry.tags ?? "").split(separator: ",") {
+                let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty, name.lowercased() != "journal" else { continue }
+                counts[name, default: 0] += 1
+            }
+        }
+        return counts.sorted { lhs, rhs in
+            lhs.value == rhs.value ? lhs.key < rhs.key : lhs.value > rhs.value
+        }.prefix(5).map { $0.key }
+    }
+
+    private func pill(_ text: String, color: NSColor, filled: Bool = false) -> NSView {
+        let dot = NSTextField(labelWithString: "●")
+        dot.font = .systemFont(ofSize: 8)
+        dot.textColor = filled ? .white : color
+        let label = NSTextField(labelWithString: text)
+        label.font = .systemFont(ofSize: 10, weight: .medium)
+        label.textColor = filled ? .white : Neon.text
+        let row = NSStackView(views: [dot, label])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 5
+        row.edgeInsets = NSEdgeInsets(top: 5, left: 8, bottom: 5, right: 8)
+        row.wantsLayer = true
+        row.layer?.cornerRadius = 11
+        row.layer?.backgroundColor = filled ? color.cgColor : NSColor.clear.cgColor
+        row.layer?.borderWidth = filled ? 0 : 1
+        row.layer?.borderColor = color.withAlphaComponent(0.32).cgColor
+        row.setContentHuggingPriority(.required, for: .horizontal)
+        row.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return row
+    }
+
+    private func dayCaptureCard(_ entry: FMEntry, color: NSColor) -> NSView {
+        let thumb = NSImageView()
+        thumb.imageScaling = .scaleProportionallyUpOrDown
+        thumb.wantsLayer = true
+        thumb.layer?.cornerRadius = 7
+        thumb.layer?.masksToBounds = true
+        thumb.layer?.backgroundColor = Neon.elevated.cgColor
+        thumb.translatesAutoresizingMaskIntoConstraints = false
+        thumb.heightAnchor.constraint(equalToConstant: 168).isActive = true
+        let path = entry.file_path
+        let displayPath = entry.thumbnail_path ?? path
+        if FileManager.default.fileExists(atPath: displayPath),
+           let image = NSImage(contentsOfFile: displayPath) {
+            thumb.image = image
+        } else {
+            thumb.image = NSWorkspace.shared.icon(forFile: path)
+        }
+
+        let ext = (path as NSString).pathExtension.lowercased()
+        let tags = (entry.tags ?? "").lowercased()
+        let kind = tags.contains("conversation") ? "Conversation" : (
+            tags.contains("note") ? "Note" : (
+                ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp", "avif"]
+                    .contains(ext) ? "Screenshot" : (ext == "md" ? "Note" : "File")
+            )
+        )
+        if kind == "Conversation" {
+            thumb.image = NSImage(systemSymbolName: "bubble.left.and.bubble.right.fill",
+                                  accessibilityDescription: kind)
+            thumb.contentTintColor = Neon.green
+        } else if kind == "Note" && thumb.image == nil {
+            thumb.image = NSImage(systemSymbolName: "note.text", accessibilityDescription: kind)
+            thumb.contentTintColor = Neon.orange
+        }
+        let overflow = NSTextField(labelWithString: "•••")
+        overflow.font = .systemFont(ofSize: 10, weight: .bold)
+        overflow.textColor = Neon.dim
+        let cardHeader = NSStackView(views: [pill(kind, color: color, filled: true), NSView(), overflow])
+        cardHeader.orientation = .horizontal
+        cardHeader.alignment = .centerY
+        let name = NSTextField(labelWithString: (path as NSString).lastPathComponent)
+        name.font = .systemFont(ofSize: 13, weight: .semibold)
+        name.textColor = Neon.text
+        name.lineBreakMode = .byTruncatingMiddle
+        var time = "—"
+        if let saved = entry.saved_at, saved.count >= 16 {
+            time = String(saved.dropFirst(11).prefix(5))
+        }
+        let when = NSTextField(labelWithString: time)
+        when.font = .systemFont(ofSize: 11)
+        when.textColor = Neon.dim
+        let why = NSTextField(wrappingLabelWithString: "why: " + (entry.why ?? entry.summary ?? "Captured for memory"))
+        why.font = .systemFont(ofSize: 11)
+        why.textColor = Neon.dim
+        why.maximumNumberOfLines = 3
+        let tagName = entry.linked_to?.isEmpty == false ? entry.linked_to! : kind
+        let tagRow = NSStackView(views: [pill(tagName, color: color), NSView()])
+        tagRow.orientation = .horizontal
+        tagRow.alignment = .centerY
+        let stack = NSStackView(views: [cardHeader, thumb, when, name, why, tagRow])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 11, left: 11, bottom: 12, right: 11)
+        stack.heightAnchor.constraint(greaterThanOrEqualToConstant: 330).isActive = true
+        cardHeader.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -22).isActive = true
+        thumb.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -20).isActive = true
+        name.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -20).isActive = true
+        why.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -20).isActive = true
+        tagRow.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -20).isActive = true
+        Neon.capturedCard(stack, radius: 10)
+        stack.identifier = NSUserInterfaceItemIdentifier(path)
+        stack.addGestureRecognizer(NSClickGestureRecognizer(target: self,
+                                                             action: #selector(captureCardClicked(_:))))
+        return stack
+    }
+
+    private func timelineEvent(_ entry: FMEntry, color: NSColor) -> NSView {
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: "camera.fill", accessibilityDescription: nil)
+        icon.contentTintColor = .white
+        icon.wantsLayer = true
+        icon.layer?.backgroundColor = color.cgColor
+        icon.layer?.cornerRadius = 18
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 36).isActive = true
+
+        var time = "—"
+        if let saved = entry.saved_at, saved.count >= 16 {
+            time = String(saved.dropFirst(11).prefix(5))
+        }
+        let when = NSTextField(labelWithString: time)
+        when.font = .systemFont(ofSize: 10)
+        when.textColor = Neon.dim
+        let name = NSTextField(labelWithString: (entry.file_path as NSString).lastPathComponent)
+        name.font = .systemFont(ofSize: 11, weight: .semibold)
+        name.textColor = Neon.text
+        name.lineBreakMode = .byTruncatingTail
+        let text = NSStackView(views: [when, name])
+        text.orientation = .vertical
+        text.alignment = .leading
+        text.spacing = 2
+        let row = NSStackView(views: [icon, text])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 9
+        row.widthAnchor.constraint(greaterThanOrEqualToConstant: 150).isActive = true
+        return row
+    }
+
+    private func activityTimelineEvent(_ event: FMActivityTimelineEvent,
+                                       color: NSColor) -> NSView {
+        let symbols: [String: String] = [
+            "app_activated": "macwindow", "input": "cursorarrow.click",
+            "command_start": "terminal", "command_end": "checkmark.circle",
+            "file_changed": "doc.badge.ellipsis", "volume_mounted": "externaldrive.badge.plus",
+            "volume_unmounted": "externaldrive.badge.minus", "system_sleep": "moon.fill",
+            "system_wake": "sun.max.fill", "session_inactive": "lock.fill",
+            "session_active": "lock.open.fill", "screen_capture": "camera.fill",
+            "collector_started": "record.circle",
+            "session_start": "play.circle.fill", "session_end": "stop.circle.fill",
+        ]
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: symbols[event.type] ?? "circle.fill",
+                             accessibilityDescription: event.label)
+        icon.contentTintColor = .white
+        icon.wantsLayer = true
+        icon.layer?.backgroundColor = color.cgColor
+        icon.layer?.cornerRadius = 18
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 36).isActive = true
+
+        let time = event.occurred_at.count >= 16
+            ? String(event.occurred_at.dropFirst(11).prefix(5)) : "—"
+        let when = NSTextField(labelWithString: time + (event.inferred ? " · inferred" : ""))
+        when.font = .systemFont(ofSize: 10)
+        when.textColor = event.inferred ? Neon.orange : Neon.dim
+        let label = NSTextField(labelWithString: event.label)
+        label.font = .systemFont(ofSize: 11, weight: .semibold)
+        label.textColor = Neon.text
+        label.lineBreakMode = .byTruncatingTail
+        let detail = NSTextField(labelWithString: event.detail)
+        detail.font = .systemFont(ofSize: 9)
+        detail.textColor = Neon.dim
+        detail.lineBreakMode = .byTruncatingMiddle
+        let text = NSStackView(views: [when, label, detail])
+        text.orientation = .vertical
+        text.alignment = .leading
+        text.spacing = 1
+        let row = NSStackView(views: [icon, text])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 9
+        row.widthAnchor.constraint(greaterThanOrEqualToConstant: 150).isActive = true
+        if let path = event.path, FileManager.default.fileExists(atPath: path) {
+            row.identifier = NSUserInterfaceItemIdentifier(path)
+            row.addGestureRecognizer(NSClickGestureRecognizer(
+                target: self, action: #selector(captureCardClicked(_:))
+            ))
+        }
+        return row
+    }
+
+    private func rebuildDayContent(iso: String, raw: String, digest: FMDayDigest?,
+                                   preserveScroll: Bool = false) {
+        currentDayDigest = digest
+        let previousScroll = dayContentScroll.contentView.bounds.origin
+        dayContentStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let entries = digest?.entries ?? []
+
+        let title = NSTextField(labelWithString: "Journal — \(longDate(iso))")
+        title.font = .systemFont(ofSize: 24, weight: .bold)
+        title.textColor = Neon.text
+        let export = dayActionButton("Export", symbol: "square.and.arrow.down",
+                                     action: #selector(exportSelectedDay))
+        let share = dayActionButton("Share", symbol: "square.and.arrow.up",
+                                    action: #selector(shareSelectedDay))
+        let inspector = dayActionButton("", symbol: "info.circle",
+                                        action: #selector(showActivityInspector))
+        inspector.toolTip = "Activity & Privacy Inspector"
+        let more = dayActionButton("", symbol: "ellipsis", action: #selector(showDayMenu(_:)))
+        let titleRow = NSStackView(views: [title, NSView(), inspector, export, share, more])
+        titleRow.orientation = .horizontal
+        titleRow.alignment = .centerY
+        titleRow.spacing = 10
+        dayContentStack.addArrangedSubview(titleRow)
+        titleRow.widthAnchor.constraint(equalTo: dayContentStack.widthAnchor, constant: -10).isActive = true
+
+        let visualEntries = entries.filter {
+            !$0.file_path.contains("/.file_memory/journal/")
+        }
+        let engagedTime = digest?.engaged_time ?? digest?.active_time ?? "—"
+        let observedTime = digest?.observed_time
+            ?? digest?.observed_seconds.map(compactDuration) ?? "—"
+        let cards = NSStackView(views: [
+            dayMetricCard(value: "\(digest?.items_captured ?? visualEntries.count)", caption: "Items Captured", color: Neon.cyan),
+            dayMetricCard(value: engagedTime, caption: "Engaged", color: Neon.purple),
+            dayMetricCard(value: observedTime, caption: "Observed", color: Neon.green,
+                          tooltip: "Time backed by direct local activity evidence"),
+            dayMetricCard(value: "\(digest?.projects_changed ?? 0)",
+                          caption: "Projects Changed", color: Neon.orange),
+            dayMetricCard(value: "\(digest?.conversations ?? 0)",
+                          caption: "Conversations", color: Neon.red),
+        ])
+        cards.orientation = .horizontal
+        cards.distribution = .fillEqually
+        cards.spacing = 12
+        dayContentStack.addArrangedSubview(cards)
+        cards.widthAnchor.constraint(equalTo: dayContentStack.widthAnchor, constant: -10).isActive = true
+
+        let summaryTitle = NSTextField(labelWithString: "✦  DAY SUMMARY")
+        summaryTitle.font = .systemFont(ofSize: 11, weight: .semibold)
+        summaryTitle.textColor = NSColor(srgbRed: 0.52, green: 0.72, blue: 1.0, alpha: 1)
+        var refreshed = ""
+        if let generated = digest?.generated_at, generated.count >= 16 {
+            refreshed = String(generated.dropFirst(11).prefix(5))
+        }
+        let liveText = iso == loadedToday
+            ? "● LIVE" + (refreshed.isEmpty ? "" : " · \(refreshed)") : "DAILY RECORD"
+        let live = NSTextField(labelWithString: liveText)
+        live.font = .systemFont(ofSize: 9, weight: .semibold)
+        live.textColor = iso == loadedToday ? Neon.green : Neon.dim
+        let summaryHeader = NSStackView(views: [summaryTitle, NSView(), live])
+        summaryHeader.orientation = .horizontal
+        summaryHeader.alignment = .centerY
+        let narrativeText = digest?.narrative.isEmpty == false
+            ? digest!.narrative : journalNarrative(raw, entries: visualEntries, iso: iso)
+        let narrative = NSTextField(wrappingLabelWithString: narrativeText)
+        narrative.font = .systemFont(ofSize: 13)
+        narrative.textColor = Neon.text
+        narrative.maximumNumberOfLines = 0
+        let prose = NSStackView(views: [summaryHeader, narrative])
+        prose.orientation = .vertical
+        prose.alignment = .leading
+        prose.spacing = 12
+        summaryHeader.widthAnchor.constraint(equalTo: prose.widthAnchor).isActive = true
+
+        let topicTitle = NSTextField(labelWithString: "TOP TOPICS")
+        topicTitle.font = .systemFont(ofSize: 10, weight: .semibold)
+        topicTitle.textColor = Neon.dim
+        let topics = NSStackView(views: [topicTitle])
+        topics.orientation = .vertical
+        topics.alignment = .leading
+        topics.spacing = 7
+        let colors = [Neon.cyan, Neon.purple, Neon.orange, Neon.green, Neon.red]
+        let dayTopics = digest?.top_topics.isEmpty == false
+            ? digest!.top_topics : topicNames(from: visualEntries)
+        for (index, topic) in dayTopics.enumerated() {
+            topics.addArrangedSubview(pill(topic, color: colors[index % colors.count]))
+        }
+        topics.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
+        Neon.unframed(topics)
+        let summaryRow = NSStackView(views: [prose, topics])
+        summaryRow.orientation = .horizontal
+        summaryRow.alignment = .top
+        summaryRow.spacing = 22
+        summaryRow.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 18)
+        prose.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        topics.widthAnchor.constraint(equalToConstant: 190).isActive = true
+        Neon.unframed(summaryRow)
+        dayContentStack.addArrangedSubview(summaryRow)
+        summaryRow.widthAnchor.constraint(equalTo: dayContentStack.widthAnchor, constant: -10).isActive = true
+
+        let capturedTitle = NSTextField(labelWithString: "CAPTURED ITEMS (\(visualEntries.count))")
+        capturedTitle.font = .systemFont(ofSize: 11, weight: .semibold)
+        capturedTitle.textColor = NSColor(srgbRed: 0.55, green: 0.75, blue: 1.0, alpha: 1)
+        let viewAll = NSButton(title: "View All", target: self,
+                               action: #selector(viewAllDayCaptures))
+        viewAll.isBordered = false
+        viewAll.font = .systemFont(ofSize: 11, weight: .medium)
+        viewAll.contentTintColor = Neon.text
+        viewAll.wantsLayer = true
+        viewAll.layer?.backgroundColor = NSColor.clear.cgColor
+        viewAll.layer?.borderColor = Neon.border.cgColor
+        viewAll.layer?.borderWidth = 1
+        viewAll.layer?.cornerRadius = 8
+        viewAll.translatesAutoresizingMaskIntoConstraints = false
+        viewAll.widthAnchor.constraint(equalToConstant: 72).isActive = true
+        viewAll.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        let capturedHeader = NSStackView(views: [capturedTitle, NSView(), viewAll])
+        capturedHeader.orientation = .horizontal
+        capturedHeader.alignment = .centerY
+        dayContentStack.addArrangedSubview(capturedHeader)
+        capturedHeader.widthAnchor.constraint(equalTo: dayContentStack.widthAnchor,
+                                               constant: -10).isActive = true
+
+        if visualEntries.isEmpty {
+            let empty = NSTextField(wrappingLabelWithString:
+                "Nothing has been captured for this day yet. Add a note or capture a screenshot to begin the journal.")
+            empty.textColor = Neon.dim
+            empty.font = .systemFont(ofSize: 12)
+            dayContentStack.addArrangedSubview(empty)
+        } else {
+            let captures = NSStackView()
+            captures.orientation = .horizontal
+            captures.alignment = .top
+            captures.distribution = .fillEqually
+            captures.spacing = 12
+            for (index, entry) in visualEntries.prefix(4).enumerated() {
+                captures.addArrangedSubview(dayCaptureCard(entry, color: colors[index % colors.count]))
+            }
+            dayContentStack.addArrangedSubview(captures)
+            captures.widthAnchor.constraint(equalTo: dayContentStack.widthAnchor, constant: -10).isActive = true
+        }
+
+        let timelineTitle = NSTextField(labelWithString: "◉  ACTIVITY TIMELINE")
+        timelineTitle.font = .systemFont(ofSize: 11, weight: .semibold)
+        timelineTitle.textColor = NSColor(srgbRed: 0.55, green: 0.75, blue: 1.0, alpha: 1)
+        dayContentStack.addArrangedSubview(timelineTitle)
+        let timeline = NSStackView()
+        timeline.orientation = .horizontal
+        timeline.alignment = .centerY
+        timeline.distribution = .fillEqually
+        timeline.spacing = 12
+        timeline.edgeInsets = NSEdgeInsets(top: 13, left: 16, bottom: 13, right: 16)
+        if let events = digest?.activity_timeline, !events.isEmpty {
+            for (index, event) in events.prefix(5).enumerated() {
+                timeline.addArrangedSubview(activityTimelineEvent(
+                    event, color: colors[index % colors.count]
+                ))
+            }
+        } else {
+            for (index, entry) in entries.prefix(5).reversed().enumerated() {
+                timeline.addArrangedSubview(timelineEvent(entry, color: colors[index % colors.count]))
+            }
+        }
+        Neon.unframed(timeline)
+        dayContentStack.addArrangedSubview(timeline)
+        timeline.widthAnchor.constraint(equalTo: dayContentStack.widthAnchor, constant: -10).isActive = true
+
+        if iso == loadedToday && raw.isEmpty {
+            dayContentStack.addArrangedSubview(writeTodayButton)
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.dayContentScroll.contentView.scroll(to: preserveScroll ? previousScroll : .zero)
+            self.dayContentScroll.reflectScrolledClipView(self.dayContentScroll.contentView)
+        }
+    }
+
+    private func loadDayContent(_ iso: String, preserveScroll: Bool = false) {
+        selectedDayISO = iso
+        let raw: String
+        if let base = baseDir {
+            raw = (try? String(contentsOf: base.appendingPathComponent("journal/\(iso).md"),
+                               encoding: .utf8)) ?? ""
+        } else {
+            raw = ""
+        }
+        setStatus("loading \(longDate(iso))…", busy: true)
+        Backend.decode(["day-summary", "--date", iso, "--json"],
+                       FMDayDigest.self) { [weak self] digest, error in
+            guard let self = self, self.selectedDayISO == iso else { return }
+            self.rebuildDayContent(iso: iso, raw: raw, digest: digest,
+                                   preserveScroll: preserveScroll)
+            self.lastDayRefresh = Date()
+            self.setStatus(error == nil ? "Live scribe · refreshed \(longDate(iso))" : "Journal loaded with limited metadata",
+                           busy: false)
+            // The native journal remains the presentation and compatibility
+            // source. Portable Core contributes only its read-only evidence
+            // receipt and filtered timeline; a missing Core never breaks Days.
+            guard let digest = digest else { return }
+            self.listCore.daySummary(date: iso) { [weak self] result in
+                guard let self = self, self.selectedDayISO == iso,
+                      case let .success(core) = result,
+                      core.receipt.sourceRecordsModified == 0 else { return }
+                let merged = self.mergingNativeDay(digest, with: core)
+                self.rebuildDayContent(iso: iso, raw: raw, digest: merged,
+                                       preserveScroll: true)
+                self.lastDayRefresh = Date()
+                self.setStatus("Live scribe · Core evidence verified · 0 source writes",
+                               busy: false)
+            }
+        }
+    }
+
+    private func mergingNativeDay(_ native: FMDayDigest,
+                                  with core: ListCoreDaySummary) -> FMDayDigest {
+        let receipt = core.receipt
+        let timeline = core.activityTimeline.enumerated().map { index, event in
+            FMActivityTimelineEvent(
+                id: Int(event.id.split(separator: "-").last ?? "") ?? index,
+                type: event.eventType,
+                occurred_at: event.occurredAt,
+                label: event.label,
+                detail: event.detail,
+                app: event.app,
+                path: event.location,
+                project: event.project,
+                inferred: event.inferred
+            )
+        }
+        let engagedTime = compactDuration(receipt.engagedSeconds)
+        let focusedTime = compactDuration(receipt.focusedSeconds)
+        let runtimeTime = compactDuration(receipt.runtimeSeconds)
+        let sessionTime = compactDuration(receipt.sessionSeconds)
+        let observedTime = compactDuration(receipt.observedSeconds)
+        let unknownTime = compactDuration(receipt.unknownSeconds)
+        return FMDayDigest(
+            date: native.date,
+            generated_at: core.generatedAt,
+            narrative: native.narrative,
+            items_captured: native.items_captured,
+            screenshots: native.screenshots,
+            conversations: native.conversations,
+            notes: native.notes,
+            active_seconds: receipt.engagedSeconds,
+            active_time: engagedTime,
+            focus_level: receipt.collectorStatus == "healthy" ? "Live" : native.focus_level,
+            engaged_seconds: receipt.engagedSeconds,
+            engaged_time: engagedTime,
+            focused_seconds: receipt.focusedSeconds,
+            focused_time: focusedTime,
+            runtime_seconds: receipt.runtimeSeconds,
+            runtime_time: runtimeTime,
+            session_seconds: receipt.sessionSeconds,
+            session_time: sessionTime,
+            observed_seconds: receipt.observedSeconds,
+            observed_time: observedTime,
+            unknown_seconds: receipt.unknownSeconds,
+            unknown_time: unknownTime,
+            coverage_percent: receipt.coveragePercent,
+            tracking_since: receipt.trackingSince,
+            last_observed_at: receipt.lastObservedAt,
+            collector_status: receipt.collectorStatus,
+            collector_message: receipt.collectorMessage,
+            permissions: receipt.permissions,
+            missing_permissions: receipt.missingPermissions,
+            watch_roots: receipt.watchRoots,
+            unavailable_roots: receipt.unavailableRoots,
+            activity_event_count: receipt.eventsExamined,
+            // "Observed" and "changed" are different claims. Keep the
+            // native Git-backed change count until Core publishes an exact
+            // projects-changed field with provenance.
+            projects_changed: native.projects_changed,
+            activity_timeline: timeline.isEmpty ? native.activity_timeline : timeline,
+            work_session_seconds: native.work_session_seconds,
+            work_session_time: native.work_session_time,
+            work_session_started_at: native.work_session_started_at,
+            top_topics: native.top_topics.isEmpty ? core.topTopics : native.top_topics,
+            commits: native.commits,
+            working_changes: native.working_changes,
+            entries: native.entries
+        )
+    }
+
+    @objc private func viewAllDayCaptures() {
+        searchField.stringValue = ""
+        if selectedDayISO == loadedToday {
+            activeScope = "Today"
+            refreshScopeChips()
+        }
+        showMode(.files)
+        runSearch()
+    }
+
+    @objc private func showActivityInspector() {
+        guard let digest = currentDayDigest else {
+            setStatus("activity evidence is still loading", busy: false)
+            return
+        }
+        let coverage = digest.coverage_percent.map { String(format: "%.0f%%", $0) } ?? "—"
+        let observed = digest.observed_time
+            ?? digest.observed_seconds.map(compactDuration) ?? "—"
+        let unknown = digest.unknown_time ?? "0m"
+        let trackingSince = digest.tracking_since ?? "Not reported"
+        let lastSeen = digest.last_observed_at ?? "Not reported"
+        let missing = (digest.missing_permissions ?? []).map {
+            $0.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+        let unavailable = digest.unavailable_roots ?? []
+        var lines = [
+            "Status: \((digest.collector_status ?? "unobserved").capitalized)",
+            "Observed: \(observed)",
+            "Coverage: \(coverage)",
+            "Unknown: \(unknown)",
+            "Tracking since: \(trackingSince)",
+            "Last evidence: \(lastSeen)",
+            "Raw events: \(digest.activity_event_count ?? 0)",
+        ]
+        if !missing.isEmpty { lines.append("Permissions needed: " + missing.joined(separator: ", ")) }
+        if !unavailable.isEmpty { lines.append("Unavailable roots: \(unavailable.count)") }
+        if let message = digest.collector_message, !message.isEmpty {
+            lines.append("\n" + message)
+        }
+        let alert = NSAlert()
+        alert.messageText = "Activity & Privacy Inspector"
+        alert.informativeText = lines.joined(separator: "\n")
+        alert.alertStyle = missing.isEmpty && unavailable.isEmpty ? .informational : .warning
+        alert.addButton(withTitle: "Activity & Privacy…")
+        alert.addButton(withTitle: "Done")
+        if alert.runModal() == .alertFirstButtonReturn {
+            gAppDelegate?.showSettings()
+        }
+    }
+
+    @objc private func exportSelectedDay() {
+        guard let iso = selectedDayISO, let base = baseDir else { return }
+        let source = base.appendingPathComponent("journal/\(iso).md")
+        guard FileManager.default.fileExists(atPath: source.path) else {
+            setStatus("write the journal before exporting", busy: false); return
+        }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "List Journal — \(iso).md"
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        do {
+            try FileManager.default.copyItem(at: source, to: destination)
+            setStatus("journal exported", busy: false)
+        } catch {
+            setStatus("export failed — \(error.localizedDescription)", busy: false)
+        }
+    }
+
+    @objc private func shareSelectedDay(_ sender: NSButton) {
+        guard let iso = selectedDayISO, let base = baseDir else { return }
+        let url = base.appendingPathComponent("journal/\(iso).md")
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            setStatus("write the journal before sharing", busy: false); return
+        }
+        NSSharingServicePicker(items: [url]).show(relativeTo: sender.bounds, of: sender,
+                                                  preferredEdge: .minY)
+    }
+
+    @objc private func showDayMenu(_ sender: NSButton) {
+        let menu = NSMenu()
+        let write = NSMenuItem(title: "Rewrite journal", action: #selector(writeTodayJournal),
+                               keyEquivalent: "")
+        write.target = self
+        menu.addItem(write)
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height), in: sender)
     }
 
     // Month calendar: weekday headers + day cells; today = filled blue
@@ -2118,7 +5652,8 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     private func buildCalendar(days: [FMDay], today: String) -> NSView {
         let cal = Calendar.current
         let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd"
-        let now = fmt.date(from: today) ?? Date()
+        let todayDate = fmt.date(from: today) ?? Date()
+        let now = cal.date(byAdding: .month, value: calendarMonthOffset, to: todayDate) ?? todayDate
         let comps = cal.dateComponents([.year, .month], from: now)
         let monthStart = cal.date(from: comps)!
         let monthName = DateFormatter(); monthName.dateFormat = "MMMM yyyy"
@@ -2127,14 +5662,25 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         let header = NSTextField(labelWithString: monthName.string(from: monthStart))
         header.font = .systemFont(ofSize: 14, weight: .semibold)
         header.textColor = Neon.text
+        let previous = NSButton()
+        previous.image = NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "Previous month")
+        previous.isBordered = false
+        previous.contentTintColor = Neon.dim
+        previous.target = self
+        previous.action = #selector(previousCalendarMonth)
+        let next = NSButton()
+        next.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: "Next month")
+        next.isBordered = false
+        next.contentTintColor = calendarMonthOffset < 0 ? Neon.dim : Neon.dim.withAlphaComponent(0.35)
+        next.target = self
+        next.action = #selector(nextCalendarMonth)
+        next.isEnabled = calendarMonthOffset < 0
+        let headerRow = NSStackView(views: [previous, header, NSView(), next])
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 7
+        headerRow.widthAnchor.constraint(equalToConstant: 230).isActive = true
 
-        func blank() -> NSView {
-            let v = NSView()
-            v.translatesAutoresizingMaskIntoConstraints = false
-            v.widthAnchor.constraint(equalToConstant: 30).isActive = true
-            v.heightAnchor.constraint(equalToConstant: 28).isActive = true
-            return v
-        }
         func weekdayHeader(_ text: String) -> NSView {
             let l = NSTextField(labelWithString: text)
             l.font = .systemFont(ofSize: 10); l.textColor = Neon.dim; l.alignment = .center
@@ -2146,15 +5692,19 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         // Manual 7-column rows (reliable across macOS versions, unlike NSGridView).
         var cells: [NSView] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map(weekdayHeader)
         let firstWeekday = cal.component(.weekday, from: monthStart) - 1  // 0=Sun
-        let daysInMonth = cal.range(of: .day, in: .month, for: monthStart)!.count
-        for _ in 0..<firstWeekday { cells.append(blank()) }
-        for dayNum in 1...daysInMonth {
-            let d = cal.date(byAdding: .day, value: dayNum - 1, to: monthStart)!
+        let visibleMonth = cal.component(.month, from: monthStart)
+        // Always render a complete six-week calendar. The signed-off design
+        // shows the neighboring month dates instead of empty holes, and every
+        // displayed date remains a real, clickable day.
+        for gridIndex in 0..<42 {
+            let dayOffset = gridIndex - firstWeekday
+            let d = cal.date(byAdding: .day, value: dayOffset, to: monthStart)!
             let iso = fmt.string(from: d)
-            cells.append(calendarCell(dayNum: dayNum, iso: iso,
-                                      isToday: iso == today, count: counts[iso] ?? 0))
+            cells.append(calendarCell(dayNum: cal.component(.day, from: d), iso: iso,
+                                      isToday: iso == today, isSelected: iso == selectedDayISO,
+                                      isInMonth: cal.component(.month, from: d) == visibleMonth,
+                                      count: counts[iso] ?? 0))
         }
-        while cells.count % 7 != 0 { cells.append(blank()) }
 
         let rows = NSStackView()
         rows.orientation = .vertical
@@ -2166,17 +5716,32 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
             week.spacing = 4
             rows.addArrangedSubview(week)
         }
-        let card = NSStackView(views: [header, rows])
+        let card = NSStackView(views: [headerRow, rows])
         card.orientation = .vertical
         card.alignment = .leading
         card.spacing = 10
         return card
     }
 
-    private func calendarCell(dayNum: Int, iso: String, isToday: Bool, count: Int) -> NSView {
+    @objc private func previousCalendarMonth() {
+        calendarMonthOffset -= 1
+        reloadDays(filter: "")
+    }
+
+    @objc private func nextCalendarMonth() {
+        guard calendarMonthOffset < 0 else { return }
+        calendarMonthOffset += 1
+        reloadDays(filter: "")
+    }
+
+    private func calendarCell(dayNum: Int, iso: String, isToday: Bool,
+                              isSelected: Bool, isInMonth: Bool, count: Int) -> NSView {
         let label = NSTextField(labelWithString: "\(dayNum)")
-        label.font = .systemFont(ofSize: 12, weight: isToday ? .bold : .regular)
-        label.textColor = isToday ? .white : (count > 0 ? Neon.cyan : Neon.text)
+        label.font = .systemFont(ofSize: 12, weight: isSelected || isToday ? .bold : .regular)
+        label.textColor = isSelected ? .white
+            : (isToday ? Neon.cyan
+               : (!isInMonth ? Neon.dim.withAlphaComponent(0.52)
+                  : (count > 0 ? Neon.text : Neon.dim)))
         label.alignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
         let cell = NSView()
@@ -2188,20 +5753,14 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
             label.centerXAnchor.constraint(equalTo: cell.centerXAnchor),
             label.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
         ])
-        if isToday {
+        if isSelected {
             cell.wantsLayer = true
             cell.layer?.backgroundColor = Neon.cyan.cgColor
             cell.layer?.cornerRadius = 14
-        } else if count > 0 {
-            cell.wantsLayer = true
-            cell.layer?.backgroundColor = Neon.cyan.withAlphaComponent(0.14).cgColor
-            cell.layer?.cornerRadius = 14
         }
-        if count > 0 || isToday {
-            let click = NSClickGestureRecognizer(target: self, action: #selector(calendarDayClicked(_:)))
-            cell.addGestureRecognizer(click)
-            cell.identifier = NSUserInterfaceItemIdentifier(iso)
-        }
+        let click = NSClickGestureRecognizer(target: self, action: #selector(calendarDayClicked(_:)))
+        cell.addGestureRecognizer(click)
+        cell.identifier = NSUserInterfaceItemIdentifier(iso)
         return cell
     }
 
@@ -2211,10 +5770,10 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     }
 
     // Bordered day card: label + pretty date + count badge; Today = blue border.
-    private func dayCard(_ day: FMDay, isToday: Bool) -> NSView {
+    private func dayCard(_ day: FMDay, isSelected: Bool) -> NSView {
         let label = NSTextField(labelWithString: day.label)
         label.font = .systemFont(ofSize: 14, weight: .semibold)
-        label.textColor = Neon.text
+        label.textColor = isSelected ? Neon.cyan : Neon.text
         let date = NSTextField(labelWithString: day.pretty)
         date.font = .systemFont(ofSize: 12)
         date.textColor = Neon.dim
@@ -2240,10 +5799,10 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
             row.trailingAnchor.constraint(equalTo: card.trailingAnchor),
         ])
         card.wantsLayer = true
-        card.layer?.backgroundColor = Neon.panel.cgColor
+        card.layer?.backgroundColor = NSColor.clear.cgColor
         card.layer?.cornerRadius = 10
-        card.layer?.borderWidth = 1
-        card.layer?.borderColor = isToday ? Neon.cyan.cgColor : Neon.border.cgColor
+        card.layer?.borderWidth = isSelected ? 1 : 0
+        card.layer?.borderColor = Neon.cyan.cgColor
         card.identifier = NSUserInterfaceItemIdentifier("day:\(day.date)")
         let click = NSClickGestureRecognizer(target: self, action: #selector(dayCardClicked(_:)))
         card.addGestureRecognizer(click)
@@ -2265,12 +5824,19 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     }
 
     private func reloadDays(filter: String) {
+        daysReloadGeneration += 1
+        let generation = daysReloadGeneration
         Backend.decode(["days"], FMDays.self) { [weak self] data, _ in
-            guard let self = self else { return }
+            guard let self = self, generation == self.daysReloadGeneration else { return }
             self.daysListStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
             let days = data?.days ?? []
             let today = data?.today ?? ""
             let needle = filter.lowercased()
+            self.loadedDays = days
+            self.loadedToday = today
+            if self.selectedDayISO == nil || !days.contains(where: { $0.date == self.selectedDayISO }) {
+                self.selectedDayISO = days.first(where: { $0.date == today })?.date ?? days.first?.date
+            }
 
             self.writeTodayButton.isHidden = days.contains { $0.date == today && $0.has_journal }
 
@@ -2288,7 +5854,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
                 if !needle.isEmpty && !day.date.contains(needle)
                     && !day.label.lowercased().contains(needle) { continue }
                 shown += 1
-                let card = self.dayCard(day, isToday: day.date == today)
+                let card = self.dayCard(day, isSelected: day.date == self.selectedDayISO)
                 card.translatesAutoresizingMaskIntoConstraints = false
                 self.daysListStack.addArrangedSubview(card)
                 card.leadingAnchor.constraint(equalTo: self.daysListStack.leadingAnchor).isActive = true
@@ -2311,27 +5877,21 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
             }
 
             if days.isEmpty {
-                self.journalText.string = "No days with activity yet.\n\nThe journal writes " +
-                    "itself every evening — or write today's now with the button above."
+                self.dayContentStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+                let empty = NSTextField(wrappingLabelWithString:
+                    "No activity yet. Capture a screenshot or add a note and List will start building your daily journal.")
+                empty.font = .systemFont(ofSize: 14)
+                empty.textColor = Neon.dim
+                self.dayContentStack.addArrangedSubview(empty)
                 self.setStatus("no journal yet", busy: false)
-            } else {
-                let todayURL = self.baseDir?.appendingPathComponent("journal/\(today).md")
-                if let url = todayURL, FileManager.default.fileExists(atPath: url.path) {
-                    self.showJournal(url: url)
-                } else if let first = days.first(where: { $0.has_journal }),
-                          let base = self.baseDir {
-                    self.showJournal(url: base.appendingPathComponent("journal/\(first.date).md"))
-                }
-                self.setStatus("\(shown) day(s) with activity", busy: false)
+            } else if let selected = self.selectedDayISO {
+                self.loadDayContent(selected)
             }
         }
     }
 
     private func showJournal(url: URL) {
-        let raw = (try? String(contentsOf: url, encoding: .utf8))
-            ?? "Could not read \(url.lastPathComponent)"
-        journalText.textStorage?.setAttributedString(renderJournal(raw))
-        journalText.scrollToBeginningOfDocument(nil)
+        loadDayContent(url.deletingPathExtension().lastPathComponent)
     }
 
     private func renderJournal(_ raw: String) -> NSAttributedString {
@@ -2387,11 +5947,16 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         transcript = transcriptScroll.documentView as! NSTextView
         transcript.isEditable = false
         transcript.textContainerInset = NSSize(width: 12, height: 12)
-        transcript.backgroundColor = Neon.panel
+        transcript.drawsBackground = false
+        transcript.backgroundColor = .clear
         transcript.textColor = Neon.text
         transcript.font = .systemFont(ofSize: 13)
+        transcriptScroll.drawsBackground = false
         transcriptScroll.translatesAutoresizingMaskIntoConstraints = false
-        transcriptScroll.heightAnchor.constraint(equalToConstant: 360).isActive = true
+        // Floor only — the transcript stretches to fill whatever height the
+        // pane has (a fixed height left dead space under the composer).
+        transcriptScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 240).isActive = true
+        transcriptScroll.setContentHuggingPriority(.init(rawValue: 1), for: .vertical)
 
         sessionPopup.target = self
         sessionPopup.action = #selector(sessionChanged)
@@ -2420,7 +5985,19 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         sendButton.target = self
         sendButton.action = #selector(sendMessage)
 
-        let composerRow = NSStackView(views: [composer, sendButton])
+        speechButton.image = NSImage(systemSymbolName: "speaker.wave.2.fill",
+                                     accessibilityDescription: "Read latest answer aloud")
+        speechButton.toolTip = "Read latest answer aloud; click again to stop"
+        speechButton.isBordered = false
+        speechButton.contentTintColor = Neon.cyan
+        speechButton.target = self
+        speechButton.action = #selector(toggleSpeech)
+        speechButton.translatesAutoresizingMaskIntoConstraints = false
+        speechButton.widthAnchor.constraint(equalToConstant: 34).isActive = true
+        speechButton.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        speechSynthesizer.delegate = self
+
+        let composerRow = NSStackView(views: [composer, speechButton, sendButton])
         composerRow.orientation = .horizontal
         composerRow.spacing = 6
 
@@ -2428,6 +6005,9 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         column.orientation = .vertical
         column.alignment = .leading
         column.spacing = 6
+        // .fill hands all vertical slack to the transcript (lowest hugging);
+        // the composer stays pinned to the bottom of the pane.
+        column.distribution = .fill
         for sub in [transcriptScroll, approveRow, composerRow] as [NSView] {
             sub.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
         }
@@ -2450,6 +6030,8 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         rail.orientation = .vertical
         rail.alignment = .leading
         rail.spacing = 6
+        rail.distribution = .fill
+        railScroll.setContentHuggingPriority(.init(rawValue: 1), for: .vertical)
         rail.translatesAutoresizingMaskIntoConstraints = false
         rail.widthAnchor.constraint(equalToConstant: 185).isActive = true
         railScroll.widthAnchor.constraint(equalTo: rail.widthAnchor).isActive = true
@@ -2463,6 +6045,10 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         // this it collapsed to intrinsic width (the sliver in the screenshot).
         column.translatesAutoresizingMaskIntoConstraints = false
         column.widthAnchor.constraint(equalTo: split.widthAnchor, constant: -195).isActive = true
+        // Both columns must also FILL the pane's height — split is top-aligned,
+        // so without these the chat hugged the top and left dead space below.
+        column.heightAnchor.constraint(equalTo: split.heightAnchor).isActive = true
+        rail.heightAnchor.constraint(equalTo: split.heightAnchor).isActive = true
         chatView = split
         pinToContainer(split)
     }
@@ -2492,6 +6078,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
             sessionPopup.addItem(withTitle: "New conversation")
             transcript.string = "Ask about your files and days — or give an order:\n" +
                 "“clean up my desktop” shows a plan and asks permission first.\n"
+            latestChatReply = ""
             return
         }
         for url in files { sessionPopup.addItem(withTitle: url.deletingPathExtension().lastPathComponent) }
@@ -2500,9 +6087,67 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
 
     @objc private func sessionChanged() {
         guard let title = sessionPopup.titleOfSelectedItem, let base = baseDir else { return }
+        speechSynthesizer.stopSpeaking(at: .immediate)
+        updateSpeechButton(speaking: false)
         let url = base.appendingPathComponent("conversations/\(title).md")
         transcript.string = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        latestChatReply = latestMemoryReply(in: transcript.string)
         transcript.scrollToEndOfDocument(nil)
+    }
+
+    private func latestMemoryReply(in text: String) -> String {
+        guard let marker = text.range(of: "**memory ", options: .backwards) else { return "" }
+        let tail = text[marker.lowerBound...]
+        guard let headerEnd = tail.range(of: ":**") else { return "" }
+        var reply = String(tail[headerEnd.upperBound...])
+        if let nextUser = reply.range(of: "\n\n**you ") {
+            reply = String(reply[..<nextUser.lowerBound])
+        }
+        return reply.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func speechReadyText(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\\[([^\\]]+)\\]\\([^)]+\\)", with: "$1",
+                                 options: .regularExpression)
+            .replacingOccurrences(of: "[#*_`>]+", with: "",
+                                  options: .regularExpression)
+            .replacingOccurrences(of: "---", with: " ")
+            .replacingOccurrences(of: "\\s+", with: " ",
+                                  options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func updateSpeechButton(speaking: Bool) {
+        speechButton.image = NSImage(
+            systemSymbolName: speaking ? "stop.fill" : "speaker.wave.2.fill",
+            accessibilityDescription: speaking ? "Stop reading" : "Read latest answer aloud"
+        )
+        speechButton.contentTintColor = speaking ? Neon.red : Neon.cyan
+    }
+
+    @objc private func toggleSpeech() {
+        if speechSynthesizer.isSpeaking {
+            speechSynthesizer.stopSpeaking(at: .immediate)
+            updateSpeechButton(speaking: false)
+            setStatus("stopped reading", busy: false)
+            return
+        }
+        let spoken = speechReadyText(latestChatReply)
+        guard !spoken.isEmpty else {
+            setStatus("no completed answer to read yet", busy: false)
+            return
+        }
+        let utterance = AVSpeechUtterance(string: spoken)
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+        speechSynthesizer.speak(utterance)
+        updateSpeechButton(speaking: true)
+        setStatus("reading latest answer aloud…", busy: false)
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
+                           didFinish utterance: AVSpeechUtterance) {
+        updateSpeechButton(speaking: false)
+        setStatus("finished reading", busy: false)
     }
 
     private func appendChat(_ text: String, color: NSColor = Neon.text) {
@@ -2525,6 +6170,10 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
     @objc private func sendMessage() {
         let message = composer.stringValue.trimmingCharacters(in: .whitespaces)
         guard !message.isEmpty else { return }
+        if speechSynthesizer.isSpeaking {
+            speechSynthesizer.stopSpeaking(at: .immediate)
+            updateSpeechButton(speaking: false)
+        }
         lastComposerText = message
         composer.stringValue = ""
         appendChat("you: ", color: Neon.pink)
@@ -2537,6 +6186,8 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
 
         composer.isEnabled = false
         sendButton.isEnabled = false
+        appendChat("memory: searching saved activity, project folders, and files…\n\n",
+                   color: Neon.dim)
         setStatus("thinking…", busy: true)
         Backend.decode(["chat", "--json", message], FMChatResponse.self) { [weak self] response, error in
             guard let self = self else { return }
@@ -2549,6 +6200,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
                 self.setStatus("model unavailable — ⚙ → Doctor", busy: false)
                 return
             }
+            self.latestChatReply = reply
             self.appendChat("memory: ", color: Neon.cyan)
             self.appendChat("\(reply)\n")
             if !response.grounded_on.isEmpty {
@@ -2644,7 +6296,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
             menu.addItem(item)
         }
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(withTitle: "Quit FileMemoryBar",
+        menu.addItem(withTitle: "Quit List",
                      action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: gearButton.bounds.height), in: gearButton)
     }
@@ -2656,7 +6308,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
         Backend.runData(["doctor"]) { [weak self] data, error in
             self?.setStatus("doctor finished", busy: false)
             let alert = NSAlert()
-            alert.messageText = "file_memory doctor"
+            alert.messageText = "List system doctor"
             alert.informativeText = data.flatMap { String(data: $0, encoding: .utf8) }
                 ?? error ?? "no output"
             alert.runModal()
@@ -2676,11 +6328,23 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
 
     override func viewDidAppear() {
         super.viewDidAppear()
+        refreshLiveStatusCard()
+        statusRefreshTimer?.invalidate()
+        statusRefreshTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) {
+            [weak self] _ in
+            guard let self = self else { return }
+            self.refreshLiveStatusCard()
+            if self.mode == .days, self.selectedDayISO == self.loadedToday,
+               Date().timeIntervalSince(self.lastDayRefresh) >= 60,
+               let selected = self.selectedDayISO {
+                self.loadDayContent(selected, preserveScroll: true)
+            }
+        }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self = self else { return event }
             if event.modifierFlags.contains(.command) {
                 if let number = Int(event.charactersIgnoringModifiers ?? ""),
-                   (1...5).contains(number) {
+                   (1...7).contains(number) {
                     self.showMode(Mode(rawValue: number - 1) ?? .home)
                     return nil
                 }
@@ -2710,8 +6374,12 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate,
 
     override func viewDidDisappear() {
         super.viewDidDisappear()
+        statusRefreshTimer?.invalidate()
+        statusRefreshTimer = nil
         if let monitor = keyMonitor { NSEvent.removeMonitor(monitor); keyMonitor = nil }
     }
+
+    func controlTextDidChange(_ obj: Notification) {}
 
     func controlTextDidEndEditing(_ obj: Notification) {}
 }
@@ -2722,9 +6390,49 @@ final class SettingsViewController: NSViewController {
     private let providerStack = NSStackView()
     private let modelField = NSTextField()
     private let resultLabel = NSTextField(labelWithString: "")
+    private let trackingStatusLabel = NSTextField(labelWithString: "Loading collector…")
+    private let privacyPopup = NSPopUpButton()
+    private let commandPopup = NSPopUpButton()
+    private let screenPopup = NSPopUpButton()
+    private let pauseButton = NSButton()
     private var currentDefault: String?
+    private var trackingPaused = false
 
     override func loadView() {
+        let trackingTitle = NSTextField(labelWithString: "Activity & Privacy")
+        trackingTitle.font = .boldSystemFont(ofSize: 15)
+        trackingStatusLabel.font = .systemFont(ofSize: 11)
+        trackingStatusLabel.textColor = .secondaryLabelColor
+        trackingStatusLabel.maximumNumberOfLines = 3
+
+        privacyPopup.addItems(withTitles: ["Basic", "Balanced", "Deep"])
+        commandPopup.addItems(withTitles: ["Commands Off", "Commands Redacted", "Commands Full"])
+        screenPopup.addItems(withTitles: ["Screens Off", "Screens Manual", "Screens on Transitions"])
+        for popup in [privacyPopup, commandPopup, screenPopup] {
+            popup.target = self
+            popup.action = #selector(saveActivitySettings)
+        }
+        let policyRow = NSStackView(views: [privacyPopup, commandPopup, screenPopup])
+        policyRow.orientation = .horizontal
+        policyRow.spacing = 8
+
+        pauseButton.title = "Pause Tracking"
+        pauseButton.target = self
+        pauseButton.action = #selector(toggleTracking)
+        pauseButton.bezelStyle = .rounded
+        let shellButton = NSButton(title: "Install Terminal Tracking", target: self,
+                                   action: #selector(installTerminalTracking))
+        shellButton.bezelStyle = .rounded
+        let permissionsButton = NSButton(title: "Open macOS Permissions", target: self,
+                                         action: #selector(openTrackingPermissions))
+        permissionsButton.bezelStyle = .rounded
+        let trackingActions = NSStackView(views: [pauseButton, shellButton, permissionsButton])
+        trackingActions.orientation = .horizontal
+        trackingActions.spacing = 8
+
+        let separator = NSBox()
+        separator.boxType = .separator
+
         let title = NSTextField(labelWithString: "AI Models")
         title.font = .boldSystemFont(ofSize: 15)
         let subtitle = NSTextField(wrappingLabelWithString:
@@ -2757,13 +6465,17 @@ final class SettingsViewController: NSViewController {
         resultLabel.textColor = .secondaryLabelColor
         resultLabel.lineBreakMode = .byTruncatingTail
 
-        let root = NSStackView(views: [title, subtitle, scroll, modelRow, resultLabel])
+        let root = NSStackView(views: [
+            trackingTitle, trackingStatusLabel, policyRow, trackingActions,
+            separator, title, subtitle, scroll, modelRow, resultLabel,
+        ])
         root.orientation = .vertical
         root.alignment = .leading
         root.spacing = 10
         root.edgeInsets = NSEdgeInsets(top: 18, left: 20, bottom: 16, right: 20)
         root.translatesAutoresizingMaskIntoConstraints = false
-        for sub in [subtitle, scroll, modelRow] as [NSView] {
+        for sub in [trackingStatusLabel, policyRow, trackingActions, separator,
+                    subtitle, scroll, modelRow] as [NSView] {
             sub.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -40).isActive = true
         }
 
@@ -2778,6 +6490,88 @@ final class SettingsViewController: NSViewController {
         ])
         view = container
         reload()
+        reloadActivity()
+    }
+
+    private func reloadActivity() {
+        Backend.decode(["activity", "status", "--json"], FMActivityStatusResponse.self) {
+            [weak self] response, error in
+            guard let self else { return }
+            guard let response else {
+                self.trackingStatusLabel.stringValue = "Collector unavailable: \(error ?? "unknown error")"
+                return
+            }
+            let today = response.today
+            let missing = today.missing_permissions
+                .map { $0.replacingOccurrences(of: "_", with: " ") }
+            var status = "\(today.collector_message) · \(Int(today.coverage_percent))% coverage"
+            if today.unknown_seconds > 0 { status += " · \(today.unknown_seconds / 60)m unknown" }
+            if !missing.isEmpty { status += " · needs \(missing.joined(separator: ", "))" }
+            self.trackingStatusLabel.stringValue = status
+            self.trackingStatusLabel.textColor = today.collector_status == "healthy"
+                ? .systemGreen : .systemOrange
+            self.trackingPaused = response.settings.paused
+            self.pauseButton.title = response.settings.paused ? "Resume Tracking" : "Pause Tracking"
+            self.privacyPopup.selectItem(withTitle: response.settings.privacy_mode.capitalized)
+            let commandTitle = "Commands " + response.settings.command_capture.capitalized
+            self.commandPopup.selectItem(withTitle: commandTitle)
+            let screenTitle: String
+            switch response.settings.screen_capture {
+            case "transitions": screenTitle = "Screens on Transitions"
+            case "manual": screenTitle = "Screens Manual"
+            default: screenTitle = "Screens Off"
+            }
+            self.screenPopup.selectItem(withTitle: screenTitle)
+        }
+    }
+
+    @objc private func saveActivitySettings() {
+        let privacy = privacyPopup.titleOfSelectedItem?.lowercased() ?? "balanced"
+        let command = commandPopup.titleOfSelectedItem?
+            .replacingOccurrences(of: "Commands ", with: "").lowercased() ?? "redacted"
+        let screenRaw = screenPopup.titleOfSelectedItem ?? "Screens Off"
+        let screen = screenRaw.contains("Transitions") ? "transitions"
+            : (screenRaw.contains("Manual") ? "manual" : "off")
+        Backend.runData(["activity", "settings", "--privacy-mode", privacy,
+                         "--command-capture", command, "--screen-capture", screen]) {
+            [weak self] _, error in
+            self?.trackingStatusLabel.stringValue = error ?? "Activity privacy settings saved."
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.reloadActivity() }
+        }
+    }
+
+    @objc private func toggleTracking() {
+        Backend.runData(["activity", trackingPaused ? "resume" : "pause"]) {
+            [weak self] _, error in
+            self?.trackingStatusLabel.stringValue = error ?? "Collector policy updated."
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.reloadActivity() }
+        }
+    }
+
+    @objc private func installTerminalTracking() {
+        Backend.runData(["activity", "install-shell"]) { [weak self] _, error in
+            self?.trackingStatusLabel.stringValue = error
+                ?? "Terminal tracking installed. Open a new terminal tab."
+        }
+    }
+
+    @objc private func openTrackingPermissions() {
+        let alert = NSAlert()
+        alert.messageText = "List collector permissions"
+        alert.informativeText = "Choose the macOS privacy pane to open. List will immediately report the real grant state after the collector restarts."
+        for title in ["Accessibility", "Input Monitoring", "Full Disk Access",
+                      "Screen Recording", "Cancel"] {
+            alert.addButton(withTitle: title)
+        }
+        let response = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        let anchors = ["Privacy_Accessibility", "Privacy_ListenEvent",
+                       "Privacy_AllFiles", "Privacy_ScreenCapture"]
+        guard response >= 0, response < anchors.count,
+              let url = URL(string:
+                "x-apple.systempreferences:com.apple.preference.security?\(anchors[response])") else {
+            return
+        }
+        NSWorkspace.shared.open(url)
     }
 
     private func reload() {
@@ -2854,6 +6648,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         gAppDelegate = self
         NSApp.setActivationPolicy(.accessory)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        registerActivityCollector()
         if let button = statusItem.button {
             let iconURL = Backend.projectDir.appendingPathComponent("bar/assets/menubar-icon.png")
             if let icon = NSImage(contentsOf: iconURL) {
@@ -2863,11 +6658,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 button.image = NSImage(
                     systemSymbolName: "doc.text.magnifyingglass",
-                    accessibilityDescription: "File Memory"
+                    accessibilityDescription: "List"
                 )
             }
             button.action = #selector(toggleWindow)
             button.target = self
+        }
+        // A direct launch is an explicit request to see List; open the
+        // journal immediately. The menu-bar button still hides/reopens it.
+        DispatchQueue.main.async { [weak self] in self?.toggleWindow() }
+    }
+
+    private func registerActivityCollector() {
+        guard #available(macOS 13.0, *) else { return }
+        let service = SMAppService.agent(plistName: "com.list.activity-collector.plist")
+        if service.status == .notRegistered {
+            do {
+                try service.register()
+            } catch {
+                NSLog("List activity collector registration needs approval: \(error)")
+            }
         }
     }
 
@@ -2876,11 +6686,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             existing.orderOut(nil)
             return
         }
-        var firstOpen = false
         if window == nil {
-            firstOpen = true
             let w = NSWindow(contentViewController: MainViewController())
-            w.title = "File Memory"
+            w.title = "List"
             w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             w.titleVisibility = .hidden
             w.titlebarAppearsTransparent = true
@@ -2888,25 +6696,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.backgroundColor = Neon.bg
             w.isReleasedWhenClosed = false
             w.appearance = NSAppearance(named: .darkAqua)
-            w.minSize = NSSize(width: 820, height: 560)
-            // Native window memory: reopens where the user left it.
-            w.setFrameAutosaveName("FileMemoryMainWindow")
+            w.minSize = NSSize(width: 1050, height: 620)
+            w.collectionBehavior = [.moveToActiveSpace, .fullScreenPrimary]
+
+            // Start the redesigned shell at a useful dashboard size, while
+            // still respecting smaller displays and remembering later moves.
+            let frameName = "ListJournalFirstShellWindowV1"
+            let restored = w.setFrameUsingName(frameName)
+            if !restored {
+                let visible = NSScreen.main?.visibleFrame
+                    ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+                w.setContentSize(NSSize(width: min(1400, visible.width - 40),
+                                        height: min(820, visible.height - 40)))
+                w.center()
+            } else if let screen = NSScreen.main {
+                // A remembered frame may belong to a disconnected monitor.
+                // Constrain it to the current display so LIST never appears
+                // to launch invisibly on another Space or stale screen.
+                w.setFrame(w.constrainFrameRect(w.frame, to: screen), display: false)
+            }
+            w.setFrameAutosaveName(frameName)
             window = w
-        }
-        // Center only the first ever open; afterward honor the saved frame.
-        if firstOpen && window!.frameAutosaveName.isEmpty {
-            window!.center()
-        } else if firstOpen && window!.frame.origin == .zero {
-            window!.center()
         }
         NSApp.activate(ignoringOtherApps: true)
         window!.makeKeyAndOrderFront(nil)
+        window!.orderFrontRegardless()
     }
 
     func showSettings() {
         if settingsWindow == nil {
             let w = NSWindow(contentViewController: SettingsViewController())
-            w.title = "File Memory Settings"
+            w.title = "List Settings"
             w.styleMask = [.titled, .closable]
             w.isReleasedWhenClosed = false
             settingsWindow = w
@@ -2919,7 +6739,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func closeMain() { window?.orderOut(nil) }
 }
 
-let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.run()
+@main
+struct ListApplicationMain {
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.run()
+    }
+}
