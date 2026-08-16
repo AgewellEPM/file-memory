@@ -14,9 +14,22 @@ from file_memory_agent import cmd_agent, cmd_bar, cmd_launcher
 from file_memory_chat import cmd_chat
 from file_memory_config import FILE_MEMORY_VERSION
 from file_memory_doctor import cmd_doctor
-from file_memory_journal import cmd_journal
+from file_memory_journal import cmd_day_summary, cmd_journal, cmd_scribe
 from file_memory_providers import PROVIDER_ORDER, cmd_models
+from file_memory_research import cmd_research
 from file_memory_tracker import cmd_hours, cmd_track
+from file_memory_activity import (
+    activity_status,
+    command_event,
+    ingest_spool,
+    install_shell_integration,
+    install_bundled_collector,
+    prune_activity,
+    record_session_boundary,
+    save_activity_settings,
+    uninstall_shell_integration,
+    uninstall_bundled_collector,
+)
 from file_memory_ai import _sanitize_category, format_tags, infer_file_metadata
 from file_memory_config import (
     DEFAULT_INDEX_ROOTS,
@@ -30,6 +43,7 @@ from file_memory_config import (
     parse_datetime_end,
     set_base_dir,
     normalize_path,
+    iso_now,
 )
 from file_memory_ops import (
     _default_watch_origin,
@@ -54,6 +68,7 @@ from file_memory_storage import (
     add_entry_relation,
     get_entry_relations,
     migrate_file_path,
+    preview_cache_path,
     remember_file,
     search_entries,
     search_files,
@@ -422,28 +437,108 @@ def cmd_organize(args: argparse.Namespace) -> None:
 
 
 def _rows_to_dicts(rows) -> list:
-    return [{key: row[key] for key in row.keys()} for row in rows]
+    output = []
+    for row in rows:
+        item = {key: row[key] for key in row.keys()}
+        raw_path = item.get("file_path")
+        if raw_path:
+            preview = preview_cache_path(Path(raw_path))
+            item["thumbnail_path"] = str(preview) if preview.is_file() else None
+        output.append(item)
+    return output
 
 
 def cmd_tag(args: argparse.Namespace) -> None:
     """Retag the latest entry for a path (backs the toolbar tag editor)."""
     from file_memory_ai import format_tags
-    from file_memory_storage import publish_finder_tags
+    from file_memory_storage import link_entry_semantics, publish_finder_tags
 
     conn = ensure_db()
+    lexical_target = str(Path(args.path).expanduser().absolute())
     target = str(normalize_path(args.path))
     tags = format_tags(args.tags)
     row = conn.execute(
-        "SELECT id FROM entries WHERE file_path=? ORDER BY datetime(saved_at) DESC LIMIT 1",
-        (target,),
+        """
+        SELECT id,file_path,linked_to,saved_at FROM entries
+        WHERE file_path IN (?,?) ORDER BY datetime(saved_at) DESC LIMIT 1
+        """,
+        (target, lexical_target),
     ).fetchone()
     if row is None:
         raise ValueError(f"No memory entry for {target} — remember it first.")
+    target = row["file_path"]
     conn.execute("UPDATE entries SET tags=? WHERE id=?", (tags, row["id"]))
+    claim = conn.execute(
+        "SELECT id FROM memory_nodes WHERE entry_id=? AND node_type='claim' LIMIT 1",
+        (row["id"],),
+    ).fetchone()
+    if claim:
+        # Tags are editable metadata. Remove only tag-owned graph edges before
+        # rebuilding them so deleting person:Name or a topic really removes
+        # that association; project/day/history edges remain untouched.
+        conn.execute(
+            """
+            DELETE FROM memory_relations
+            WHERE from_node=? AND relation IN ('has_topic','involves')
+            """,
+            (claim["id"],),
+        )
+        link_entry_semantics(
+            conn, claim_node_id=int(claim["id"]), path=Path(target),
+            linked_to=row["linked_to"] or "", tags=tags,
+            saved_at=row["saved_at"] or iso_now(),
+        )
     conn.commit()
     if getattr(args, "finder_tags", True):
         publish_finder_tags(Path(target), tags)
     print(f"Tags for {target}: {tags or '(cleared)'}")
+
+
+def cmd_path_changed(args: argparse.Namespace) -> None:
+    """Keep the intelligent index attached to ordinary Finder-style moves/copies."""
+    import json as _json
+    from file_memory_activity import record_event
+    from file_memory_storage import migrate_path_tree, upsert_file_record
+
+    conn = ensure_db()
+    source = Path(args.source).expanduser().absolute()
+    destination = Path(args.destination).expanduser().absolute()
+    if args.action == "moved":
+        migrate_path_tree(conn, source, destination)
+        record_event(
+            conn, "file_moved", source="list-ui", doc_path=str(destination),
+            payload={"from": str(source), "to": str(destination)},
+        )
+    else:
+        if not destination.exists():
+            raise FileNotFoundError(f"Copied path does not exist: {destination}")
+        if destination.is_file():
+            upsert_file_record(conn, destination)
+        latest = conn.execute(
+            """
+            SELECT summary,why,linked_to,origin,importance,tags,notes
+            FROM entries WHERE file_path=? ORDER BY datetime(saved_at) DESC LIMIT 1
+            """,
+            (str(source),),
+        ).fetchone()
+        if latest and destination.is_file():
+            remember_file(
+                conn, destination,
+                f"Copy of {latest['summary'] or source.name}",
+                latest["why"] or "Duplicated in List",
+                latest["linked_to"], latest["origin"], latest["importance"],
+                latest["tags"] or "", latest["notes"] or "",
+            )
+        record_event(
+            conn, "file_copied", source="list-ui", doc_path=str(destination),
+            payload={"from": str(source), "to": str(destination)},
+        )
+    conn.commit()
+    if args.json:
+        print(_json.dumps({"action": args.action, "source": str(source),
+                           "destination": str(destination)}))
+    else:
+        print(f"{args.action}: {source} -> {destination}")
 
 
 def cmd_stats(args: argparse.Namespace) -> None:
@@ -475,6 +570,9 @@ def cmd_stats(args: argparse.Namespace) -> None:
         GROUP BY linked_to ORDER BY count DESC LIMIT 10
         """
     ).fetchall()
+    from file_memory_activity import activity_rollup
+
+    activity = activity_rollup(conn, _date.today())
     payload = {
         "entries": one("SELECT COUNT(*) FROM entries"),
         "files_tracked": one("SELECT COUNT(*) FROM files"),
@@ -489,10 +587,18 @@ def cmd_stats(args: argparse.Namespace) -> None:
             "SELECT COUNT(*) FROM memory_nodes WHERE node_type='context' AND date(created_at)=?",
             today,
         ),
-        "today_active_seconds": one(
-            "SELECT COALESCE(SUM(seconds),0) FROM activity_sessions WHERE date(started_at)=?",
-            today,
-        ),
+        "today_active_seconds": activity["engaged_seconds"],
+        "today_session_seconds": activity.get("work_session_seconds")
+            or activity["session_seconds"],
+        "today_observed_seconds": activity["observed_seconds"],
+        "today_unknown_seconds": activity["unknown_seconds"],
+        "activity_coverage_percent": activity["coverage_percent"],
+        "activity_status": activity["collector_status"],
+        "activity_message": activity["collector_message"],
+        "activity_tracking_since": activity["tracking_since"],
+        "activity_permissions": activity["permissions"],
+        "activity_missing_permissions": activity.get("missing_permissions", []),
+        "activity_unavailable_roots": activity.get("unavailable_roots", []),
         "storage_bytes": storage_bytes,
         "base_dir": str(base),
         "topics": [{"label": t["label"], "temperature": t["temperature"]} for t in topics],
@@ -561,6 +667,105 @@ def cmd_graph(args: argparse.Namespace) -> None:
         print(_json.dumps(payload, ensure_ascii=False, default=str))
         return
     print(f"{len(payload['nodes'])} nodes, {len(payload['edges'])} edges (warmest 120)")
+
+
+def cmd_facets(args: argparse.Namespace) -> None:
+    import json as _json
+    from file_memory_semantic import semantic_facets
+
+    payload = semantic_facets(ensure_db(), args.kind, limit=args.limit)
+    if args.json:
+        print(_json.dumps(payload, ensure_ascii=False, default=str))
+        return
+    print(payload["title"])
+    for facet in payload["facets"]:
+        print(f"- {facet['label']} ({facet['count']})")
+
+
+def cmd_explain(args: argparse.Namespace) -> None:
+    import json as _json
+    from file_memory_semantic import explain_file
+
+    payload = explain_file(ensure_db(), args.path)
+    if args.json:
+        print(_json.dumps(payload, ensure_ascii=False, default=str))
+        return
+    print(payload["explanation"])
+    for evidence in payload["evidence"]:
+        print(f"- {evidence['source']}: {evidence['label']}")
+
+
+def cmd_activity(args: argparse.Namespace) -> None:
+    """Manage the evidence collector, privacy policy, and shell bridge."""
+    import json as _json
+
+    conn = ensure_db()
+    action = args.action
+    if action == "status":
+        payload = activity_status(conn)
+        if args.json:
+            print(_json.dumps(payload, ensure_ascii=False, default=str))
+        else:
+            today = payload["today"]
+            print(f"Collector: {today['collector_status']} — {today['collector_message']}")
+            print(f"Engaged: {today['engaged_seconds']}s · Session: {today['session_seconds']}s · "
+                  f"Coverage: {today['coverage_percent']}% · Unknown: {today['unknown_seconds']}s")
+            print(f"Tracking since: {today['tracking_since'] or 'not observed'}")
+        return
+    if action in {"pause", "resume"}:
+        settings = save_activity_settings({"paused": action == "pause"})
+        print("Tracking paused." if settings["paused"] else "Tracking resumed.")
+        return
+    if action in {"session-start", "session-end"}:
+        record_session_boundary(
+            conn, "start" if action == "session-start" else "end", at=args.at
+        )
+        print("Work session boundary recorded.")
+        return
+    if action == "settings":
+        updates = {}
+        for arg_name, key in (
+            ("privacy_mode", "privacy_mode"),
+            ("command_capture", "command_capture"),
+            ("screen_capture", "screen_capture"),
+        ):
+            value = getattr(args, arg_name, None)
+            if value:
+                updates[key] = value
+        if args.retention_days is not None:
+            updates["retention_days"] = args.retention_days
+        payload = save_activity_settings(updates) if updates else activity_status(conn)["settings"]
+        print(_json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    if action == "ingest":
+        print(_json.dumps(ingest_spool(conn), ensure_ascii=False))
+        return
+    if action == "prune":
+        print(f"Pruned {prune_activity(conn, retention_days=args.retention_days)} activity events.")
+        return
+    if action == "install-shell":
+        print(f"Shell activity integration installed: {install_shell_integration()}")
+        print("Open a new terminal tab to activate it.")
+        return
+    if action == "install":
+        print(f"Native collector installed: {install_bundled_collector()}")
+        return
+    if action == "uninstall":
+        print("Native collector removed." if uninstall_bundled_collector()
+              else "Native collector was not installed.")
+        return
+    if action == "uninstall-shell":
+        removed = uninstall_shell_integration()
+        print("Shell activity integration removed." if removed else "Shell integration was not installed.")
+        return
+    if action in {"command-start", "command-end"}:
+        command_event(
+            conn, "command_start" if action == "command-start" else "command_end",
+            command_id=args.id, cwd=args.cwd, command=args.command_text or "",
+            exit_status=args.status, pid=args.pid, tty=args.tty or "",
+        )
+        return
+    raise ValueError(f"Unknown activity action: {action}")
 
 
 def cmd_days(args: argparse.Namespace) -> None:
@@ -731,6 +936,61 @@ def _view_relations(conn, target: str) -> list:
     return relations
 
 
+_VIEW_TEXT_SUFFIXES = {
+    "", ".c", ".cc", ".cfg", ".conf", ".cpp", ".css", ".go", ".h", ".hpp",
+    ".html", ".ini", ".java", ".js", ".json", ".kt", ".md", ".mjs", ".mm",
+    ".plist", ".py", ".rb", ".rs", ".sh", ".sql", ".swift", ".toml", ".ts",
+    ".tsx", ".txt", ".xml", ".yaml", ".yml",
+}
+
+
+def _view_preview(path: Path) -> dict:
+    """A bounded, read-only preview for the native Files inspector."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return {"kind": "unavailable", "text": None, "size": None,
+                "truncated": False, "children": []}
+    if path.is_dir():
+        children = []
+        try:
+            ordered = sorted(path.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower()))
+        except OSError:
+            ordered = []
+        for child in ordered[:250]:
+            children.append({
+                "name": child.name,
+                "file_path": str(child),
+                "is_directory": child.is_dir(),
+            })
+        return {
+            "kind": "directory", "text": None, "size": stat.st_size,
+            "truncated": len(ordered) > len(children), "children": children,
+        }
+    suffix = path.suffix.lower()
+    if suffix in {".png", ".jpg", ".jpeg", ".gif", ".heic", ".webp", ".tiff", ".bmp"}:
+        return {"kind": "image", "text": None, "size": stat.st_size,
+                "truncated": False, "children": []}
+    if suffix not in _VIEW_TEXT_SUFFIXES:
+        return {"kind": "binary", "text": None, "size": stat.st_size,
+                "truncated": False, "children": []}
+    limit = 90_000
+    try:
+        raw = path.read_bytes()[:limit + 1]
+    except OSError:
+        return {"kind": "unavailable", "text": None, "size": stat.st_size,
+                "truncated": False, "children": []}
+    if b"\x00" in raw[:4096]:
+        return {"kind": "binary", "text": None, "size": stat.st_size,
+                "truncated": False, "children": []}
+    text = raw[:limit].decode("utf-8", errors="replace")
+    kind = "markdown" if suffix in {".md", ".markdown"} else "source"
+    return {
+        "kind": kind, "text": text, "size": stat.st_size,
+        "truncated": len(raw) > limit, "children": [],
+    }
+
+
 def cmd_view(args: argparse.Namespace) -> None:
     conn = ensure_db()
     path_arg = args.path
@@ -780,11 +1040,13 @@ def cmd_view(args: argparse.Namespace) -> None:
             "SELECT indexed_at, last_seen_at, size, inode FROM files WHERE file_path = ?",
             (target,),
         ).fetchone()
+        preview = _view_preview(Path(target))
         print(_json.dumps({
             "file_path": target,
             "entries": _rows_to_dicts(entries),
             "indexed": {k: indexed_row[k] for k in indexed_row.keys()} if indexed_row else None,
             "relations": _view_relations(conn, target) if entries else [],
+            "preview": preview,
         }, ensure_ascii=False, default=str))
         return
 
@@ -1109,6 +1371,20 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_ask.add_argument("--json", action="store_true", help="Machine-readable JSON output (for UIs).")
     p_ask.set_defaults(func=cmd_ask)
 
+    p_research = subparsers.add_parser(
+        "research",
+        help="Read-only, evidence-backed research across local projects and files.",
+    )
+    p_research.add_argument("query", help="Question or project to research.")
+    p_research.add_argument("--path", default=None, help="Optional file path for a focused follow-up.")
+    p_research.add_argument("--limit", type=int, default=40)
+    p_research.add_argument(
+        "--scan-only", action="store_true",
+        help="Return project grounding immediately without model synthesis.",
+    )
+    p_research.add_argument("--json", action="store_true", help="Machine-readable JSON output (for UIs).")
+    p_research.set_defaults(func=cmd_research)
+
     p_view = subparsers.add_parser("view", help="View memory timeline for a file path or entry ID.")
     p_view.add_argument("path")
     p_view.add_argument("--json", action="store_true", help="Machine-readable output (for UIs).")
@@ -1162,6 +1438,22 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_journal.add_argument("--list-repos", action="store_true", help="List registered git repos.")
     p_journal.set_defaults(func=cmd_journal)
 
+    p_day_summary = subparsers.add_parser(
+        "day-summary", help="Build the live structured summary for a day."
+    )
+    p_day_summary.add_argument("--date", default=None, help="Day (YYYY-MM-DD, default today).")
+    p_day_summary.add_argument("--json", action="store_true", help="Machine-readable UI payload.")
+    p_day_summary.add_argument("--write", action="store_true", help="Persist the live draft cache.")
+    p_day_summary.set_defaults(func=cmd_day_summary)
+
+    p_scribe = subparsers.add_parser(
+        "scribe", help="Manage the always-on local daily-summary scribe."
+    )
+    p_scribe.add_argument("action", choices=["install", "uninstall", "status"])
+    p_scribe.add_argument("--interval", type=int, default=300,
+                          help="Refresh interval in seconds (minimum 60; default 300).")
+    p_scribe.set_defaults(func=cmd_scribe)
+
     p_chat = subparsers.add_parser(
         "chat", help="Talk to your local memory companion (remembers the conversation)."
     )
@@ -1190,6 +1482,15 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_tag.add_argument("--no-finder-tags", action="store_false", dest="finder_tags")
     p_tag.set_defaults(func=cmd_tag)
 
+    p_path_changed = subparsers.add_parser(
+        "path-changed", help="Reconcile metadata after a List file move or copy."
+    )
+    p_path_changed.add_argument("action", choices=["moved", "copied"])
+    p_path_changed.add_argument("source")
+    p_path_changed.add_argument("destination")
+    p_path_changed.add_argument("--json", action="store_true")
+    p_path_changed.set_defaults(func=cmd_path_changed)
+
     p_stats = subparsers.add_parser("stats", help="Memory-system dashboard numbers.")
     p_stats.add_argument("--json", action="store_true")
     p_stats.set_defaults(func=cmd_stats)
@@ -1198,6 +1499,21 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_graph.add_argument("--json", action="store_true")
     p_graph.set_defaults(func=cmd_graph)
 
+    p_facets = subparsers.add_parser(
+        "facets", help="Browse semantic topics or explicitly tagged people."
+    )
+    p_facets.add_argument("kind", choices=["topics", "people"], nargs="?", default="topics")
+    p_facets.add_argument("--limit", type=int, default=80)
+    p_facets.add_argument("--json", action="store_true")
+    p_facets.set_defaults(func=cmd_facets)
+
+    p_explain = subparsers.add_parser(
+        "explain", help="Explain why a file is here using local evidence."
+    )
+    p_explain.add_argument("path")
+    p_explain.add_argument("--json", action="store_true")
+    p_explain.set_defaults(func=cmd_explain)
+
     p_track = subparsers.add_parser(
         "track", help="Silent activity tracker (apps, documents, hours — all local)."
     )
@@ -1205,13 +1521,35 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_track.add_argument("--uninstall", action="store_true", help="Disarm and remove the tracker.")
     p_track.set_defaults(func=cmd_track)
 
+    p_activity = subparsers.add_parser(
+        "activity", help="Evidence collector status, privacy, shell integration, and ingestion."
+    )
+    p_activity.add_argument(
+        "action", choices=["status", "install", "uninstall", "pause", "resume",
+                          "session-start", "session-end", "settings", "ingest", "prune",
+                          "install-shell", "uninstall-shell", "command-start", "command-end"]
+    )
+    p_activity.add_argument("--json", action="store_true")
+    p_activity.add_argument("--privacy-mode", choices=["basic", "balanced", "deep"])
+    p_activity.add_argument("--command-capture", choices=["off", "redacted", "full"])
+    p_activity.add_argument("--screen-capture", choices=["off", "manual", "transitions"])
+    p_activity.add_argument("--retention-days", type=int)
+    p_activity.add_argument("--at", default=None, help="ISO time for a work-session boundary.")
+    p_activity.add_argument("--id", default="")
+    p_activity.add_argument("--cwd", default="")
+    p_activity.add_argument("--command", dest="command_text", default="")
+    p_activity.add_argument("--status", type=int)
+    p_activity.add_argument("--pid", type=int)
+    p_activity.add_argument("--tty", default="")
+    p_activity.set_defaults(func=cmd_activity)
+
     p_hours = subparsers.add_parser("hours", help="Tracked time rollups: per project, app, file.")
     p_hours.add_argument("--date", default=None, help="Day (YYYY-MM-DD, default today).")
     p_hours.add_argument("--json", action="store_true")
     p_hours.set_defaults(func=cmd_hours)
 
     p_bar = subparsers.add_parser(
-        "bar", help="Build (if needed) and launch the FileMemoryBar menu bar app."
+        "bar", help="Build (if needed) and launch the List menu bar app."
     )
     p_bar.add_argument("--rebuild", action="store_true", help="Force a rebuild.")
     p_bar.set_defaults(func=cmd_bar)

@@ -21,7 +21,11 @@ sys.path.insert(0, str(PROJECT_DIR))
 
 from file_memory_config import parse_datetime, set_base_dir  # noqa: E402
 from file_memory_ops import _resolve_organize_roots, _resolve_watch_roots  # noqa: E402
-from file_memory_storage import ensure_db, remember_file  # noqa: E402
+from file_memory_storage import (  # noqa: E402
+    ensure_db,
+    preview_cache_path,
+    remember_file,
+)
 
 
 class BaseDirTestCase(unittest.TestCase):
@@ -59,6 +63,14 @@ class TestNoLibrarySystemExit(BaseDirTestCase):
         conn = ensure_db()
         with self.assertRaises(FileNotFoundError):
             remember_file(conn, Path("/nonexistent/x.txt"), "s", "w", "", "", 3, "", "")
+
+    def test_preview_cache_identity_changes_with_source_revision(self) -> None:
+        path = self.make_file("capture.png", "first")
+        first = preview_cache_path(path)
+        path.write_text("a different image revision")
+        second = preview_cache_path(path)
+        self.assertNotEqual(first, second)
+        self.assertEqual(first.parent, self.tmp / "base" / "previews")
 
     def test_resolve_watch_roots_invalid_raises_valueerror(self) -> None:
         args = argparse.Namespace(path=["/nonexistent-root-xyz"], all=False)
@@ -834,6 +846,7 @@ class TestJsonCliOutput(BaseDirTestCase):
         entry = data["entries"][0]
         self.assertEqual(entry["linked_to"], "acme")
         self.assertEqual(entry["why"], "board prep")
+        self.assertEqual(data["preview"]["kind"], "binary")
         # Graph mapping: the file is evidence for today's journal claim.
         relations = {r["relation"] for r in data["relations"]}
         self.assertIn("evidence_for", relations)
@@ -841,6 +854,13 @@ class TestJsonCliOutput(BaseDirTestCase):
             str(r.get("to") or "") + str(r.get("from") or "") for r in data["relations"]
         )
         self.assertIn("Daily journal", journal_side)
+
+    def test_view_json_includes_readable_source_preview(self) -> None:
+        path = self.make_file("Feature.swift", "import Foundation\nstruct Feature {}\n").resolve()
+        data = self._run_cli(["view", str(path), "--json"])
+        self.assertEqual(data["preview"]["kind"], "source")
+        self.assertIn("struct Feature", data["preview"]["text"])
+        self.assertFalse(data["preview"]["truncated"])
 
 
 # ---------------------------------------------------------------------------
@@ -1078,6 +1098,53 @@ class TestJournal(BaseDirTestCase):
         self.assertTrue(path.exists())
         self.assertIsNotNone(journal_id)
 
+    def test_live_day_summary_is_readable_and_structured(self) -> None:
+        conn = ensure_db()
+        self._seed_day(conn)
+        rollup = {
+            "total_seconds": 5400,
+            "apps": [("Xcode", 3600), ("Preview", 1800)],
+            "projects": [("acme", 5400)],
+            "files": [],
+        }
+        worktrees = [{
+            "name": "file_memory", "changes": 2, "modified": 2,
+            "created": 0, "deleted": 0,
+            "files": ["bar/FileMemoryBar.swift", "file_memory_journal.py"],
+        }]
+        with mock.patch("file_memory_tracker.collect_time", return_value=rollup), \
+                mock.patch("file_memory_git.collect_git_activity", return_value=[]), \
+                mock.patch("file_memory_git.collect_worktree_activity", return_value=worktrees):
+            payload = file_memory_journal.build_day_summary(conn, _date.today())
+        self.assertEqual(payload["items_captured"], 2)
+        self.assertEqual(payload["screenshots"], 1)
+        self.assertEqual(payload["active_seconds"], 5400)
+        self.assertEqual(payload["active_time"], "1h 30m")
+        self.assertIn("Work centered on", payload["narrative"])
+        self.assertIn("Work still in motion", payload["narrative"])
+        self.assertEqual(len(payload["entries"]), 2)
+
+    def test_scribe_plist_is_periodic_local_and_low_impact(self) -> None:
+        parsed = plistlib.loads(plistlib.dumps(file_memory_journal._scribe_plist(180)))
+        self.assertEqual(parsed["Label"], file_memory_journal.SCRIBE_AGENT_LABEL)
+        self.assertTrue(parsed["RunAtLoad"])
+        self.assertEqual(parsed["StartInterval"], 180)
+        self.assertTrue(parsed["LowPriorityIO"])
+        argv = parsed["ProgramArguments"]
+        self.assertIn("day-summary", argv)
+        self.assertIn("--write", argv)
+        self.assertNotIn("--ai", argv)
+
+    def test_live_summary_cli_commands_are_wired(self) -> None:
+        from file_memory_cli import build_parser
+
+        summary = build_parser().parse_args(["day-summary", "--date", "2026-08-04", "--json"])
+        self.assertEqual(summary.date, "2026-08-04")
+        self.assertTrue(summary.json)
+        scribe = build_parser().parse_args(["scribe", "install", "--interval", "180"])
+        self.assertEqual(scribe.action, "install")
+        self.assertEqual(scribe.interval, 180)
+
 
 class TestGitCollector(BaseDirTestCase):
     def _make_repo(self) -> Path:
@@ -1110,6 +1177,19 @@ class TestGitCollector(BaseDirTestCase):
         self.assertEqual(entry["created"], 2)   # a.txt + b.txt both born today
         self.assertEqual(entry["deleted"], 0)
 
+    def test_collects_uncommitted_work_for_live_scribe(self) -> None:
+        import file_memory_git
+
+        repo = self._make_repo()
+        file_memory_git.add_repo(str(repo))
+        (repo / "a.txt").write_text("work in progress")
+        (repo / "draft.swift").write_text("new")
+        activity = file_memory_git.collect_worktree_activity()
+        self.assertEqual(len(activity), 1)
+        self.assertEqual(activity[0]["changes"], 2)
+        self.assertIn("a.txt", activity[0]["files"])
+        self.assertIn("draft.swift", activity[0]["files"])
+
     def test_capsule_includes_built_section_and_totals(self) -> None:
         import file_memory_git
 
@@ -1137,6 +1217,72 @@ class TestGitCollector(BaseDirTestCase):
         args = build_parser().parse_args(["journal", "--add-repo", "/tmp/x"])
         self.assertEqual(args.add_repo, "/tmp/x")
         self.assertTrue(build_parser().parse_args(["journal", "--list-repos"]).list_repos)
+
+    def test_project_inventory_matches_query_and_describes_layout(self) -> None:
+        import file_memory_git
+
+        root = self.tmp / "projects"
+        repo = root / "kist-alpha"
+        (repo / "Sources").mkdir(parents=True)
+        (repo / "README.md").write_text(
+            "# Kist Alpha\n\nA focused agent shell for testing project inventory answers.\n"
+        )
+        (repo / "Sources" / "main.swift").write_text("print(\"hello\")")
+        (repo / "Package.swift").write_text("// package")
+        (root / "unrelated-notes").mkdir()
+
+        projects = file_memory_git.discover_matching_projects(
+            "show me every kist project", roots=[root]
+        )
+        self.assertEqual([project["name"] for project in projects], ["kist-alpha"])
+        self.assertIn("agent shell", projects[0]["synopsis"])
+        self.assertIn("Sources", projects[0]["folders"])
+        self.assertIn("Package.swift", projects[0]["files"])
+        self.assertEqual(projects[0]["git_state"], "not a git repository")
+
+    def test_read_only_project_research_returns_answer_and_clickable_sources(self) -> None:
+        import file_memory_research
+
+        root = self.tmp / "projects"
+        repo = root / "kist-loop"
+        docs = repo / "docs"
+        docs.mkdir(parents=True)
+        (repo / "README.md").write_text(
+            "# Kist Loop\n\nA local orchestration loop for researched, verified work.\n"
+        )
+        (docs / "ARCHITECTURE.md").write_text(
+            "# Architecture\n\nResearch feeds planning, specialist builds, and independent review.\n"
+        )
+        with mock.patch.object(
+            file_memory_research,
+            "chat_complete",
+            return_value=(
+                f"# Project Research\nkist-loop coordinates researched and verified work.\n"
+                f"Exact location: {repo}",
+                "local",
+            ),
+        ):
+            result = file_memory_research.research_query(
+                "what is the kist-loop system", roots=[root]
+            )
+
+        self.assertIn("coordinates", result["summary"])
+        paths = {source["file_path"] for source in result["sources"]}
+        self.assertIn(str(repo / "README.md"), paths)
+        self.assertTrue(any(entry["file_path"] in paths for entry in result["entries"]))
+        self.assertFalse((self.tmp / "base" / "conversations").exists())
+
+    def test_research_command_is_wired_for_scoped_file_followups(self) -> None:
+        from file_memory_cli import build_parser
+
+        args = build_parser().parse_args([
+            "research", "explain this file", "--path", "/tmp/example.md", "--json",
+        ])
+        self.assertEqual(args.query, "explain this file")
+        self.assertEqual(args.path, "/tmp/example.md")
+        self.assertTrue(args.json)
+        scan = build_parser().parse_args(["research", "kist loop", "--scan-only"])
+        self.assertTrue(scan.scan_only)
 
 
 class TestChat(BaseDirTestCase):
@@ -1193,6 +1339,41 @@ class TestChat(BaseDirTestCase):
             messages = [{"role": "system", "content": "s"}]
             file_memory_chat.chat_turn(conn, messages, "taxes")
         self.assertTrue(any("tax documents 2026" in c for c in captured[0]))
+
+    def test_project_question_has_grounded_fallback_without_model(self) -> None:
+        conn = ensure_db()
+        project = {
+            "name": "kist-alpha", "path": "/tmp/kist-alpha",
+            "source_path": "/tmp/kist-alpha/README.md",
+            "synopsis": "Agent shell prototype", "branch": "main",
+            "latest": "2026-08-10|Ship search", "tracked_file_count": 12,
+            "git_state": "git repository",
+            "folders": ["Sources", "Tests"], "folder_count": 2,
+            "files": ["README.md", "Package.swift"], "top_level_file_count": 2,
+        }
+        with mock.patch("file_memory_git.discover_matching_projects", return_value=[project]), \
+                mock.patch.object(file_memory_chat, "chat_complete", return_value=(None, None)):
+            reply, sources = file_memory_chat.chat_turn(
+                conn, [{"role": "system", "content": "s"}],
+                "what were the kist projects",
+            )
+        self.assertIsNotNone(reply)
+        self.assertIn("kist-alpha", reply)
+        self.assertIn("Sources", reply)
+        self.assertEqual(sources[0]["kind"], "project")
+
+    def test_global_swift_search_routes_questions_to_file_results(self) -> None:
+        source = (PROJECT_DIR / "bar" / "FileMemoryBar.swift").read_text()
+        self.assertIn("runResearch(retrievalQuery)", source)
+        self.assertIn('["research", query, "--json", "--limit", "40"]', source)
+        self.assertIn('token.hasSuffix("find")', source)
+        self.assertIn("tokens.count >= 8 && !looksLikePath", source)
+        self.assertIn("Ask AI About This", source)
+        self.assertIn("Ask a follow-up about these grounded files…", source)
+        self.assertIn("researchFollowupSubmitted", source)
+        self.assertIn("showMode(.files)", source)
+        self.assertNotIn("composer.stringValue = query", source)
+        self.assertIn("generation == self.daysReloadGeneration", source)
 
 
 # ---------------------------------------------------------------------------
@@ -1343,6 +1524,7 @@ class TestUniversalProviders(BaseDirTestCase):
 # ---------------------------------------------------------------------------
 
 import file_memory_tracker as tracker  # noqa: E402
+import file_memory_activity as activity  # noqa: E402
 from datetime import datetime as _dt, timedelta as _td  # noqa: E402
 
 
@@ -1398,13 +1580,16 @@ class TestActivityTracker(BaseDirTestCase):
         self.assertEqual(rollup["files"][0][1], 7200)
         self.assertEqual(dict(rollup["apps"])["Safari"], 1800)
 
-    def test_blip_sessions_are_dropped(self) -> None:
+    def test_blip_sessions_are_preserved(self) -> None:
         conn = ensure_db()
         t0 = _dt.now()
         stored = tracker.store_sessions(conn, [
             {"app": "Finder", "title": None, "started": t0, "ended": t0, "seconds": 5},
         ])
-        self.assertEqual(stored, 0)
+        self.assertEqual(stored, 1)
+        self.assertEqual(
+            conn.execute("SELECT seconds FROM activity_sessions").fetchone()[0], 5
+        )
 
     def test_capsule_gains_time_section(self) -> None:
         conn = ensure_db()
@@ -1422,6 +1607,129 @@ class TestActivityTracker(BaseDirTestCase):
         self.assertIn("1h 00m", text)
         self.assertIn("smith-case", text)
 
+    def test_evidence_rollup_reports_unknown_gap_without_calling_it_idle(self) -> None:
+        conn = ensure_db()
+        t0 = _dt(2026, 8, 10, 9, 0, 0)
+        for seconds in (0, 5, 10, 70, 75):
+            activity.record_event(
+                conn, "snapshot", source=activity.NATIVE_SOURCE,
+                instance_id="native-1", occurred_at=t0 + _td(seconds=seconds),
+                app="Xcode", bundle_id="com.apple.dt.Xcode", idle_seconds=0,
+            )
+        activity.record_heartbeat(
+            conn, source=activity.NATIVE_SOURCE, instance_id="native-1",
+            started_at=t0, observed_at=t0 + _td(seconds=75), status="running",
+            permissions={"accessibility": True},
+        )
+        rollup = activity.activity_rollup(
+            conn, t0.date(), now=t0 + _td(seconds=75), ingest=False
+        )
+        self.assertEqual(rollup["observed_seconds"], 15)
+        self.assertEqual(rollup["engaged_seconds"], 15)
+        self.assertEqual(rollup["session_seconds"], 75)
+        self.assertEqual(rollup["unknown_seconds"], 60)
+        self.assertEqual(rollup["coverage_percent"], 20.0)
+        self.assertEqual(rollup["collector_status"], "healthy")
+
+    def test_evidence_interval_is_split_at_midnight(self) -> None:
+        conn = ensure_db()
+        t0 = _dt(2026, 8, 10, 23, 59, 55)
+        for seconds in (0, 5):
+            activity.record_event(
+                conn, "snapshot", source=activity.NATIVE_SOURCE,
+                instance_id="native-1", occurred_at=t0 + _td(seconds=seconds),
+                app="Terminal", idle_seconds=0,
+            )
+        prior = activity.activity_rollup(conn, t0.date(), now=t0 + _td(seconds=5), ingest=False)
+        self.assertEqual(prior["engaged_seconds"], 5)
+        self.assertEqual(prior["session_seconds"], 5)
+
+    def test_overlapping_collectors_do_not_double_count(self) -> None:
+        conn = ensure_db()
+        t0 = _dt(2026, 8, 10, 12, 0, 0)
+        for source in (activity.PYTHON_SOURCE, activity.NATIVE_SOURCE):
+            for seconds in (0, 5, 10):
+                activity.record_event(
+                    conn, "snapshot", source=source, instance_id=source,
+                    occurred_at=t0 + _td(seconds=seconds), app="List", idle_seconds=0,
+                )
+        rollup = activity.activity_rollup(conn, t0.date(), now=t0 + _td(seconds=10), ingest=False)
+        self.assertEqual(rollup["observed_seconds"], 10)
+        self.assertEqual(rollup["engaged_seconds"], 10)
+
+    def test_monotonic_time_survives_wall_clock_change(self) -> None:
+        conn = ensure_db()
+        day = _date(2026, 8, 10)
+        activity.record_event(
+            conn, "snapshot", source=activity.NATIVE_SOURCE, instance_id="clock",
+            occurred_at=_dt(2026, 8, 10, 10, 0, 0), monotonic_seconds=100,
+            app="Terminal", idle_seconds=0,
+        )
+        activity.record_event(
+            conn, "snapshot", source=activity.NATIVE_SOURCE, instance_id="clock",
+            occurred_at=_dt(2026, 8, 10, 9, 59, 0), monotonic_seconds=105,
+            app="Terminal", idle_seconds=0,
+        )
+        rollup = activity.activity_rollup(
+            conn, day, now=_dt(2026, 8, 10, 10, 0, 5), ingest=False
+        )
+        self.assertEqual(rollup["observed_seconds"], 5)
+
+    def test_cross_midnight_work_session_uses_evidence_but_not_engaged_time(self) -> None:
+        conn = ensure_db()
+        activity.record_event(
+            conn, "inferred_activity", source="list-reconstruction",
+            occurred_at=_dt(2026, 8, 9, 23, 0, 0), app="Git",
+            inferred=True, confidence=0.9,
+        )
+        for seconds in (0, 5):
+            activity.record_event(
+                conn, "snapshot", source=activity.NATIVE_SOURCE, instance_id="native",
+                occurred_at=_dt(2026, 8, 10, 1, 0, seconds),
+                monotonic_seconds=100 + seconds, app="Xcode", idle_seconds=0,
+            )
+        rollup = activity.activity_rollup(
+            conn, _date(2026, 8, 10), now=_dt(2026, 8, 10, 1, 0, 5), ingest=False
+        )
+        self.assertEqual(rollup["engaged_seconds"], 5)
+        self.assertEqual(rollup["work_session_started_at"], "2026-08-09T23:00:00")
+        self.assertEqual(rollup["work_session_seconds"], 7205)
+        activity.record_session_boundary(
+            conn, "end", at="2026-08-10T01:00:05"
+        )
+        ended = activity.current_work_session(
+            conn, now=_dt(2026, 8, 10, 1, 0, 5)
+        )
+        self.assertEqual(ended["seconds"], 0)
+
+    def test_spool_ingestion_is_idempotent_and_waits_for_complete_line(self) -> None:
+        import json as _json
+
+        conn = ensure_db()
+        spool = self.tmp / "base" / activity.SPOOL_RELATIVE_PATH
+        spool.parent.mkdir(parents=True, exist_ok=True)
+        event = {
+            "event_uuid": "fixed-event", "source": activity.NATIVE_SOURCE,
+            "event_type": "snapshot", "occurred_at": "2026-08-10T10:00:00",
+            "app": "List", "idle_seconds": 0,
+        }
+        encoded = _json.dumps(event)
+        spool.write_text(encoded, encoding="utf-8")
+        self.assertEqual(activity.ingest_spool(conn)["imported"], 0)
+        with open(spool, "a", encoding="utf-8") as handle:
+            handle.write("\n")
+        self.assertEqual(activity.ingest_spool(conn)["imported"], 1)
+        self.assertEqual(activity.ingest_spool(conn)["imported"], 0)
+
+    def test_shell_integration_is_installable_and_removable(self) -> None:
+        rc = self.tmp / ".zshrc"
+        rc.write_text("export TESTING=1\n", encoding="utf-8")
+        generated = activity.install_shell_integration(rc_path=rc)
+        self.assertTrue(generated.exists())
+        self.assertIn(activity.SHELL_BLOCK_BEGIN, rc.read_text(encoding="utf-8"))
+        self.assertTrue(activity.uninstall_shell_integration(rc_path=rc))
+        self.assertNotIn(activity.SHELL_BLOCK_BEGIN, rc.read_text(encoding="utf-8"))
+
     def test_tracker_plist_shape(self) -> None:
         import plistlib as _plistlib
 
@@ -1430,6 +1738,145 @@ class TestActivityTracker(BaseDirTestCase):
         self.assertEqual(parsed["Label"], tracker.TRACKER_AGENT_LABEL)
         self.assertTrue(parsed["KeepAlive"])
         self.assertIn("track", parsed["ProgramArguments"])
+
+    def test_activity_cli_command_text_does_not_overwrite_subcommand(self) -> None:
+        from file_memory_cli import build_parser
+
+        args = build_parser().parse_args([
+            "activity", "command-start", "--id", "one", "--cwd", "/tmp",
+            "--command", "swift test",
+        ])
+        self.assertEqual(args.command, "activity")
+        self.assertEqual(args.command_text, "swift test")
+
+
+class TestSemanticFilesystemLayer(BaseDirTestCase):
+    def test_topics_people_and_explanation_share_one_graph(self) -> None:
+        from file_memory_semantic import explain_file, semantic_facets
+
+        conn = ensure_db()
+        project = self.tmp / "project"
+        project.mkdir()
+        first = project / "brief.md"
+        second = project / "plan.md"
+        first.write_text("launch notes", encoding="utf-8")
+        second.write_text("implementation", encoding="utf-8")
+        remember_file(
+            conn, first, "Windows compatibility brief", "project planning",
+            "List Runtime", "", 4, "Windows,person:Ada,desktop", "",
+        )
+        remember_file(
+            conn, second, "Windows implementation plan", "project planning",
+            "List Runtime", "", 4, "Windows", "",
+        )
+        topics = semantic_facets(conn, "topics")["facets"]
+        people = semantic_facets(conn, "people")["facets"]
+        self.assertIn("Windows", {item["label"] for item in topics})
+        self.assertNotIn("desktop", {item["label"].lower() for item in topics})
+        self.assertIn("Ada", {item["label"] for item in people})
+        explanation = explain_file(conn, str(first))
+        self.assertEqual(explanation["project"], "List Runtime")
+        self.assertEqual(explanation["people"], ["Ada"])
+        self.assertTrue(any(item["path"] == str(second)
+                            for item in explanation["related"]))
+        self.assertTrue(explanation["evidence"])
+
+    def test_directory_move_migrates_every_catalog_path(self) -> None:
+        from file_memory_storage import migrate_path_tree
+
+        conn = ensure_db()
+        old = self.tmp / "old-project"
+        old.mkdir()
+        nested = old / "Sources"
+        nested.mkdir()
+        remembered = nested / "main.swift"
+        remembered.write_text("print(1)", encoding="utf-8")
+        remember_file(conn, remembered, "source", "test", "Mover", "", 3, "swift", "")
+        new = self.tmp / "renamed-project"
+        old.rename(new)
+        migrate_path_tree(conn, old, new)
+        expected = str(new / "Sources" / "main.swift")
+        self.assertIsNotNone(conn.execute(
+            "SELECT id FROM entries WHERE file_path=?", (expected,)
+        ).fetchone())
+        self.assertIsNotNone(conn.execute(
+            "SELECT id FROM memory_nodes WHERE file_path=? AND status='active'", (expected,)
+        ).fetchone())
+
+    def test_grounded_chat_sources_become_durable_relations(self) -> None:
+        from file_memory_chat import _remember_conversation
+
+        conn = ensure_db()
+        source = self.make_file("evidence.md", "important")
+        remember_file(conn, source, "project evidence", "test", "Project A", "", 4, "", "")
+        conversation = self.make_file("conversation.md", "you: explain it")
+        entry_id = _remember_conversation(
+            conn, conversation, "explain it",
+            [{"file_path": str(source), "name": source.name, "summary": "evidence"}],
+        )
+        self.assertIsNotNone(entry_id)
+        relation = conn.execute(
+            "SELECT id FROM memory_relations WHERE relation='discussed_in' AND status='active'"
+        ).fetchone()
+        self.assertIsNotNone(relation)
+
+    def test_retag_removes_stale_person_relationship(self) -> None:
+        from file_memory_cli import cmd_tag
+        from file_memory_semantic import semantic_facets
+
+        conn = ensure_db()
+        path = self.make_file("people.md", "notes")
+        remember_file(conn, path, "notes", "test", "Project", "", 3, "person:Ada", "")
+        self.assertIn("Ada", {item["label"] for item in semantic_facets(conn, "people")["facets"]})
+        cmd_tag(argparse.Namespace(path=str(path), tags="person:Grace", finder_tags=False))
+        people = {item["label"] for item in semantic_facets(conn, "people")["facets"]}
+        self.assertIn("Grace", people)
+        self.assertNotIn("Ada", people)
+
+    def test_native_ui_exposes_semantic_and_safe_file_actions(self) -> None:
+        source = (PROJECT_DIR / "bar" / "FileMemoryBar.swift").read_text()
+        for marker in [
+            "Why Is This Here?", "Quick Look", "Rename…", "Move To…",
+            "Duplicate", "New Folder…", "Move to Trash…",
+            "Undo Last File Action", 'loadFacets("topics"', 'loadFacets("people"',
+            "Activity & Privacy Inspector", 'caption: "Observed"',
+        ]:
+            with self.subTest(marker=marker):
+                self.assertIn(marker, source)
+
+    def test_native_ui_uses_the_native_perslis_physical_bridge(self) -> None:
+        source = (PROJECT_DIR / "bar" / "FileMemoryBar.swift").read_text()
+        build = (PROJECT_DIR / "bar" / "build-filememory-bar.sh").read_text()
+        for marker in [
+            "View Screen", "Check Link", "COBOL Terminal", "PerslisBridgeViewer",
+            "PerslisEstate", "PerslisTerminal", "vnc_port",
+            "Authenticated bridge · observe-only · signed evidence",
+        ]:
+            with self.subTest(marker=marker):
+                self.assertIn(marker, source + build)
+        self.assertNotIn("Kist Work Agent", source)
+        self.assertNotIn("WKWebView", source)
+        self.assertNotIn("http://127.0.0.1:8765/", source)
+        self.assertIn("NSAllowsLocalNetworking", build)
+        self.assertNotIn("NSAllowsArbitraryLoadsInWebContent", build)
+
+    def test_native_ui_has_fail_closed_perslis_network_control_plane(self) -> None:
+        source = (PROJECT_DIR / "bar" / "FileMemoryBar.swift").read_text()
+        for marker in [
+            'navItem("Network", symbol: "network", target: .network)',
+            "Perslis Physical Legacy Lab",
+            "OBSERVE-ONLY DEFAULT",
+            "Machine Registry  →  Policy Gate  →  Evidence Log  →  System Map",
+            ".perslis/physical-lab/machines.json",
+            "authorized_to_operate",
+            "baseline drive image required before modification",
+            "No network traffic occurs until Check Link or View Screen is explicitly chosen",
+            "There is no subnet scan and no machine write",
+            "DATA EXCHANGE & ROUTING", "TABLES & SHEETS", "GRAPH & ROUTES",
+            "JSON  ·  CSV  ·  SQL  ·  Excel XML", ".perslis/physical-lab/exports",
+        ]:
+            with self.subTest(marker=marker):
+                self.assertIn(marker, source)
 
 
 if __name__ == "__main__":
