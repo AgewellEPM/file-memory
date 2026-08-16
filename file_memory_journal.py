@@ -81,9 +81,47 @@ def _collect_learned(conn, day: date) -> list:
     return [r["label"] for r in rows]
 
 
-def _capsule_ai(day: date, rows: list, learned: list, git_activity: list) -> dict:
+def collect_terminal_sessions(conn, day: date) -> list:
+    """Terminal (Claude Code) work anchors for the day — the signal the journal
+    was blind to. Shared by the live day summary and the written journal so both
+    the timeline and the judgment see the same evidence."""
+    lower = datetime.combine(day, datetime.min.time()).isoformat()
+    upper = (datetime.combine(day, datetime.min.time()) + timedelta(days=1)).isoformat()
+    rows = conn.execute(
+        """
+        SELECT project_path, occurred_at, payload FROM activity_events
+        WHERE source='list-terminal'
+          AND datetime(occurred_at) >= datetime(?) AND datetime(occurred_at) < datetime(?)
+        ORDER BY datetime(occurred_at) ASC
+        """,
+        (lower, upper),
+    ).fetchall()
+    sessions = []
+    for event in rows:
+        try:
+            info = json.loads(event["payload"] or "{}")
+        except ValueError:
+            info = {}
+        project = event["project_path"] or info.get("project") or ""
+        sessions.append({
+            "project": Path(project).name if project else "",
+            "summary": (info.get("summary") or "").strip(),
+            "time": (event["occurred_at"] or "")[11:16],
+            "tool_uses": info.get("tool_uses") or 0,
+            "human_messages": info.get("human_messages") or 0,
+        })
+    return sessions
+
+
+def _capsule_ai(day: date, rows: list, learned: list, git_activity: list,
+                terminal_sessions: Optional[list] = None) -> dict:
     """One model call -> {theme, mission, status, decisions[], next[], lessons[]}.
-    Sections are skipped honestly when no provider answers."""
+    Sections are skipped honestly when no provider answers.
+
+    Terminal (Claude Code) sessions are first-class input here: they are usually
+    the strongest signal of what the day was actually driving at, so the day's
+    judgment must weigh them alongside captures and commits."""
+    terminal_sessions = terminal_sessions or []
     from file_memory_providers import complete_text
     from file_memory_ai import _extract_json
 
@@ -95,8 +133,9 @@ def _capsule_ai(day: date, rows: list, learned: list, git_activity: list) -> dic
     ]
     prompt = (
         f"You are compiling the user's private DAY CAPSULE for {day.isoformat()}. "
-        "Below: every file captured today (time, project, what, why) and facts "
-        "learned from conversations. Return ONLY a JSON object with keys:\n"
+        "Below: every file captured today (time, project, what, why), the "
+        "terminal (Claude Code) work sessions that usually carry the real intent, "
+        "and facts learned from conversations. Return ONLY a JSON object with keys:\n"
         '  "theme": short punchy title for the day (max 6 words),\n'
         '  "mission": one sentence, what the day was driving at,\n'
         '  "status": one of "productive", "exploratory", "quiet", "grinding",\n'
@@ -105,6 +144,13 @@ def _capsule_ai(day: date, rows: list, learned: list, git_activity: list) -> dic
         '  "lessons": array of up to 3 short lessons (may echo learned facts).\n'
         "Be direct and specific to the data. No markdown.\n\nCAPTURES:\n"
         + "\n".join(lines)
+        + (
+            "\n\nTERMINAL SESSIONS TODAY:\n" + "\n".join(
+                f"- {s.get('time', '')} [{s.get('project', '')}] {s.get('summary', '')}"
+                for s in terminal_sessions[:40] if s.get("summary")
+            )
+            if any(s.get("summary") for s in terminal_sessions) else ""
+        )
         + ("\n\nLEARNED:\n" + "\n".join(f"- {l}" for l in learned) if learned else "")
         + (
             "\n\nGIT COMMITS TODAY:\n" + "\n".join(
@@ -119,7 +165,10 @@ def _capsule_ai(day: date, rows: list, learned: list, git_activity: list) -> dic
     return data if isinstance(data, dict) else {}
 
 
-def compose_markdown(day: date, rows: list, capsule: dict, learned: list, conversations: int, git_activity: list) -> str:
+def compose_markdown(day: date, rows: list, capsule: dict, learned: list,
+                     conversations: int, git_activity: list,
+                     terminal_sessions: Optional[list] = None) -> str:
+    terminal_sessions = terminal_sessions or []
     status_icon = {"productive": "\U0001F7E2", "exploratory": "\U0001F50E",
                    "quiet": "\U0001F319", "grinding": "\U0001F9F1"}
     parts = [
@@ -140,7 +189,7 @@ def compose_markdown(day: date, rows: list, capsule: dict, learned: list, conver
         groups[_group_label(row)].append(row)
     total = max(1, len(rows))
 
-    if not rows and not git_activity:
+    if not rows and not git_activity and not terminal_sessions:
         parts.append("No files were created or captured on this day, and no commits landed.")
         parts.append("")
         return "\n".join(parts)
@@ -190,6 +239,20 @@ def compose_markdown(day: date, rows: list, capsule: dict, learned: list, conver
             for commit in repo["commits"]:
                 parts.append(f"- {commit['time']} \u2014 {commit['subject']}")
             parts.append("")
+
+    described_terminal = [s for s in terminal_sessions if s.get("summary")]
+    if described_terminal:
+        total_tools = sum(int(s.get("tool_uses") or 0) for s in terminal_sessions)
+        parts.append(
+            f"## \U0001F5A5 TERMINAL ({len(terminal_sessions)} session"
+            f"{'s' if len(terminal_sessions) != 1 else ''}"
+            f"{f', {total_tools} tool actions' if total_tools else ''})"
+        )
+        for session in described_terminal:
+            project = session.get("project") or ""
+            tag = f" [{project}]" if project else ""
+            parts.append(f"- {session.get('time', '')}{tag} \u2014 {session['summary']}")
+        parts.append("")
 
     if capsule.get("decisions"):
         parts.append("## \U0001F9E0 DECISIONS")
@@ -282,14 +345,17 @@ def _clean_fragment(value: str) -> str:
 def compose_live_narrative(day: date, rows: list, time_rollup: dict,
                            git_activity: list, worktrees: list,
                            learned: list, conversations: int,
-                           activity_timeline: Optional[list] = None) -> str:
+                           activity_timeline: Optional[list] = None,
+                           terminal_sessions: Optional[list] = None) -> str:
     """Write a factual, readable in-progress account with no model call.
 
     This runs every few minutes, so it deliberately stays deterministic and
     local. The formal evening capsule can still add model-authored theme and
     decisions, but the UI never has to fall back to a metadata dump.
     """
-    if not rows and not time_rollup.get("total_seconds") and not git_activity and not worktrees:
+    terminal_sessions = terminal_sessions or []
+    if (not rows and not time_rollup.get("total_seconds") and not git_activity
+            and not worktrees and not terminal_sessions):
         return (
             "The day is still quiet. List is watching for meaningful work—files, "
             "focused app sessions, conversations, and code changes—and will build "
@@ -379,6 +445,25 @@ def compose_live_narrative(day: date, rows: list, time_rollup: dict,
             f"{conversations} conversation{'s' if conversations != 1 else ''} also "
             "fed context back into the day’s memory."
         )
+    if terminal_sessions:
+        count = len(terminal_sessions)
+        described = []
+        for session in terminal_sessions:
+            summary = str(session.get("summary") or "").strip()
+            project = str(session.get("project") or "").strip()
+            if summary and project:
+                described.append(f"{summary} ({project})")
+            elif summary:
+                described.append(summary)
+            elif project:
+                described.append(project)
+            if len(described) >= 3:
+                break
+        lead = (f"{count} terminal session{'s' if count != 1 else ''} drove the "
+                "day's work")
+        if described:
+            lead += ": " + _human_join(described)
+        second_parts.append(lead + ".")
 
     first = " ".join(first_parts)
     return first + ("\n\n" + " ".join(second_parts) if second_parts else "")
@@ -409,6 +494,18 @@ def build_day_summary(conn, day: date) -> dict:
     record_inferred_markers(conn, day, entries=display_rows)
     if day == date.today():
         record_inferred_markers(conn, day - timedelta(days=1))
+    # Terminal sessions (Claude Code) are where the real work originates but
+    # were invisible to the journal. Fast path: no model call, cached/redacted
+    # summary only — the `terminal-scan` CLI fills real summaries out of band.
+    from file_memory_terminal import record_terminal_markers
+
+    try:
+        record_terminal_markers(conn, day, summarize=False)
+        if day == date.today():
+            record_terminal_markers(conn, day - timedelta(days=1), summarize=False)
+    except Exception:
+        # A transcript read must never break the day summary.
+        pass
     learned = _collect_learned(conn, day)
     git_activity = collect_git_activity(day)
     worktrees = collect_worktree_activity() if day == date.today() else []
@@ -419,7 +516,7 @@ def build_day_summary(conn, day: date) -> dict:
     activity_rows = conn.execute(
         """
         SELECT id, event_type, occurred_at, app, window_title, doc_path,
-               project_path, volume_path, inferred, payload
+               project_path, volume_path, inferred, payload, source
         FROM activity_events
         WHERE datetime(occurred_at) >= datetime(?) AND datetime(occurred_at) < datetime(?)
           AND event_type IN (
@@ -465,6 +562,9 @@ def build_day_summary(conn, day: date) -> dict:
         detail = command or inferred_detail or event["window_title"] or event["project_path"] \
             or (Path(raw_path).name if raw_path else "") or event["app"] or ""
         label = labels.get(event["event_type"], event["event_type"].replace("_", " ").title())
+        if event["source"] == "list-terminal":
+            label = "Terminal session"
+            detail = details.get("summary") or details.get("project") or detail
         if event["event_type"] == "app_activated" and event["app"]:
             label = event["app"]
         elif event["event_type"] == "file_changed" and raw_path:
@@ -497,6 +597,7 @@ def build_day_summary(conn, day: date) -> dict:
         """,
         (day.isoformat(),),
     ).fetchone()["c"]
+    terminal_sessions = collect_terminal_sessions(conn, day)
 
     topic_counts: Counter = Counter()
     topic_labels = {}
@@ -527,7 +628,8 @@ def build_day_summary(conn, day: date) -> dict:
                             for repo in git_activity + worktrees if repo})
     active_seconds = int(time_rollup.get("engaged_seconds")
                          or time_rollup.get("total_seconds") or 0)
-    signal = len(rows) + conversations * 2 + commits * 2 + min(working_changes, 5)
+    signal = (len(rows) + conversations * 2 + commits * 2 + min(working_changes, 5)
+              + len(terminal_sessions) * 2)
     collector_status = time_rollup.get("collector_status") or "unobserved"
     activity_signal = "Live" if collector_status == "healthy" else (
         "Gaps" if collector_status in {"stale", "legacy"} else collector_status.title()
@@ -538,11 +640,13 @@ def build_day_summary(conn, day: date) -> dict:
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "narrative": compose_live_narrative(
             day, rows, time_rollup, git_activity, worktrees, learned, conversations,
-            activity_timeline,
+            activity_timeline, terminal_sessions=terminal_sessions,
         ),
         "items_captured": len(display_rows),
         "screenshots": screenshots,
         "conversations": conversations,
+        "terminal_sessions": terminal_sessions,
+        "terminal_session_count": len(terminal_sessions),
         "notes": notes,
         "active_seconds": active_seconds,
         "active_time": _fmt_hours(active_seconds) if active_seconds else "—",
@@ -639,13 +743,25 @@ def write_journal(conn, day: date, *, use_ai: bool = True) -> tuple[Path, Option
         """,
         (day.isoformat(),),
     ).fetchone()["c"]
-    capsule = _capsule_ai(day, rows, learned, git_activity) if (use_ai and (rows or git_activity)) else {}
+    # Terminal work must be recorded before we read it, and must feed both the
+    # judgment and the written page — otherwise a day spent entirely in the
+    # terminal reads as empty.
+    try:
+        from file_memory_terminal import record_terminal_markers
+
+        record_terminal_markers(conn, day, summarize=False)
+    except Exception:
+        pass
+    terminal_sessions = collect_terminal_sessions(conn, day)
+    capsule = (_capsule_ai(day, rows, learned, git_activity, terminal_sessions)
+               if (use_ai and (rows or git_activity or terminal_sessions)) else {})
     capsule["_time"] = time_rollup
 
     path = journal_path_for(day)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        compose_markdown(day, rows, capsule, learned, conversations, git_activity),
+        compose_markdown(day, rows, capsule, learned, conversations, git_activity,
+                         terminal_sessions),
         encoding="utf-8",
     )
 

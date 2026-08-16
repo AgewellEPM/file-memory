@@ -727,6 +727,7 @@ def cmd_activity(args: argparse.Namespace) -> None:
         for arg_name, key in (
             ("privacy_mode", "privacy_mode"),
             ("command_capture", "command_capture"),
+            ("conversation_capture", "conversation_capture"),
             ("screen_capture", "screen_capture"),
         ):
             value = getattr(args, arg_name, None)
@@ -739,6 +740,25 @@ def cmd_activity(args: argparse.Namespace) -> None:
         return
     if action == "ingest":
         print(_json.dumps(ingest_spool(conn), ensure_ascii=False))
+        return
+    if action == "terminal-scan":
+        from file_memory_terminal import scan_recent
+
+        report = scan_recent(conn, days=args.days or 1, summarize=not args.no_summarize)
+        print(_json.dumps(report, ensure_ascii=False))
+        return
+    if action == "terminal-install":
+        from file_memory_terminal import install_terminal_scan_agent
+
+        path = install_terminal_scan_agent()
+        print(f"Terminal-scan scheduled (hourly, local-only): {path}")
+        return
+    if action == "terminal-uninstall":
+        from file_memory_terminal import uninstall_terminal_scan_agent
+
+        removed = uninstall_terminal_scan_agent()
+        print("Terminal-scan schedule removed." if removed
+              else "Terminal-scan schedule was not installed.")
         return
     if action == "prune":
         print(f"Pruned {prune_activity(conn, retention_days=args.retention_days)} activity events.")
@@ -1527,13 +1547,20 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_activity.add_argument(
         "action", choices=["status", "install", "uninstall", "pause", "resume",
                           "session-start", "session-end", "settings", "ingest", "prune",
-                          "install-shell", "uninstall-shell", "command-start", "command-end"]
+                          "install-shell", "uninstall-shell", "command-start", "command-end",
+                          "terminal-scan", "terminal-install", "terminal-uninstall"]
     )
     p_activity.add_argument("--json", action="store_true")
     p_activity.add_argument("--privacy-mode", choices=["basic", "balanced", "deep"])
     p_activity.add_argument("--command-capture", choices=["off", "redacted", "full"])
+    p_activity.add_argument("--conversation-capture",
+                            choices=["off", "counts", "redacted", "summarized", "full"])
     p_activity.add_argument("--screen-capture", choices=["off", "manual", "transitions"])
     p_activity.add_argument("--retention-days", type=int)
+    p_activity.add_argument("--days", type=int, default=None,
+                            help="terminal-scan: how many days back to backfill (default 1).")
+    p_activity.add_argument("--no-summarize", action="store_true",
+                            help="terminal-scan: skip the local-model summary pass.")
     p_activity.add_argument("--at", default=None, help="ISO time for a work-session boundary.")
     p_activity.add_argument("--id", default="")
     p_activity.add_argument("--cwd", default="")

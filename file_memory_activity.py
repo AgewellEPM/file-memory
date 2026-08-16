@@ -68,6 +68,7 @@ def activity_settings() -> dict:
         "paused": False,
         "privacy_mode": "balanced",
         "command_capture": "redacted",
+        "conversation_capture": "summarized",
         "screen_capture": "off",
         "watch_external_volumes": True,
         "watch_roots": ["~/Desktop", "~/Documents", "~/Downloads"],
@@ -91,6 +92,10 @@ def save_activity_settings(updates: dict) -> dict:
         raise ValueError("privacy_mode must be basic, balanced, or deep")
     if merged.get("command_capture") not in {"off", "redacted", "full"}:
         raise ValueError("command_capture must be off, redacted, or full")
+    if merged.get("conversation_capture") not in {"off", "counts", "redacted", "summarized", "full"}:
+        raise ValueError(
+            "conversation_capture must be off, counts, redacted, summarized, or full"
+        )
     if merged.get("screen_capture") not in {"off", "transitions", "manual"}:
         raise ValueError("screen_capture must be off, transitions, or manual")
     save_config_value("activity", merged)
@@ -886,6 +891,14 @@ def prune_activity(conn, *, retention_days: Optional[int] = None) -> int:
                 except OSError:
                     pass
     conn.commit()
+    # Terminal-session anchors are pruned above (source-agnostic delete); prune
+    # the parallel summary cache on the same retention so it can't grow forever.
+    try:
+        from file_memory_terminal import prune_summary_cache
+
+        prune_summary_cache(retention_days=days)
+    except Exception:
+        pass
     return cur.rowcount
 
 
