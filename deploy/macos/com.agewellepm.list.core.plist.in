@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.agewellepm.list.core</string>
+  <key>ProgramArguments</key>
+  <array><string>__CORE_BINARY__</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>LIST_CORE_DATA_DIR</key><string>__DATA_DIR__</string>
+    <key>LIST_LEGACY_CATALOG</key><string>__LEGACY_CATALOG__</string>
+    <key>LIST_PERSLIS_REGISTRY</key><string>__PERSLIS_REGISTRY__</string>
+    <key>LIST_BRIDGE_SECRET_FILE</key><string>__SECRET_FILE__</string>
+    <key>LIST_CORE_BIND</key><string>127.0.0.1:47321</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key>
+  <dict><key>SuccessfulExit</key><false/></dict>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>__LOG_DIR__/list-core.log</string>
+  <key>StandardErrorPath</key><string>__LOG_DIR__/list-core.error.log</string>
+  <key>ThrottleInterval</key><integer>5</integer>
+</dict>
+</plist>

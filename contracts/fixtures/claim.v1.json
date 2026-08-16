@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "list.claim.v1",
+  "id": "claim-result-count",
+  "jobId": "job-demo",
+  "statement": "LIST found 2 grounded matches in 120 examined records.",
+  "claimType": "calculated",
+  "evidenceIds": ["evidence-1", "evidence-2"],
+  "confidence": 1.0,
+  "calculation": "count(matching evidence) = 2; examined records = 120",
+  "limitations": ["Only authorized sources were examined."],
+  "createdAt": "2026-08-11T12:00:00Z"
+}

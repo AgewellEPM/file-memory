@@ -1,0 +1,32 @@
+[Unit]
+Description=LIST Core
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=list
+Group=list
+EnvironmentFile=-/etc/list/core.env
+Environment=LIST_CORE_DATA_DIR=/var/lib/list
+Environment=LIST_CORE_BIND=127.0.0.1:47321
+ExecStart=/opt/list/current/list-core
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/list /var/log/list
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

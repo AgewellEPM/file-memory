@@ -1,0 +1,24 @@
+{
+  "schemaVersion": "list.job.v1",
+  "id": "job-local-1",
+  "organizationId": "org-local",
+  "question": "What did we work on today?",
+  "status": "queued",
+  "currentStage": "queued",
+  "timeRange": null,
+  "projectIds": [],
+  "personIds": [],
+  "systemIds": [],
+  "permissionPolicy": {
+    "mode": "observe",
+    "denyUnknownOperations": true,
+    "requireReadOnlyReceipt": true
+  },
+  "createdAt": "2026-08-11T12:00:00Z",
+  "updatedAt": "2026-08-11T12:00:00Z",
+  "sourcesConsulted": 0,
+  "recordsExamined": 0,
+  "warnings": [],
+  "answer": null,
+  "evidenceIds": []
+}

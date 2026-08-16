@@ -1,0 +1,90 @@
+name: LIST CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contracts-and-core:
+    name: Core · ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test contracts and core
+        run: cargo test -p list-contracts -p list-core
+      - name: Compile Windows service integration
+        if: runner.os == 'Windows'
+        run: cargo check -p list-core --all-targets
+      - name: Check Linux installer and unit
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          shellcheck scripts/*.sh
+          bash -n scripts/*.sh
+          systemd-analyze verify deploy/linux/list-core.service
+      - name: Check macOS installer and native adapter
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          shellcheck scripts/*.sh
+          bash -n scripts/*.sh
+          plutil -lint deploy/macos/com.agewellepm.list.core.plist.in
+          cd bar
+          ./build-filememory-bar.sh
+          codesign --verify --deep --strict List.app
+
+  desktop:
+    name: Windows/Linux desktop · ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/list-desktop/package-lock.json
+      - name: Linux desktop dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Prepare LIST Core sidecar
+        shell: bash
+        run: ./scripts/prepare-sidecar.sh
+      - name: Install frontend dependencies
+        working-directory: apps/list-desktop
+        run: npm ci
+      - name: Build shared frontend
+        working-directory: apps/list-desktop
+        run: npm run build
+      - name: Compile native desktop shell
+        working-directory: apps/list-desktop
+        run: npm run tauri build -- --debug --no-bundle
+
+  python-regression:
+    name: Existing File Memory regression
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Python regression suite
+        run: python3 -m unittest discover -s tests

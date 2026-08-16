@@ -1,0 +1,27 @@
+{
+  "schemaVersion": "list.evidence.v1",
+  "id": "evidence-local-file-1",
+  "organizationId": "org-local",
+  "networkId": null,
+  "machineId": "mac-local",
+  "environmentId": "desktop",
+  "applicationId": "list",
+  "sourceSystem": "file_memory",
+  "sourceKind": "file",
+  "originalLocation": "/Users/example/report.md",
+  "observedAt": "2026-08-11T12:00:00Z",
+  "capturedAt": "2026-08-11T12:00:01Z",
+  "contentHash": null,
+  "extractionMethod": "legacy-catalog-read-only",
+  "permissionsUsed": ["local-files-read"],
+  "readOnlyStatus": "verified",
+  "writeOccurred": false,
+  "confidence": 1.0,
+  "title": "report.md",
+  "summary": "Grounded local report",
+  "projectIds": ["project-list"],
+  "personIds": [],
+  "topicIds": ["topic-evidence"],
+  "metadata": {}
+}
+

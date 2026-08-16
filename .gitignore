@@ -2,3 +2,8 @@ __pycache__/
 *.pyc
 .DS_Store
 bar/FileMemoryBar.app/
+bar/List.app/
+target/
+apps/list-desktop/node_modules/
+apps/list-desktop/dist/
+apps/list-desktop/src-tauri/binaries/

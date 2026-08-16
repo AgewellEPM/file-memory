@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://list.enterprise/contracts/jobs/v1/job-event.schema.json",
+  "title": "LIST durable job event v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "id", "jobId", "sequence", "stage", "message", "createdAt"],
+  "properties": {
+    "schemaVersion": { "const": "list.job-event.v1" },
+    "id": { "type": "string", "minLength": 1 },
+    "jobId": { "type": "string", "minLength": 1 },
+    "sequence": { "type": "integer", "minimum": 1 },
+    "stage": { "type": "string", "minLength": 1 },
+    "message": { "type": "string", "minLength": 1 },
+    "createdAt": { "type": "string", "format": "date-time" },
+    "metadata": { "type": "object" }
+  }
+}
+

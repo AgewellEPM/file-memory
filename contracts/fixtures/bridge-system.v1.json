@@ -1,0 +1,17 @@
+{
+  "schemaVersion": "list.bridge-system.v1",
+  "id": "system-pos-01",
+  "organizationId": "org-local",
+  "networkId": "warehouse",
+  "machineId": "pos-01",
+  "displayName": "KistMart POS98",
+  "operatingSystem": "Windows 98",
+  "applications": ["KistMart POS98"],
+  "state": "available-for-extraction",
+  "readOnlyStatus": "verified",
+  "capabilities": ["observe", "extract"],
+  "lastObservedAt": "2026-08-11T12:00:00Z",
+  "blockers": [],
+  "contractVersions": ["list.bridge-system.v1"],
+  "bridgeId": "bridge-warehouse-01"
+}

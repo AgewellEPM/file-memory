@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://list.enterprise/contracts/jobs/v1/job.schema.json",
+  "title": "LIST durable query job v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "id", "organizationId", "question", "status", "currentStage", "permissionPolicy", "createdAt", "updatedAt", "sourcesConsulted", "recordsExamined", "warnings", "evidenceIds"],
+  "properties": {
+    "schemaVersion": { "const": "list.job.v1" },
+    "id": { "type": "string", "minLength": 1 },
+    "organizationId": { "type": "string", "minLength": 1 },
+    "question": { "type": "string", "minLength": 1 },
+    "status": { "enum": ["queued", "running", "paused", "cancelled", "complete", "complete-with-warnings", "failed"] },
+    "currentStage": { "enum": ["queued", "discovering-sources", "reading-systems", "extracting-records", "verifying-results", "building-analysis", "complete", "paused", "cancelled", "failed"] },
+    "timeRange": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["from", "to"],
+      "properties": {
+        "from": { "type": ["string", "null"], "format": "date-time" },
+        "to": { "type": ["string", "null"], "format": "date-time" }
+      }
+    },
+    "projectIds": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+    "personIds": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+    "systemIds": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+    "permissionPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "denyUnknownOperations", "requireReadOnlyReceipt"],
+      "properties": {
+        "mode": { "enum": ["observe", "isolated-lab", "operate"] },
+        "denyUnknownOperations": { "type": "boolean" },
+        "requireReadOnlyReceipt": { "type": "boolean" }
+      }
+    },
+    "createdAt": { "type": "string", "format": "date-time" },
+    "updatedAt": { "type": "string", "format": "date-time" },
+    "sourcesConsulted": { "type": "integer", "minimum": 0 },
+    "recordsExamined": { "type": "integer", "minimum": 0 },
+    "warnings": { "type": "array", "items": { "type": "string" } },
+    "answer": { "type": ["string", "null"] },
+    "evidenceIds": { "type": "array", "items": { "type": "string" }, "uniqueItems": true }
+  }
+}
+
