@@ -19,154 +19,19 @@ from file_memory_config import (
     iso_now,
 )
 from file_memory_search import tokenize
+from file_memory_scoring import (
+    DECAY_HALF_LIFE_DAYS, DEFAULT_TEMPERATURE, MAX_TEMPERATURE, MIN_TEMPERATURE,
+    DECAYED_MIN_TEMPERATURE, NODE_RELATION_WEIGHTS, VALID_RELATIONS,
+    _parse_iso, _coalesce_temp, _normalize_relation, _relation_weight,
+    _decayed_temperature, _recency_bonus, _text_score, _clamp_confidence,
+)
+from file_memory_fs_meta import (
+    PREVIEW_IMAGE_EXTS, FINDER_TAGS_XATTR, preview_cache_path, ensure_preview_cache,
+    _read_finder_tags, publish_finder_tags, xattr_get,
+    _load_metadata_sidecar, _write_metadata_sidecar,
+)
 
-DECAY_HALF_LIFE_DAYS = 14.0
-DEFAULT_TEMPERATURE = 3.0
-MAX_TEMPERATURE = 5.0
-MIN_TEMPERATURE = 1.0
-DECAYED_MIN_TEMPERATURE = 0.6
 WALK_MAX_DEPTH = 2
-
-PREVIEW_IMAGE_EXTS = {
-    ".png", ".jpg", ".jpeg", ".gif", ".heic", ".webp", ".tiff", ".bmp", ".avif",
-}
-
-
-def preview_cache_path(path: Path) -> Path:
-    """Stable, app-readable preview path for a captured image.
-
-    Desktop/Documents TCC access is tied to the code signature on macOS. A
-    development rebuild can therefore leave the GUI able to see a catalog row
-    but unable to decode the original image. The capture process stores a
-    derived thumbnail under List's own data directory so the journal remains
-    visual across rebuilds. The digest intentionally includes the source path,
-    size, and mtime so replacing an image cannot show a stale preview.
-    """
-    try:
-        stat = path.stat()
-        identity = f"{path.resolve()}\0{stat.st_size}\0{stat.st_mtime_ns}"
-    except OSError:
-        identity = str(path.expanduser())
-    digest = hashlib.sha256(identity.encode("utf-8", errors="surrogateescape")).hexdigest()
-    return _resolve_base_dir() / "previews" / f"{digest}.png"
-
-
-def ensure_preview_cache(path: Path) -> Optional[Path]:
-    """Create a bounded PNG preview without changing the original file."""
-    if path.suffix.lower() not in PREVIEW_IMAGE_EXTS or not path.is_file():
-        return None
-    target = preview_cache_path(path)
-    if target.is_file() and target.stat().st_size > 0:
-        return target
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_suffix(".pending.png")
-    try:
-        result = subprocess.run(
-            ["/usr/bin/sips", "-s", "format", "png", "-Z", "1200",
-             str(path), "--out", str(temporary)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=20,
-            check=False,
-        )
-        if result.returncode == 0 and temporary.is_file() and temporary.stat().st_size > 0:
-            temporary.replace(target)
-            return target
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    try:
-        temporary.unlink(missing_ok=True)
-    except OSError:
-        pass
-    return None
-
-NODE_RELATION_WEIGHTS = {
-    "supports": 1.25,
-    "refines": 1.45,
-    "depends_on": 1.05,
-    "supersedes": 1.75,
-    "about": 0.35,
-    "related_to": 0.9,
-    "relates_to": 0.7,
-    "evidence_for": 1.1,
-    "contradicts": -2.75,
-    "belongs_to": 1.2,
-    # A day is a useful facet but a terrible relevance bridge: otherwise one
-    # matching file makes every unrelated file captured that day a search
-    # result. Date recall is handled by explicit filters instead.
-    "captured_on": 0.0,
-    "has_topic": 1.0,
-    "involves": 1.15,
-    "discussed_in": 1.1,
-    "opened_with": 0.75,
-    "created_during": 1.0,
-    "modified_during": 1.0,
-    "derived_from": 1.25,
-}
-
-VALID_RELATIONS = set(NODE_RELATION_WEIGHTS.keys())
-
-
-def _parse_iso(value: Optional[str]) -> Optional[datetime]:
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(value)
-    except ValueError:
-        return None
-
-
-def _coalesce_temp(value: Optional[float]) -> float:
-    if value is None:
-        return DEFAULT_TEMPERATURE
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError):
-        return DEFAULT_TEMPERATURE
-    return max(MIN_TEMPERATURE, min(MAX_TEMPERATURE, parsed))
-
-
-def _normalize_relation(raw: str) -> str:
-    return raw.strip().lower().replace("-", "_")
-
-
-def _relation_weight(raw: str) -> float:
-    return NODE_RELATION_WEIGHTS.get(_normalize_relation(raw), 0.35)
-
-
-def _decayed_temperature(last_touched: Optional[str], temperature: Optional[float]) -> float:
-    base = _coalesce_temp(temperature)
-    last = _parse_iso(last_touched)
-    if last is None:
-        return base
-
-    age_days = (datetime.now() - last).total_seconds() / 86400.0
-    if age_days <= 0:
-        return base
-
-    half_life_factor = math.exp(-age_days / DECAY_HALF_LIFE_DAYS * math.log(2.0))
-    return max(DECAYED_MIN_TEMPERATURE, round(base * half_life_factor, 4))
-
-
-def _recency_bonus(saved_at: Optional[str]) -> float:
-    parsed = _parse_iso(saved_at)
-    if parsed is None:
-        return 0.0
-    age_days = (datetime.now() - parsed).total_seconds() / 86400.0
-    if age_days <= 0:
-        return 1.0
-    return max(0.0, 1.0 - age_days / 180.0)
-
-
-def _text_score(text: str, terms: list[str], weight: float = 1.0) -> float:
-    if not text or not terms:
-        return 0.0
-    lowered = text.lower()
-    score = 0.0
-    for token in terms:
-        if token and token in lowered:
-            score += weight
-    return score
 
 
 def ensure_entries_schema(conn: sqlite3.Connection) -> None:
@@ -413,77 +278,6 @@ def ensure_graph_schema(conn: sqlite3.Connection) -> None:
     conn.execute("UPDATE memory_nodes SET touch_count=COALESCE(touch_count, 0) WHERE touch_count IS NULL")
 
 
-FINDER_TAGS_XATTR = "com.apple.metadata:_kMDItemUserTags"
-
-
-def _read_finder_tags(path: Path) -> list[str]:
-    try:
-        out = subprocess.run(
-            ["xattr", "-px", FINDER_TAGS_XATTR, str(path)],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=5,
-        ).stdout
-        import plistlib
-
-        data = bytes.fromhex("".join(out.split()))
-        tags = plistlib.loads(data)
-        return [str(t) for t in tags] if isinstance(tags, list) else []
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError, ValueError):
-        return []
-
-
-def publish_finder_tags(path: Path, tags_csv: str) -> bool:
-    """Merge our tags into the file's native Finder tags.
-
-    This is the bridge to macOS-native search: Spotlight indexes
-    _kMDItemUserTags, so AI-generated tags become findable from Cmd+Space /
-    Finder and visible in Get Info. Existing user tags (which may carry
-    "Name\\ncolor" suffixes) are preserved; comparison is on the name part,
-    case-insensitively. Never raises — capture must not fail over cosmetics.
-    """
-    new_tags = [t.strip() for t in (tags_csv or "").split(",") if t.strip()]
-    if not new_tags:
-        return False
-    try:
-        existing = _read_finder_tags(path)
-        seen = {tag.split("\n", 1)[0].lower() for tag in existing}
-        merged = existing + [t for t in new_tags if t.lower() not in seen]
-        if merged == existing:
-            return True
-
-        import plistlib
-
-        blob = plistlib.dumps(merged, fmt=plistlib.FMT_BINARY)
-        subprocess.run(
-            ["xattr", "-wx", FINDER_TAGS_XATTR, blob.hex(), str(path)],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            timeout=5,
-        )
-        return True
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
-        print(f"[file_memory] WARNING: could not write Finder tags on {path}: {exc}", file=sys.stderr)
-        return False
-
-
-def xattr_get(path: Path, attr: str) -> Optional[str]:
-    try:
-        out = subprocess.run(
-            ["xattr", "-p", attr, str(path)],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        ).stdout.strip()
-        return out if out else None
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return None
-
-
 def upsert_file_record(conn: sqlite3.Connection, path: Path, *, indexed_at: Optional[str] = None) -> None:
     stat = path.stat()
     now = indexed_at or iso_now()
@@ -499,81 +293,6 @@ def upsert_file_record(conn: sqlite3.Connection, path: Path, *, indexed_at: Opti
         """,
         (str(path), stat.st_size, stat.st_ino, stat.st_mtime, now, now),
     )
-
-
-def _load_metadata_sidecar(path: Path) -> Optional[dict]:
-    sidecar = _metadata_sidecar_path(path)
-    try:
-        with open(sidecar, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
-        return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError):
-        return None
-
-
-def _write_metadata_sidecar(
-    path: Path,
-    *,
-    entry_id: Optional[int],
-    summary: str,
-    why: str,
-    linked_to: str,
-    origin: str,
-    importance: int,
-    tags: str,
-    notes: str,
-    saved_at: str,
-) -> None:
-    sidecar = _metadata_sidecar_path(path)
-    payload: dict[str, object] = {
-        "file_path": str(path),
-        "history": [],
-        "updated_at": saved_at,
-    }
-    if existing := _load_metadata_sidecar(path):
-        if isinstance(existing, dict) and existing.get("file_path") == str(path):
-            payload = existing
-            payload.setdefault("history", [])
-            if not isinstance(payload["history"], list):
-                payload["history"] = []
-        else:
-            payload = {
-                "file_path": str(path),
-                "history": [],
-                "updated_at": saved_at,
-            }
-
-    history = payload["history"]
-    if not isinstance(history, list):
-        history = []
-
-    new_entry = {
-        "entry_id": entry_id,
-        "summary": summary,
-        "why": why,
-        "linked_to": linked_to,
-        "origin": origin,
-        "importance": importance,
-        "tags": tags,
-        "notes": notes,
-        "saved_at": saved_at,
-    }
-    history = [entry for entry in history if isinstance(entry, dict)]
-    history.insert(0, new_entry)
-    payload["history"] = history[:30]
-    payload["updated_at"] = saved_at
-
-    try:
-        sidecar.parent.mkdir(parents=True, exist_ok=True)
-        with open(sidecar, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2)
-    except OSError as exc:
-        # The sidecar is the DB-independent recovery copy — losing it must
-        # be visible, not silent. The DB entry itself already committed.
-        print(
-            f"[file_memory] WARNING: could not write metadata sidecar for {path}: {exc}",
-            file=sys.stderr,
-        )
 
 
 def _ensure_file_node(conn: sqlite3.Connection, path: Path, now: str) -> int:
@@ -859,16 +578,6 @@ def _build_claim_context(linked_to: str, origin: str) -> str:
     if linked:
         return linked
     return origin_value
-
-
-def _clamp_confidence(raw: Optional[float]) -> float:
-    if raw is None:
-        return 3.0
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        return 3.0
-    return max(1.0, min(5.0, value))
 
 
 def touch_node(conn: sqlite3.Connection, node_id: int, bump: float = 0.2) -> None:
