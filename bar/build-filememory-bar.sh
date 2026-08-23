@@ -63,7 +63,7 @@ cat > "$APP/Contents/Library/LaunchAgents/com.list.activity-collector.plist" <<'
 PLIST
 
 swiftc -O -o "$APP/Contents/Library/LoginItems/ListActivityCollector.app/Contents/MacOS/ListActivityCollector" ListActivityCollector.swift
-swiftc -O -o "$APP/Contents/MacOS/List" ListCoreClient.swift FileMemoryBar.swift
+swiftc -O -o "$APP/Contents/MacOS/List" ListCoreClient.swift NotesView.swift AIHistoryView.swift FileMemoryBar.swift
 PERSLIS_VIEWER="${PERSLIS_VIEWER_BINARY:-$HOME/perslis-vanilla-wt/.build/release/perslis-bridge-viewer}"
 if [[ -x "$PERSLIS_VIEWER" ]]; then
     cp "$PERSLIS_VIEWER" "$APP/Contents/MacOS/PerslisBridgeViewer"

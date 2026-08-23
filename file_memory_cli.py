@@ -32,6 +32,7 @@ import sys
 
 from file_memory_agent import cmd_agent, cmd_bar, cmd_launcher
 from file_memory_chat import cmd_chat
+from file_memory_notes import cmd_notes
 from file_memory_config import FILE_MEMORY_VERSION
 from file_memory_doctor import cmd_doctor
 from file_memory_journal import cmd_day_summary, cmd_journal, cmd_scribe
@@ -75,6 +76,7 @@ from file_memory_storage import (
 from file_memory_cli_catalog import (
     cmd_capture,
     cmd_index,
+    cmd_recontext,
     cmd_remember,
     cmd_watch,
     _watch_capture_one,
@@ -540,6 +542,39 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_capture.add_argument("--no-finder-tags", action="store_false", dest="finder_tags", help="Skip writing native Finder tags (Spotlight) on capture.")
     p_capture.set_defaults(func=cmd_capture)
 
+    p_recontext = subparsers.add_parser(
+        "recontext",
+        help="Backfill 'what I was doing' context onto captured screenshots (rewrites why).",
+    )
+    p_recontext.add_argument("--limit", type=int, default=0, help="Max screenshots to update (0 = all).")
+    p_recontext.add_argument("--force", action="store_true", help="Rewrite even non-generic why values.")
+    p_recontext.set_defaults(func=cmd_recontext)
+
+    from file_memory_ai_history import cmd_ai_history
+    p_aih = subparsers.add_parser(
+        "ai-history",
+        help="AI build history (Time Machine + GitHub for AI edits): scan/projects/files/file/timeline.",
+    )
+    p_aih.add_argument("action",
+                       choices=["scan", "projects", "files", "file", "timeline", "buckets", "restore"],
+                       help="What to do.")
+    p_aih.add_argument("target", nargs="?", default="",
+                       help="Project (files/timeline/buckets) or file path (file/restore).")
+    p_aih.add_argument("--at", default="",
+                       help="restore: reconstruct the file as of this ISO instant (default latest).")
+    p_aih.add_argument("--write", action="store_true",
+                       help="restore: write reconstructed content to disk (backs up current first).")
+    p_aih.add_argument("--force", action="store_true",
+                       help="restore --write: allow overwriting even when the base snapshot may be truncated.")
+    p_aih.add_argument("--json", action="store_true", help="Emit compact JSON (for the UI).")
+    p_aih.add_argument("--limit", type=int, default=0, help="Max rows (0 = sensible default).")
+    p_aih.add_argument("--rebuild", action="store_true", help="scan: wipe and re-ingest from scratch.")
+    p_aih.add_argument("--hour", default="",
+                       help="timeline: drill into one hour (YYYY-MM-DDTHH prefix).")
+    p_aih.add_argument("--granularity", choices=["hour", "day"], default="hour",
+                       help="buckets: bin by hour (default) or day.")
+    p_aih.set_defaults(func=cmd_ai_history)
+
     p_relate = subparsers.add_parser("relate", help="Create a typed relation between two existing entries.")
     p_relate.add_argument("--from", dest="source", required=True, help="Source entry ID or file path.")
     p_relate.add_argument("--to", dest="target", required=True, help="Target entry ID or file path.")
@@ -664,6 +699,29 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_chat.add_argument("message", nargs="*", help="One-shot message; omit for interactive chat.")
     p_chat.add_argument("--json", action="store_true", help="Machine-readable one-shot output (for UIs).")
     p_chat.set_defaults(func=cmd_chat)
+
+    p_notes = subparsers.add_parser(
+        "notes", help="First-class notes with local semantic search (for UIs)."
+    )
+    p_notes.add_argument(
+        "action",
+        choices=["create", "list", "get", "update", "delete", "related", "search", "reembed"],
+    )
+    p_notes.add_argument("--id", default=None, help="Note id (get/update/delete/related).")
+    p_notes.add_argument("--title", default=None, help="Note title (create/update).")
+    p_notes.add_argument("--body", default=None, help="Note body (create/update).")
+    p_notes.add_argument("--tags", default=None, help="Comma-separated tags (create/update).")
+    p_notes.add_argument("--query", default=None, help="Free-text query (search).")
+    p_notes.add_argument("--limit", type=int, default=None, help="Max results.")
+    # --pinned is tri-state: absent = leave unchanged (update) / not pinned (create).
+    p_notes.add_argument("--pinned", type=int, choices=[0, 1], default=None,
+                         help="Set pinned (create/update).")
+    # For list/search: include archived. For update: set archived via --archived-set.
+    p_notes.add_argument("--archived", action="store_true",
+                         help="Include archived notes in list/search.")
+    p_notes.add_argument("--archived-set", dest="archived_set", type=int, choices=[0, 1],
+                         default=None, help="Set archived on a note (update).")
+    p_notes.set_defaults(func=cmd_notes)
 
     p_info = subparsers.add_parser("info", help="Machine-readable install info (for UIs).")
     p_info.set_defaults(func=cmd_info)

@@ -765,6 +765,8 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
         case home = 0, files = 1, days = 2, chat = 3, graph = 4, people = 5
         case network = 6
         case virtualMachines = 7
+        case notes = 8
+        case aiHistory = 9
     }
     enum Grouping: String { case none = "None", project = "Project", kind = "Kind", date = "Date" }
 
@@ -814,6 +816,13 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
     // the virtual half of the estate without the physical-lab planes.
     private var vmView = NSView()
     private let vmStack = TopAlignedStackView()
+
+    // Notes — a first-class notes surface (create/edit/delete + semantic
+    // "related"). Lives in NotesView.swift; the controller only shows it.
+    private let notesPane = NotesPane()
+    // AI build history ("Time Machine + GitHub" for AI edits). Lives in
+    // AIHistoryView.swift; the controller only shows it and calls reload().
+    private let aiHistoryPane = AIHistoryPane()
 
     // Files (native NSTableView — real selection, keyboard nav, reliable clicks)
     struct FileRow {
@@ -932,6 +941,8 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
         buildPeopleView()
         buildNetworkView()
         buildVirtualMachinesView()
+        pinToContainer(notesPane)
+        pinToContainer(aiHistoryPane)
 
         spinner.style = .spinning
         spinner.controlSize = .small
@@ -1161,6 +1172,8 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
         sidebarStack.addArrangedSubview(sidebarHeader("MEMORY"))
         fullWidth(navItem("Days", symbol: "calendar", target: .days))
         fullWidth(navItem("Chat", symbol: "bubble.left.and.bubble.right", target: .chat))
+        fullWidth(navItem("Notes", symbol: "note.text", target: .notes))
+        fullWidth(navItem("AI History", symbol: "clock.arrow.circlepath", target: .aiHistory))
         fullWidth(navItem("Files", symbol: "doc.text", target: .files))
         fullWidth(navItem("Topics", symbol: "globe", target: .graph))
         fullWidth(navItem("People", symbol: "person.2", target: .people))
@@ -1593,21 +1606,10 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
     }
 
     @objc private func quickNote() {
-        let alert = NSAlert()
-        alert.messageText = "New Note"
-        alert.informativeText = "Saved to your memory and searchable."
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 60))
-        field.placeholderString = "what's on your mind…"
-        alert.accessoryView = field
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let text = field.stringValue.trimmingCharacters(in: .whitespaces)
-        guard !text.isEmpty else { return }
-        setStatus("saving note…", busy: true)
-        Backend.runData(["chat", "--json", "Remember this note: \(text)"]) { [weak self] _, _ in
-            self?.setStatus("note saved to memory", busy: false)
-        }
+        // Open the first-class Notes surface in compose mode. Notes are real,
+        // editable objects with semantic search — not chat entries.
+        showMode(.notes)
+        notesPane.beginNewNote()
     }
 
     @objc private func quickAsk() {
@@ -4409,11 +4411,11 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
         scopeRow.isHidden = newMode != .files
         contentToolbar.isHidden = newMode == .days || newMode == .home
             || newMode == .graph || newMode == .people || newMode == .network
-            || newMode == .virtualMachines
+            || newMode == .virtualMachines || newMode == .notes || newMode == .aiHistory
         // The day rail is a persistent part of the shell: it keeps temporal
         // context visible while browsing files, topics, or conversations.
-        calendarWidth.constant = (newMode == .network || newMode == .virtualMachines)
-            ? 0 : (calendarVisible ? 272 : 0)
+        calendarWidth.constant = (newMode == .network || newMode == .virtualMachines
+            || newMode == .notes || newMode == .aiHistory) ? 0 : (calendarVisible ? 272 : 0)
         switch newMode {
         case .home: titleLabel.stringValue = "Overview"
         case .files: titleLabel.stringValue = "Files"
@@ -4423,6 +4425,8 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
         case .people: titleLabel.stringValue = "People"
         case .network: titleLabel.stringValue = "Network"
         case .virtualMachines: titleLabel.stringValue = "Virtual Machines"
+        case .notes: titleLabel.stringValue = "Notes"
+        case .aiHistory: titleLabel.stringValue = "AI History"
         }
         for sub in contentContainer.subviews { sub.isHidden = true }
         switch newMode {
@@ -4460,6 +4464,12 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
             vmView.isHidden = false
             searchField.placeholderString = "Search files, images, projects, and memory…"
             loadVirtualMachines()
+        case .notes:
+            notesPane.isHidden = false
+            notesPane.reload()
+        case .aiHistory:
+            aiHistoryPane.isHidden = false
+            aiHistoryPane.reload()
         }
     }
 
@@ -6071,24 +6081,38 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
             .sorted { $0.lastPathComponent > $1.lastPathComponent }
     }
 
+    // The blank default entry. Opening List always starts here — a fresh,
+    // Claude-style conversation — instead of auto-dumping the most recent day's
+    // whole accumulated transcript into the window. Past days stay browsable in
+    // the dropdown; picking one loads it on demand.
+    private static let newConversationTitle = "New conversation"
+
+    private func startNewConversation() {
+        transcript.string = "Ask about your files and days — or give an order:\n" +
+            "“clean up my desktop” shows a plan and asks permission first.\n"
+        latestChatReply = ""
+    }
+
     private func reloadSessions() {
         sessionPopup.removeAllItems()
-        let files = conversationFiles()
-        if files.isEmpty {
-            sessionPopup.addItem(withTitle: "New conversation")
-            transcript.string = "Ask about your files and days — or give an order:\n" +
-                "“clean up my desktop” shows a plan and asks permission first.\n"
-            latestChatReply = ""
-            return
+        // Always offer (and default to) a blank new conversation, then list past
+        // days beneath it. Fresh each open; nothing carries over unless asked for.
+        sessionPopup.addItem(withTitle: Self.newConversationTitle)
+        for url in conversationFiles() {
+            sessionPopup.addItem(withTitle: url.deletingPathExtension().lastPathComponent)
         }
-        for url in files { sessionPopup.addItem(withTitle: url.deletingPathExtension().lastPathComponent) }
-        sessionChanged()
+        sessionPopup.selectItem(at: 0)
+        startNewConversation()
     }
 
     @objc private func sessionChanged() {
         guard let title = sessionPopup.titleOfSelectedItem, let base = baseDir else { return }
         speechSynthesizer.stopSpeaking(at: .immediate)
         updateSpeechButton(speaking: false)
+        if title == Self.newConversationTitle {
+            startNewConversation()
+            return
+        }
         let url = base.appendingPathComponent("conversations/\(title).md")
         transcript.string = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
         latestChatReply = latestMemoryReply(in: transcript.string)
@@ -6326,9 +6350,32 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
 
     // MARK: keyboard
 
+    // Refresh CONNECTED STORAGE the instant a drive mounts/unmounts, instead of
+    // waiting up to 30s for the poll (and only while the sidebar is visible).
+    // Plug in a drive → it shows up right away.
+    private func startVolumeObservers() {
+        let wsc = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didMountNotification,
+                     NSWorkspace.didUnmountNotification,
+                     NSWorkspace.didRenameVolumeNotification] {
+            wsc.removeObserver(self, name: name, object: nil)  // avoid double-register
+            wsc.addObserver(self, selector: #selector(volumesChanged),
+                            name: name, object: nil)
+        }
+    }
+
+    @objc private func volumesChanged() {
+        // Volume notifications arrive just before the mount is fully queryable;
+        // a short hop lets FileManager see the new /Volumes entry.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            self?.refreshLiveStatusCard()
+        }
+    }
+
     override func viewDidAppear() {
         super.viewDidAppear()
         refreshLiveStatusCard()
+        startVolumeObservers()
         statusRefreshTimer?.invalidate()
         statusRefreshTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) {
             [weak self] _ in
@@ -6376,6 +6423,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
         super.viewDidDisappear()
         statusRefreshTimer?.invalidate()
         statusRefreshTimer = nil
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         if let monitor = keyMonitor { NSEvent.removeMonitor(monitor); keyMonitor = nil }
     }
 
