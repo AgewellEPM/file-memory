@@ -13,9 +13,10 @@ made real from actual git history.
 import subprocess
 import sys
 import re
+import json
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 from file_memory_config import load_config, save_config_value
 
@@ -39,6 +40,75 @@ def _git(repo: Path, *args: str) -> str:
 
 def registered_repos() -> list[Path]:
     return [Path(p) for p in load_config().get("git_repos", [])]
+
+
+def canonical_git_root(raw: Union[Path, str]) -> Optional[Path]:
+    """Resolve a worktree to its Git top level, excluding broad home/root repos."""
+    candidate = Path(raw).expanduser()
+    if not candidate.exists():
+        return None
+    if candidate.is_file():
+        candidate = candidate.parent
+    top = _git(candidate, "rev-parse", "--show-toplevel").strip()
+    if not top:
+        return None
+    try:
+        root = Path(top).resolve()
+        home = Path.home().resolve()
+    except OSError:
+        return None
+    if root in {Path("/"), home}:
+        return None
+    return root
+
+
+def known_repos(limit: int = 128) -> list[Path]:
+    """Canonical repos known through config, common roots, or observed activity."""
+    candidates: list[Path] = list(registered_repos())
+    for raw_parent in _SCAN_PARENTS:
+        parent = Path(raw_parent).expanduser()
+        if not parent.is_dir():
+            continue
+        try:
+            candidates.extend(
+                child for child in parent.iterdir()
+                if child.is_dir() and not child.name.startswith(".")
+                   and (child / ".git").exists()
+            )
+        except OSError:
+            continue
+    try:
+        from file_memory_storage import ensure_db
+
+        conn = ensure_db()
+        has_events = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='activity_events'"
+        ).fetchone()
+        if has_events:
+            candidates.extend(
+                Path(row["project_path"]) for row in conn.execute(
+                    """
+                    SELECT project_path, MAX(occurred_at) AS last_seen
+                    FROM activity_events
+                    WHERE project_path IS NOT NULL AND project_path != ''
+                    GROUP BY project_path ORDER BY last_seen DESC LIMIT 1200
+                    """
+                ).fetchall()
+            )
+    except Exception:
+        pass
+
+    repos: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        root = canonical_git_root(candidate)
+        if root is None or root in seen:
+            continue
+        seen.add(root)
+        repos.append(root)
+        if len(repos) >= max(1, int(limit)):
+            break
+    return repos
 
 
 def add_repo(raw: str) -> Path:
@@ -267,24 +337,7 @@ def discover_active_projects(limit: int = 8) -> list[dict]:
     auto-found one level under common dev folders) with a commit in the last
     ~3 weeks, ranked by recency. This is what ACTIVE PROJECTS should show —
     not the capture tool's internal buckets."""
-    seen: set = set()
-    candidates: list[Path] = []
-    for reg in registered_repos():
-        if reg not in seen:
-            seen.add(reg)
-            candidates.append(reg)
-    for raw_parent in _SCAN_PARENTS:
-        parent = Path(raw_parent).expanduser()
-        if not parent.is_dir():
-            continue
-        try:
-            for child in parent.iterdir():
-                if (child.is_dir() and not child.name.startswith(".")
-                        and (child / ".git").exists() and child not in seen):
-                    seen.add(child)
-                    candidates.append(child)
-        except OSError:
-            continue
+    candidates = known_repos(limit=256)
 
     cutoff = datetime.now() - timedelta(days=_ACTIVE_WINDOW_DAYS)
     active = []
@@ -312,27 +365,142 @@ def discover_active_projects(limit: int = 8) -> list[dict]:
     return active[:limit]
 
 
+def _parse_history_log(raw: str) -> list[dict]:
+    commits: list[dict] = []
+    for chunk in raw.split("\x1e"):
+        lines = [line for line in chunk.strip("\n").splitlines()]
+        if not lines or "\x1f" not in lines[0]:
+            continue
+        fields = lines[0].split("\x1f", 7)
+        if len(fields) != 8:
+            continue
+        (oid, short_oid, authored_at, committed_at, author, refs, parents,
+         subject) = fields
+        changed = []
+        created = modified = deleted = 0
+        for line in lines[1:]:
+            if not line or "\t" not in line:
+                continue
+            parts = line.split("\t")
+            status = parts[0]
+            code = status[:1]
+            old_path = parts[1] if len(parts) > 2 and code in {"R", "C"} else None
+            path = parts[-1]
+            if code == "A":
+                created += 1
+            elif code == "D":
+                deleted += 1
+            else:
+                modified += 1
+            changed.append({
+                "status": status,
+                "path": path,
+                "old_path": old_path,
+            })
+        commits.append({
+            "id": oid,
+            "short_id": short_oid,
+            # Git's --since/--until day boundary is based on the committer
+            # timestamp. Use that same instant for the calendar/timeline while
+            # retaining the author timestamp as provenance.
+            "time": committed_at[11:16] if len(committed_at) >= 16 else committed_at,
+            "occurred_at": committed_at,
+            "authored_at": authored_at,
+            "committed_at": committed_at,
+            "author": author,
+            "refs": refs,
+            "parents": [value for value in parents.split() if value],
+            "subject": subject.strip(),
+            "created": created,
+            "modified": modified,
+            "deleted": deleted,
+            "files": changed,
+        })
+    return commits
+
+
+def git_project_history(
+    raw_repo: Union[Path, str], *, day: Optional[date] = None,
+    limit: int = 200,
+) -> list[dict]:
+    """Commit IDs, provenance, parentage, and per-commit files for a project."""
+    repo = canonical_git_root(raw_repo)
+    if repo is None:
+        raise ValueError(f"Not a safe project Git repository: {raw_repo}")
+    args = ["log", "--all", f"--max-count={max(1, int(limit))}"]
+    if day is not None:
+        lower = datetime.combine(day, datetime.min.time()).isoformat()
+        upper = (datetime.combine(day, datetime.min.time()) + timedelta(days=1)).isoformat()
+        args += [f"--since={lower}", f"--until={upper}"]
+    args += [
+        "--date=iso-strict",
+        "--pretty=format:%x1e%H%x1f%h%x1f%aI%x1f%cI%x1f%an%x1f%D%x1f%P%x1f%s",
+        "--name-status", "--find-renames", "--find-copies",
+    ]
+    return _parse_history_log(_git(repo, *args))
+
+
+def git_file_history(
+    raw_repo: Union[Path, str], raw_file: Union[Path, str], *,
+    limit: int = 200,
+) -> list[dict]:
+    """Follow one project-relative file through renames with full commit IDs."""
+    repo = canonical_git_root(raw_repo)
+    if repo is None:
+        raise ValueError(f"Not a safe project Git repository: {raw_repo}")
+    candidate = Path(raw_file)
+    if candidate.is_absolute():
+        try:
+            relative = candidate.resolve().relative_to(repo)
+        except (OSError, ValueError):
+            raise ValueError("file is outside the project")
+    else:
+        relative = candidate
+    if not relative.parts or ".." in relative.parts:
+        raise ValueError("file path must stay inside the project")
+    raw = _git(
+        repo, "log", "--follow", f"--max-count={max(1, int(limit))}",
+        "--date=iso-strict",
+        "--pretty=format:%x1e%H%x1f%h%x1f%aI%x1f%cI%x1f%an%x1f%D%x1f%P%x1f%s",
+        "--name-status", "--find-renames", "--", str(relative),
+    )
+    return _parse_history_log(raw)
+
+
+def cmd_git_history(args) -> None:
+    repo = canonical_git_root(args.project)
+    if repo is None:
+        raise ValueError(f"Not a safe project Git repository: {args.project}")
+    selected_day = date.fromisoformat(args.date) if getattr(args, "date", None) else None
+    if getattr(args, "file", None):
+        commits = git_file_history(repo, args.file, limit=args.limit)
+    else:
+        commits = git_project_history(repo, day=selected_day, limit=args.limit)
+    payload = {
+        "project": str(repo),
+        "name": repo.name,
+        "branch": _git(repo, "branch", "--show-current").strip(),
+        "head": _git(repo, "rev-parse", "HEAD").strip(),
+        "date": args.date or None,
+        "file": args.file or None,
+        "commits": commits,
+    }
+    print(json.dumps(payload, ensure_ascii=False,
+                     indent=None if getattr(args, "json", False) else 2))
+
+
 def collect_git_activity(day: date) -> list[dict]:
     """Per-repo day summary: commits (time+subject) and A/M/D file counts."""
     since = datetime.combine(day, datetime.min.time()).isoformat()
     until = (datetime.combine(day, datetime.min.time()) + timedelta(days=1)).isoformat()
     activity = []
-    for repo in registered_repos():
+    for repo in known_repos():
         if not (repo / ".git").exists():
             print(f"[file_memory] registered repo missing: {repo}", file=sys.stderr)
             continue
-        log = _git(
-            repo, "log", "--all", f"--since={since}", f"--until={until}",
-            "--date=format:%H:%M", "--pretty=%ad|%s",
-        )
-        commits = []
-        for line in log.splitlines():
-            if "|" in line:
-                time_part, subject = line.split("|", 1)
-                commits.append({"time": time_part, "subject": subject.strip()})
+        commits = list(reversed(git_project_history(repo, day=day, limit=500)))
         if not commits:
             continue
-        commits.reverse()  # chronological
 
         status_out = _git(
             repo, "log", "--all", f"--since={since}", f"--until={until}",
@@ -360,7 +528,8 @@ def collect_git_activity(day: date) -> list[dict]:
             "modified": len(modified - created),
             "created": len(created),
             "deleted": len(deleted),
-            "files": sorted(modified | created)[:80],
+            "files": sorted(modified | created | deleted)[:80],
+            "deleted_files": sorted(deleted)[:80],
         })
     return activity
 
@@ -373,7 +542,7 @@ def collect_worktree_activity() -> list[dict]:
     not go blank during a long implementation session before the commit.
     """
     activity = []
-    for repo in registered_repos():
+    for repo in known_repos():
         if not (repo / ".git").exists():
             continue
         lines = [line for line in _git(repo, "status", "--short").splitlines() if line]

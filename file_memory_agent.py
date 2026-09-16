@@ -233,11 +233,7 @@ def cmd_launcher(args: argparse.Namespace) -> None:
 def cmd_bar(args: argparse.Namespace) -> None:
     """Build (if stale) and launch the List menu bar app."""
     bar_dir = PROJECT_DIR / "bar"
-    sources = [
-        bar_dir / "FileMemoryBar.swift",
-        bar_dir / "ListActivityCollector.swift",
-        bar_dir / "build-filememory-bar.sh",
-    ]
+    sources = list(bar_dir.glob("*.swift")) + [bar_dir / "build-filememory-bar.sh"]
     app = bar_dir / "List.app"
     binary = app / "Contents" / "MacOS" / "List"
 
@@ -262,7 +258,14 @@ def cmd_bar(args: argparse.Namespace) -> None:
     from file_memory_activity import install_bundled_collector, sync_project_watch_roots
 
     sync_project_watch_roots()
-    install_bundled_collector(app)
+    try:
+        install_bundled_collector(app)
+    except ValueError as exc:
+        # Hardened automation shells can be denied launchctl bootstrap even
+        # for the logged-in user. The GUI registers the bundled service itself
+        # and has a signed in-process keepalive fallback, so launch LIST instead
+        # of leaving the user with a dead tracker.
+        print(f"Collector LaunchAgent deferred to List: {exc}")
     subprocess.run(["open", str(app)], check=False, timeout=15)
     print("List launched — look for the List icon in the menu bar.")
 

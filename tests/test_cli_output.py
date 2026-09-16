@@ -119,5 +119,123 @@ class TestUnreadableRootsAreLoud(BaseDirTestCase):
             "a silent walk hides TCC denials",
         )
 
+class TestOrganizeExecute(BaseDirTestCase):
+    """Regression: cmd_organize's --plan branch once did a function-local
+    ``from file_memory_ai import _sanitize_category``, shadowing the
+    module-level name for the whole function scope and crashing the execute
+    path with UnboundLocalError. Pin both branches, plus a source pin."""
+
+    def _run(self, argv: list) -> str:
+        from file_memory_cli import build_parser
+
+        stdout = io.StringIO()
+        with mock.patch("sys.stdout", stdout):
+            args = build_parser().parse_args(argv)
+            args.func(args)
+        return stdout.getvalue()
+
+    def _seed_dir(self) -> Path:
+        src = self.tmp / "desk"
+        src.mkdir()
+        (src / "report.pdf").write_text("pdf")
+        (src / "shot.png").write_text("png")
+        (src / "notes.txt").write_text("txt")
+        return src
+
+    def test_execute_moves_files_no_crash(self) -> None:
+        src = self._seed_dir()
+        self._run(["organize", "--path", str(src), "--no-ai",
+                   "--no-recursive", "--no-finder-tags"])
+        organized = src / "Organized"
+        moved = sorted(p.name for p in organized.rglob("*") if p.is_file())
+        self.assertEqual(moved, ["notes.txt", "report.pdf", "shot.png"])
+        self.assertEqual([p for p in src.iterdir() if p.is_file()], [])
+
+    def test_plan_branch_still_emits_json(self) -> None:
+        src = self._seed_dir()
+        payload = json.loads(
+            self._run(["organize", "--path", str(src), "--plan", "--no-recursive"])
+        )
+        self.assertEqual(payload["total"], 3)
+        # Plan writes nothing.
+        self.assertFalse((src / "Organized").exists())
+
+    def test_source_pin_no_local_sanitize_import(self) -> None:
+        # Source pin: any function-local import of _sanitize_category inside
+        # cmd_organize re-introduces the UnboundLocalError shadow bug.
+        import inspect
+
+        import file_memory_cli
+
+        body = inspect.getsource(file_memory_cli.cmd_organize)
+        for line in body.splitlines():
+            stripped = line.strip()
+            if (stripped.startswith(("from ", "import "))
+                    and "_sanitize_category" in stripped):
+                self.fail(
+                    "cmd_organize contains a local _sanitize_category import; "
+                    "it shadows the module-level name and crashes the execute "
+                    f"path: {line.strip()!r}"
+                )
+
+
+class TestViewEnrichment(BaseDirTestCase):
+    """view --json must explain un-remembered files: honest auto-read
+    facts plus which project (git repo) the file belongs to."""
+
+    def _run_view(self, path: Path) -> dict:
+        from file_memory_cli import build_parser
+
+        stdout = io.StringIO()
+        with mock.patch("sys.stdout", stdout):
+            args = build_parser().parse_args(["view", str(path), "--json"])
+            args.func(args)
+        return json.loads(stdout.getvalue())
+
+    def _make_repo(self) -> Path:
+        import subprocess
+
+        repo = self.tmp / "akabana"
+        repo.mkdir()
+        git = ["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t"]
+        subprocess.run(git + ["init", "-q"], check=True)
+        (repo / "config.yml").write_text("a: 1")
+        subprocess.run(git + ["add", "config.yml"], check=True)
+        subprocess.run(git + ["commit", "-qm", "add config"], check=True)
+        return repo
+
+    def test_unremembered_file_gets_inferred_and_project(self) -> None:
+        repo = self._make_repo()
+        data = self._run_view(repo / "config.yml")
+        self.assertEqual(data["entries"], [])
+        inferred = data["inferred"]
+        self.assertEqual(inferred["category"], "Data")
+        self.assertEqual(inferred["kind"], "yml")
+        self.assertEqual(inferred["location"], str((repo / "config.yml").resolve().parent))
+        self.assertIsNotNone(inferred["modified"])
+        project = data["project"]
+        self.assertEqual(project["name"], "akabana")
+        self.assertEqual(project["relative_path"], "config.yml")
+        self.assertTrue(project["tracked"])
+        self.assertIn("add config", project["last_commit"])
+
+    def test_untracked_file_is_honest_about_it(self) -> None:
+        repo = self._make_repo()
+        loose = repo / "scratch.txt"
+        loose.write_text("wip")
+        data = self._run_view(loose)
+        self.assertFalse(data["project"]["tracked"])
+        self.assertIsNone(data["project"]["last_commit"])
+
+    def test_remembered_file_keeps_project_drops_inferred(self) -> None:
+        repo = self._make_repo()
+        target = (repo / "config.yml").resolve()
+        conn = ensure_db()
+        remember_file(conn, target, "akabana config", "pins env", "", "", 3, "work", "")
+        data = self._run_view(target)
+        self.assertIsNone(data["inferred"])
+        self.assertEqual(data["project"]["name"], "akabana")
+
+
 if __name__ == "__main__":
     unittest.main()

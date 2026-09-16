@@ -148,6 +148,7 @@ final class NotesPane: NSView, NSTextViewDelegate, NSSearchFieldDelegate {
     private var composingNew = false        // true while the editor holds an unsaved new note
     private var dirty = false
     private var searchDebounce: Timer?
+    private var selectedDayISO: String?
 
     // Left column
     private let searchField = NSSearchField()
@@ -181,9 +182,17 @@ final class NotesPane: NSView, NSTextViewDelegate, NSSearchFieldDelegate {
     // MARK: Public API used by the controller
 
     /// Reload the full list from the backend (called when the tab is shown).
-    func reload() {
+    func reload(day: String? = nil) {
+        if dirty { persist(silent: true) }
+        selectedDayISO = day
         searchField.stringValue = ""
         composingNew = false
+        selectedID = nil
+        editingID = nil
+        dirty = false
+        showEditor(false)
+        emptyLabel.stringValue = day.map { "No notes created or updated on \($0)." }
+            ?? "No notes yet.\nHit “New note” to start."
         fetchList(query: nil)
     }
 
@@ -386,14 +395,19 @@ final class NotesPane: NSView, NSTextViewDelegate, NSSearchFieldDelegate {
     // MARK: Backend — list & search
 
     private func fetchList(query: String?) {
-        let args: [String]
+        let requestedDay = selectedDayISO
+        var args: [String]
         if let q = query, !q.trimmingCharacters(in: .whitespaces).isEmpty {
             args = ["notes", "search", "--query", q, "--limit", "40"]
         } else {
             args = ["notes", "list", "--limit", "200"]
         }
+        if let day = requestedDay, !day.isEmpty {
+            args += ["--date", day]
+        }
         Backend.decode(args, [NoteDTO].self, key: "notes-list") { [weak self] result, _ in
             guard let self = self else { return }
+            guard self.selectedDayISO == requestedDay else { return }
             self.notes = result ?? []
             self.rebuildList()
             // Keep a sensible selection — but never clobber an in-progress new
@@ -458,12 +472,16 @@ final class NotesPane: NSView, NSTextViewDelegate, NSSearchFieldDelegate {
 
     private func fetchRelated(for id: String) {
         clearRelated()
-        Backend.decode(["notes", "related", "--id", id, "--limit", "6"], [NoteDTO].self,
+        let requestedDay = selectedDayISO
+        var args = ["notes", "related", "--id", id, "--limit", "6"]
+        if let day = requestedDay, !day.isEmpty { args += ["--date", day] }
+        Backend.decode(args, [NoteDTO].self,
                        key: "notes-related") { [weak self] result, _ in
             guard let self = self else { return }
             // Ignore a stale response for a note the user already navigated away
             // from, so the related panel always matches the open note.
-            guard self.editingID == id else { return }
+            guard self.editingID == id,
+                  self.selectedDayISO == requestedDay else { return }
             let related = (result ?? []).filter { $0.id != id }
             if related.isEmpty {
                 let none = NSTextField(labelWithString: "No related notes yet.")
@@ -576,7 +594,7 @@ final class NotesPane: NSView, NSTextViewDelegate, NSSearchFieldDelegate {
             }
             self.editingID = nil
             self.selectedID = nil
-            self.reload()
+            self.reload(day: self.selectedDayISO)
         }
     }
 

@@ -89,6 +89,26 @@ class NotesTestCase(BaseDirTestCase):
         with_archived = [n["title"] for n in notes.list_notes(self.conn, include_archived=True)]
         self.assertIn("Gamma", with_archived, "include_archived surfaces archived notes")
 
+    def test_list_and_search_filter_to_calendar_day(self) -> None:
+        older = notes.create_note(self.conn, "Older project note", "alpha details")
+        selected = notes.create_note(self.conn, "Selected project note", "alpha daily build")
+        self.conn.execute(
+            "UPDATE notes SET created_at=?, updated_at=? WHERE id=?",
+            ("2026-08-25T09:00:00", "2026-08-25T09:00:00", older["id"]),
+        )
+        self.conn.execute(
+            "UPDATE notes SET created_at=?, updated_at=? WHERE id=?",
+            ("2026-08-26T10:00:00", "2026-08-26T10:00:00", selected["id"]),
+        )
+        self.conn.commit()
+
+        listed = notes.list_notes(self.conn, day="2026-08-26")
+        self.assertEqual([item["id"] for item in listed], [selected["id"]])
+        searched = notes.semantic_search(
+            self.conn, "alpha", day="2026-08-26", k=20
+        )
+        self.assertEqual([item["id"] for item in searched], [selected["id"]])
+
     # -- update -------------------------------------------------------------
 
     def test_update_reembeds_only_on_text_change(self) -> None:
@@ -146,6 +166,47 @@ class NotesTestCase(BaseDirTestCase):
         rel = notes.related_notes(self.conn, forklift["id"], k=5)
         self.assertTrue(rel, "must fall back to keyword search, not return empty")
         self.assertTrue(any("Warehouse" == n["title"] for n in rel))
+
+    def test_related_filters_embedding_candidates_to_calendar_day(self) -> None:
+        source = notes.create_note(self.conn, "Build", "alpha project daily build")
+        older = notes.create_note(self.conn, "Older", "alpha project daily build")
+        selected = notes.create_note(self.conn, "Selected", "alpha project daily build")
+        self.conn.execute(
+            "UPDATE notes SET created_at=?, updated_at=? WHERE id=?",
+            ("2026-08-25T09:00:00", "2026-08-25T09:00:00", older["id"]),
+        )
+        for note_id in (source["id"], selected["id"]):
+            self.conn.execute(
+                "UPDATE notes SET created_at=?, updated_at=? WHERE id=?",
+                ("2026-08-26T10:00:00", "2026-08-26T10:00:00", note_id),
+            )
+        self.conn.commit()
+
+        related = notes.related_notes(
+            self.conn, source["id"], day="2026-08-26", k=10
+        )
+        self.assertEqual([item["id"] for item in related], [selected["id"]])
+
+    def test_related_keyword_fallback_respects_calendar_day(self) -> None:
+        source = notes.create_note(self.conn, "Build", "alpha project daily build")
+        older = notes.create_note(self.conn, "Older", "alpha project daily build")
+        selected = notes.create_note(self.conn, "Selected", "alpha project daily build")
+        self.conn.execute("DELETE FROM note_embeddings WHERE note_id=?", (source["id"],))
+        self.conn.execute(
+            "UPDATE notes SET created_at=?, updated_at=? WHERE id=?",
+            ("2026-08-25T09:00:00", "2026-08-25T09:00:00", older["id"]),
+        )
+        for note_id in (source["id"], selected["id"]):
+            self.conn.execute(
+                "UPDATE notes SET created_at=?, updated_at=? WHERE id=?",
+                ("2026-08-26T10:00:00", "2026-08-26T10:00:00", note_id),
+            )
+        self.conn.commit()
+
+        related = notes.related_notes(
+            self.conn, source["id"], day="2026-08-26", k=10
+        )
+        self.assertEqual([item["id"] for item in related], [selected["id"]])
 
     # -- search -------------------------------------------------------------
 
@@ -219,6 +280,25 @@ class NotesTestCase(BaseDirTestCase):
     def test_notes_context_empty_when_no_notes(self) -> None:
         self.assertEqual(notes.notes_context_for(self.conn, "anything"), "")
 
+    def test_notes_context_filters_to_calendar_day(self) -> None:
+        older = notes.create_note(self.conn, "Older", "hydraulic lift repair")
+        selected = notes.create_note(self.conn, "Selected", "hydraulic lift repair")
+        self.conn.execute(
+            "UPDATE notes SET created_at=?, updated_at=? WHERE id=?",
+            ("2026-08-25T09:00:00", "2026-08-25T09:00:00", older["id"]),
+        )
+        self.conn.execute(
+            "UPDATE notes SET created_at=?, updated_at=? WHERE id=?",
+            ("2026-08-26T10:00:00", "2026-08-26T10:00:00", selected["id"]),
+        )
+        self.conn.commit()
+
+        context = notes.notes_context_for(
+            self.conn, "hydraulic lift repair", day="2026-08-26", limit=10
+        )
+        self.assertIn("Selected", context)
+        self.assertNotIn("Older", context)
+
     # -- CLI edge (never SystemExit; always JSON) ---------------------------
 
     def _run_cmd(self, **kwargs) -> dict:
@@ -233,6 +313,7 @@ class NotesTestCase(BaseDirTestCase):
             pinned=kwargs.get("pinned"),
             archived=kwargs.get("archived", False),
             archived_set=kwargs.get("archived_set"),
+            date=kwargs.get("date"),
         )
         buf = io.StringIO()
         with redirect_stdout(buf):

@@ -12,7 +12,12 @@ import argparse
 
 from file_memory_config import _resolve_base_dir
 from file_memory_search import display_rows
-from file_memory_storage import add_entry_relation, ensure_db, get_entry_relations
+from file_memory_storage import (
+    add_entry_relation,
+    ensure_db,
+    get_entry_relations,
+    open_readonly_db,
+)
 
 
 def cmd_stats(args: argparse.Namespace) -> None:
@@ -94,7 +99,8 @@ def cmd_stats(args: argparse.Namespace) -> None:
     from file_memory_git import discover_active_projects
 
     payload["active_projects"] = [
-        {"name": p["name"], "count": p["commits"]} for p in discover_active_projects()
+        {"name": p["name"], "count": p["commits"], "path": p["path"]}
+        for p in discover_active_projects()
     ]
     if getattr(args, "json", False):
         print(_json.dumps(payload, ensure_ascii=False, default=str))
@@ -147,7 +153,14 @@ def cmd_facets(args: argparse.Namespace) -> None:
     import json as _json
     from file_memory_semantic import semantic_facets
 
-    payload = semantic_facets(ensure_db(), args.kind, limit=args.limit)
+    conn = open_readonly_db()
+    try:
+        payload = semantic_facets(
+            conn, args.kind, limit=args.limit,
+            day=(getattr(args, "date", None) or None),
+        )
+    finally:
+        conn.close()
     if args.json:
         print(_json.dumps(payload, ensure_ascii=False, default=str))
         return

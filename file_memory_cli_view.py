@@ -36,6 +36,59 @@ def _rows_to_dicts(rows) -> list:
     return output
 
 
+def _view_inferred(path: Path) -> "dict | None":
+    """Heuristic facts for a file with no memory entries yet — honest
+    auto-read (name/type/dates), never invented meaning."""
+    from datetime import datetime
+
+    from file_memory_ai import _fallback_category, _sanitize_category
+
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    birthtime = getattr(stat, "st_birthtime", None)
+    return {
+        "category": _sanitize_category(_fallback_category(path)),
+        "kind": "folder" if path.is_dir() else (path.suffix.lstrip(".").lower() or "file"),
+        "size": stat.st_size,
+        "modified": datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds"),
+        "created": (
+            datetime.fromtimestamp(birthtime).isoformat(timespec="seconds")
+            if birthtime
+            else None
+        ),
+        "location": str(path.parent),
+    }
+
+
+def _view_project(path: Path) -> "dict | None":
+    """Which project a file belongs to: enclosing git repo, position in
+    it, branch, and the last commit that touched the file."""
+    from file_memory_git import _git, canonical_git_root
+
+    root = canonical_git_root(path)
+    if root is None:
+        return None
+    try:
+        relative = str(path.resolve().relative_to(root))
+    except (OSError, ValueError):
+        relative = path.name
+    branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    last_commit = _git(
+        root, "log", "-1", "--pretty=%h · %s · %cr", "--", relative
+    ).strip()
+    tracked = bool(_git(root, "ls-files", "--error-unmatch", relative).strip())
+    return {
+        "name": root.name,
+        "root": str(root),
+        "relative_path": relative,
+        "branch": branch or None,
+        "last_commit": last_commit or None,
+        "tracked": tracked,
+    }
+
+
 def cmd_tag(args: argparse.Namespace) -> None:
     """Retag the latest entry for a path (backs the toolbar tag editor)."""
     from file_memory_ai import format_tags
@@ -258,12 +311,15 @@ def cmd_view(args: argparse.Namespace) -> None:
             (target,),
         ).fetchone()
         preview = _view_preview(Path(target))
+        target_path = Path(target)
         print(_json.dumps({
             "file_path": target,
             "entries": _rows_to_dicts(entries),
             "indexed": {k: indexed_row[k] for k in indexed_row.keys()} if indexed_row else None,
             "relations": _view_relations(conn, target) if entries else [],
             "preview": preview,
+            "inferred": _view_inferred(target_path) if not entries else None,
+            "project": _view_project(target_path),
         }, ensure_ascii=False, default=str))
         return
 

@@ -36,9 +36,19 @@ from file_memory_notes import cmd_notes
 from file_memory_config import FILE_MEMORY_VERSION
 from file_memory_doctor import cmd_doctor
 from file_memory_journal import cmd_day_summary, cmd_journal, cmd_scribe
+from file_memory_git import cmd_git_history
+from file_memory_project_cli import (
+    cmd_project_history,
+    cmd_project_tree,
+    cmd_projects,
+    cmd_recovery,
+    cmd_tasks,
+)
 from file_memory_providers import PROVIDER_ORDER, cmd_models
 from file_memory_research import cmd_research
 from file_memory_tracker import cmd_hours, cmd_track
+from file_memory_vm_usage import cmd_vm_usage
+from file_memory_video import cmd_videos
 from file_memory_ai import _sanitize_category, format_tags, infer_file_metadata
 from file_memory_config import (
     DEFAULT_ORGANIZE_DEST,
@@ -125,7 +135,11 @@ def cmd_organize(args: argparse.Namespace) -> None:
         # anything moves. Executing with --no-ai reproduces it exactly.
         import json as _json
 
-        from file_memory_ai import _fallback_category, _sanitize_category
+        # NOTE: import only _fallback_category here. Adding _sanitize_category
+        # to this function-local import would shadow the module-level import
+        # for the WHOLE function scope, making the execute path below crash
+        # with UnboundLocalError (regression pinned in test_cli_output).
+        from file_memory_ai import _fallback_category
 
         moves = []
         categories: dict = {}
@@ -491,6 +505,121 @@ def run_repl(args: argparse.Namespace) -> None:
                 print(f"Error: {err}")
 
 
+def cmd_autopilot(args: argparse.Namespace) -> None:
+    """Read-only worker or project status; never initializes storage or runs a model."""
+    import json
+    if args.action == "worker-status":
+        from file_memory_worker_observation import worker_observation_status
+        snapshot = worker_observation_status()
+    else:
+        from file_memory_autopilot import autopilot_status
+        snapshot = autopilot_status(args.project)
+    if args.json:
+        print(json.dumps(snapshot, ensure_ascii=True, separators=(",", ":")))
+        return
+    print(snapshot["summary"])
+    if "project_root" in snapshot:
+        print("Project: " + snapshot["project_root"])
+    for source in snapshot["sources"]:
+        print(f"{source['label']}: {source['state']} · {source['detail']}")
+    for label, key in (("Current work", "current_work"), ("Next actions", "next_actions")):
+        print(label + ":")
+        rows = snapshot[key]
+        if not rows:
+            print("  No live work" if key == "current_work" else "  No pending actions")
+        for row in rows:
+            print(f"  {row['title']} · {row['state']} · {row['detail']}")
+    for blocker in snapshot.get("blockers", []):
+        print("Needs attention: " + blocker)
+
+
+def _read_terminal_publication():
+    """One bounded UTF-8 JSON object from stdin, with a finite read deadline."""
+    import json
+    import os
+    import select
+    import time
+
+    limit = 32768
+    data = bytearray()
+    deadline = time.monotonic() + 5
+    descriptor = sys.stdin.fileno()
+    while len(data) <= limit:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([descriptor], [], [], remaining)[0]:
+            raise ValueError("Producer publication stdin must close within five seconds")
+        chunk = os.read(descriptor, min(4096, limit + 1 - len(data)))
+        if not chunk:
+            break
+        data.extend(chunk)
+    if len(data) > limit:
+        raise ValueError("Producer publication exceeds 32768 UTF-8 bytes")
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate producer publication field")
+            result[key] = value
+        return result
+
+    def reject_constant(_):
+        raise ValueError("Non-finite producer publication value")
+
+    try:
+        event = json.loads(bytes(data).decode("utf-8", errors="strict"),
+                           object_pairs_hook=unique_object, parse_constant=reject_constant)
+    except (ValueError, UnicodeError, RecursionError):
+        # Do not echo rejected input: it can contain unredacted output.
+        raise ValueError("Producer publication must be one bounded UTF-8 JSON object")
+    if not isinstance(event, dict):
+        raise ValueError("Producer publication must be one bounded UTF-8 JSON object")
+    return event
+
+
+def cmd_terminal_observation(args: argparse.Namespace) -> None:
+    """Explicit enrollment and publication from the CLI's verified direct parent."""
+    import json
+    from file_memory_terminal_observations import (
+        register_terminal, heartbeat_terminal, revoke_terminal, terminal_observation_status,
+    )
+
+    lifetime = {}
+    if args.action in {"register", "run"}:
+        if getattr(args, "until_exit", False):
+            if args.privacy != "redacted-output":
+                raise ValueError("--until-exit requires explicit --privacy redacted-output")
+            lifetime = {"until_exit": True, "ttl_seconds": None}
+        else:
+            lifetime = {"ttl_seconds": args.ttl_seconds}
+
+    if args.action == "run":
+        from file_memory_terminal_runner import run_terminal
+        if len(args.child_command) < 2 or args.child_command[0] != "--":
+            raise ValueError("Use -- followed by the terminal command and its arguments")
+        result = run_terminal(args.child_command[1:], project_root=args.project,
+                              provider=args.provider, session_id=args.session_id,
+                              privacy=args.privacy, **lifetime)
+        print("LIST terminal observation: " + result.reason, file=sys.stderr)
+        raise SystemExit(result.exit_code)
+    if args.action == "register":
+        snapshot = register_terminal(args.project, provider=args.provider, session_id=args.session_id,
+                                     privacy=args.privacy, producer="parent", **lifetime)
+    elif args.action == "heartbeat":
+        snapshot = heartbeat_terminal(args.enrollment_id, producer="parent")
+    elif args.action == "revoke":
+        snapshot = revoke_terminal(args.enrollment_id)
+    elif args.action == "publish":
+        from file_memory_terminal_activity import publish_terminal_activity
+        snapshot = publish_terminal_activity(args.enrollment_id, _read_terminal_publication(), producer="parent")
+    else:
+        snapshot = terminal_observation_status(args.project)
+    if args.json:
+        print(json.dumps(snapshot, ensure_ascii=True, separators=(",", ":")))
+    else:
+        print(snapshot.get("summary") or "Terminal observation: " + str(snapshot.get("state", "unknown")))
+
+
 def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="file_memory — lightweight local file search + file-context memory",
@@ -505,6 +634,65 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
         "--version", action="version", version=f"file_memory {FILE_MEMORY_VERSION}"
     )
     subparsers = parser.add_subparsers(dest="command")
+    from file_memory_applications import register_parser as register_applications_parser
+    register_applications_parser(subparsers)
+    from file_memory_application_ai import register_parser as register_application_ai_parser
+    register_application_ai_parser(subparsers)
+
+    p_autopilot = subparsers.add_parser(
+        "autopilot", help="Read LIST, Kist, and Build Roulette activity without starting work.")
+    autopilot_actions = p_autopilot.add_subparsers(dest="action", required=True)
+    p_autopilot_status = autopilot_actions.add_parser("status", help="Read one exact project's status.")
+    p_autopilot_status.add_argument("--project", required=True, help="Exact project directory to inspect.")
+    p_autopilot_status.add_argument("--json", action="store_true", help="Emit a read-only status snapshot.")
+    p_worker_status = autopilot_actions.add_parser("worker-status", help="Read the global worker independently of project storage.")
+    p_worker_status.add_argument("--json", action="store_true", help="Emit a read-only worker snapshot.")
+    p_autopilot.set_defaults(func=cmd_autopilot)
+
+    p_terminal = subparsers.add_parser(
+        "terminal-observation", help="Enroll terminal metadata or explicitly publish redacted activity to LIST.")
+    terminal_actions = p_terminal.add_subparsers(dest="action", required=True)
+    p_terminal_register = terminal_actions.add_parser("register", help="Enroll this CLI's verified direct parent process.")
+    p_terminal_register.add_argument("--project", required=True, help="Exact project directory to bind.")
+    p_terminal_register.add_argument("--provider", required=True, choices=["shell", "claude-code", "kist"])
+    p_terminal_register.add_argument("--session-id", required=True, help="Provider session identifier; metadata only.")
+    p_terminal_register.add_argument("--privacy", required=True, choices=["metadata", "redacted-output"],
+                                     help="Output publication requires a separate redacted-output enrollment.")
+    terminal_register_lifetime = p_terminal_register.add_mutually_exclusive_group()
+    terminal_register_lifetime.add_argument("--ttl-seconds", type=int, default=900,
+                                           help="Fixed enrollment lifetime, 1–3600 seconds (default 900).")
+    terminal_register_lifetime.add_argument("--until-exit", action="store_true",
+        help="Keep explicit redacted-output enrollment for this verified producer's lifetime; requires fresh heartbeats.")
+    p_terminal_heartbeat = terminal_actions.add_parser("heartbeat", help="Refresh an enrollment from the same verified parent process.")
+    p_terminal_heartbeat.add_argument("--enrollment-id", required=True)
+    p_terminal_status = terminal_actions.add_parser("status", help="Read project terminal metadata; no running-task claim.")
+    p_terminal_status.add_argument("--project", required=True)
+    p_terminal_revoke = terminal_actions.add_parser("revoke", help="Revoke a terminal metadata enrollment.")
+    p_terminal_revoke.add_argument("--enrollment-id", required=True)
+    p_terminal_publish = terminal_actions.add_parser(
+        "publish", help="Publish one complete redacted-output event from the enrolled parent; bounded JSON stdin only.")
+    p_terminal_publish.add_argument("--enrollment-id", required=True)
+    for terminal_command in (p_terminal_register, p_terminal_heartbeat, p_terminal_status, p_terminal_revoke,
+                             p_terminal_publish):
+        terminal_command.add_argument("--json", action="store_true", help="Emit the observation result as JSON.")
+        terminal_command.set_defaults(func=cmd_terminal_observation)
+    p_terminal_run = terminal_actions.add_parser(
+        "run", help="Start an interactive terminal with a bounded, explicitly opted-in output capture session.",
+        description="Run a command in a PTY and publish redacted child output to LIST. Child output may echo input; "
+                    "the input stream itself is never recorded. Choose a fixed lifetime (default 900 seconds, "
+                    "at most one hour) or explicitly --until-exit for this producer session. Revocation and "
+                    "identity checks remain in force. Provider and session names are labels.")
+    p_terminal_run.add_argument("--project", required=True, help="Exact project directory to bind.")
+    p_terminal_run.add_argument("--provider", required=True, choices=["shell", "claude-code", "kist"])
+    p_terminal_run.add_argument("--session-id", required=True, help="Caller-declared session label.")
+    p_terminal_run.add_argument("--privacy", required=True, choices=["redacted-output"])
+    terminal_run_lifetime = p_terminal_run.add_mutually_exclusive_group()
+    terminal_run_lifetime.add_argument("--ttl-seconds", type=int, default=900,
+                                       help="Fixed capture lifetime, 1–3600 seconds (default 900); never renewed automatically.")
+    terminal_run_lifetime.add_argument("--until-exit", action="store_true",
+        help="Observe this exact producer session until it exits, is revoked, or loses its verified identity.")
+    p_terminal_run.add_argument("child_command", nargs=argparse.REMAINDER, metavar="-- COMMAND [ARG ...]")
+    p_terminal_run.set_defaults(func=cmd_terminal_observation)
 
     p_index = subparsers.add_parser("index", help="Index directories and mark files with lightweight metadata")
     p_index.add_argument("--root", action="append", help="Directory to index (repeatable).")
@@ -571,6 +759,8 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_aih.add_argument("--rebuild", action="store_true", help="scan: wipe and re-ingest from scratch.")
     p_aih.add_argument("--hour", default="",
                        help="timeline: drill into one hour (YYYY-MM-DDTHH prefix).")
+    p_aih.add_argument("--date", default="",
+                       help="Filter projects/files/timeline/buckets to YYYY-MM-DD.")
     p_aih.add_argument("--granularity", choices=["hour", "day"], default="hour",
                        help="buckets: bin by hour (default) or day.")
     p_aih.set_defaults(func=cmd_ai_history)
@@ -616,6 +806,10 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     )
     p_research.add_argument("query", help="Question or project to research.")
     p_research.add_argument("--path", default=None, help="Optional file path for a focused follow-up.")
+    p_research.add_argument(
+        "--date", default=None,
+        help="Restrict project, file, and memory evidence to YYYY-MM-DD.",
+    )
     p_research.add_argument("--limit", type=int, default=40)
     p_research.add_argument(
         "--scan-only", action="store_true",
@@ -683,6 +877,10 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_day_summary.add_argument("--date", default=None, help="Day (YYYY-MM-DD, default today).")
     p_day_summary.add_argument("--json", action="store_true", help="Machine-readable UI payload.")
     p_day_summary.add_argument("--write", action="store_true", help="Persist the live draft cache.")
+    p_day_summary.add_argument(
+        "--ai", action="store_true",
+        help="Refresh the model-authored day narrative first "
+             "(honors `models use <provider> <model>`).")
     p_day_summary.set_defaults(func=cmd_day_summary)
 
     p_scribe = subparsers.add_parser(
@@ -697,6 +895,8 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
         "chat", help="Talk to your local memory companion (remembers the conversation)."
     )
     p_chat.add_argument("message", nargs="*", help="One-shot message; omit for interactive chat.")
+    p_chat.add_argument("--date", default="",
+                        help="Ground the answer in one selected calendar day (YYYY-MM-DD).")
     p_chat.add_argument("--json", action="store_true", help="Machine-readable one-shot output (for UIs).")
     p_chat.set_defaults(func=cmd_chat)
 
@@ -713,6 +913,8 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_notes.add_argument("--tags", default=None, help="Comma-separated tags (create/update).")
     p_notes.add_argument("--query", default=None, help="Free-text query (search).")
     p_notes.add_argument("--limit", type=int, default=None, help="Max results.")
+    p_notes.add_argument("--date", default=None,
+                         help="List/search notes created or updated on YYYY-MM-DD.")
     # --pinned is tri-state: absent = leave unchanged (update) / not pinned (create).
     p_notes.add_argument("--pinned", type=int, choices=[0, 1], default=None,
                          help="Set pinned (create/update).")
@@ -723,11 +925,127 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
                          default=None, help="Set archived on a note (update).")
     p_notes.set_defaults(func=cmd_notes)
 
+    p_videos = subparsers.add_parser(
+        "videos", help="Browse and locally transcribe finalized TinkyStream five-minute archives."
+    )
+    p_videos.add_argument(
+        "action", nargs="?", default="list",
+        choices=[
+            "list", "show", "scan", "process", "run", "profile", "workflows",
+            "repair",
+            "install", "uninstall", "status",
+        ],
+    )
+    p_videos.add_argument("--id", default=None, help="Exact archive id for show/process.")
+    p_videos.add_argument("--date", default=None, help="List one local calendar day (YYYY-MM-DD).")
+    p_videos.add_argument(
+        "--archive-root", default=None,
+        help="TinkyStream archive root (default: external PRO-G40 archive).",
+    )
+    p_videos.add_argument("--limit", type=int, default=None,
+                          help="Maximum rows or archives to process.")
+    p_videos.add_argument("--interval", type=int, default=60,
+                          help="LaunchAgent scan interval in seconds (minimum 60).")
+    p_videos.add_argument("--model", default=None,
+                          help="Explicit installed local Ollama vision model.")
+    p_videos.add_argument(
+        "--supervisor", choices=["manual", "app_timer", "launch_agent"],
+        default="manual", help=argparse.SUPPRESS,
+    )
+    p_videos.add_argument("--json", action="store_true", help="Machine-readable output for List.app.")
+    p_videos.set_defaults(func=cmd_videos)
+
     p_info = subparsers.add_parser("info", help="Machine-readable install info (for UIs).")
     p_info.set_defaults(func=cmd_info)
 
     p_days = subparsers.add_parser("days", help="Per-day capture counts (for the Logs calendar).")
     p_days.set_defaults(func=cmd_days)
+
+    p_vm_usage = subparsers.add_parser(
+        "vm-usage", help="Read-only Perslis VM sessions for one calendar day."
+    )
+    p_vm_usage.add_argument("--date", default=None, help="Day (YYYY-MM-DD, default today).")
+    p_vm_usage.add_argument("--json", action="store_true")
+    p_vm_usage.set_defaults(func=cmd_vm_usage)
+
+    p_git_history = subparsers.add_parser(
+        "git-history", help="Complete commit and file history for one project."
+    )
+    p_git_history.add_argument("--project", required=True, help="Project Git worktree path.")
+    p_git_history.add_argument("--file", default=None,
+                               help="Optional project-relative or absolute file path.")
+    p_git_history.add_argument("--date", default=None, help="Optional day (YYYY-MM-DD).")
+    p_git_history.add_argument("--limit", type=int, default=200)
+    p_git_history.add_argument("--json", action="store_true")
+    p_git_history.set_defaults(func=cmd_git_history)
+
+    p_projects = subparsers.add_parser(
+        "projects", help="Project workspaces active on the selected calendar day."
+    )
+    p_projects.add_argument("--date", default=None, help="Optional day (YYYY-MM-DD).")
+    p_projects.add_argument("--limit", type=int, default=128)
+    p_projects.add_argument("--json", action="store_true")
+    p_projects.set_defaults(func=cmd_projects)
+
+    p_project_history = subparsers.add_parser(
+        "project-history", help="Unified Git, file, task, AI, and recovery history."
+    )
+    p_project_history.add_argument("--project", required=True)
+    p_project_history.add_argument("--date", default=None, help="Optional day (YYYY-MM-DD).")
+    p_project_history.add_argument("--limit", type=int, default=300)
+    p_project_history.add_argument("--json", action="store_true")
+    p_project_history.set_defaults(func=cmd_project_history)
+
+    p_project_tree = subparsers.add_parser(
+        "project-tree", help="Safe, content-free project structure for LIST Captain."
+    )
+    p_project_tree.add_argument("--project", required=True)
+    p_project_tree.add_argument("--relative", default="")
+    p_project_tree.add_argument("--limit", type=int, default=120)
+    p_project_tree.add_argument("--status-limit", type=int, default=120)
+    p_project_tree.add_argument("--captain", action="store_true")
+    p_project_tree.add_argument("--json", action="store_true")
+    p_project_tree.set_defaults(func=cmd_project_tree)
+
+    p_tasks = subparsers.add_parser(
+        "tasks", help="Project-scoped Kanban board with immutable history."
+    )
+    p_tasks.add_argument("action", choices=["list", "create", "update", "move", "archive", "events"])
+    p_tasks.add_argument("--project", required=True)
+    p_tasks.add_argument("--task", default=None)
+    p_tasks.add_argument("--title", default=None)
+    p_tasks.add_argument("--description", default=None)
+    p_tasks.add_argument("--lane", default=None)
+    p_tasks.add_argument("--position", type=int, default=None)
+    p_tasks.add_argument("--labels", default=None)
+    p_tasks.add_argument("--due", default=None)
+    p_tasks.add_argument("--date", default=None)
+    p_tasks.add_argument("--include-archived", action="store_true")
+    p_tasks.add_argument("--limit", type=int, default=500)
+    p_tasks.add_argument("--json", action="store_true")
+    p_tasks.set_defaults(func=cmd_tasks)
+
+    p_recovery = subparsers.add_parser(
+        "recovery", help="Private non-destructive project recovery checkpoints."
+    )
+    p_recovery.add_argument(
+        "action", choices=["projects", "register", "list", "create", "files", "diff",
+                           "verify", "materialize", "automatic", "install", "uninstall", "status"]
+    )
+    p_recovery.add_argument("--project", default=None)
+    p_recovery.add_argument("--checkpoint", default=None)
+    p_recovery.add_argument("--against", default=None)
+    p_recovery.add_argument("--destination", default=None)
+    p_recovery.add_argument("--reason", default=None)
+    p_recovery.add_argument("--limit", type=int, default=100)
+    p_recovery.add_argument("--interval", type=int, default=300)
+    p_recovery.add_argument(
+        "--supervisor", choices=["manual", "app_timer", "launch_agent"],
+        default="manual", help=argparse.SUPPRESS,
+    )
+    p_recovery.add_argument("--no-patch", action="store_true")
+    p_recovery.add_argument("--json", action="store_true")
+    p_recovery.set_defaults(func=cmd_recovery)
 
     p_models = subparsers.add_parser(
         "models", help="See, pick, and test AI providers (Claude/OpenAI subscriptions, Grok, DeepSeek, Qwen, any endpoint)."
@@ -766,6 +1084,8 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     )
     p_facets.add_argument("kind", choices=["topics", "people"], nargs="?", default="topics")
     p_facets.add_argument("--limit", type=int, default=80)
+    p_facets.add_argument("--date", default=None,
+                          help="Filter facets to evidence observed on YYYY-MM-DD.")
     p_facets.add_argument("--json", action="store_true")
     p_facets.set_defaults(func=cmd_facets)
 
@@ -937,10 +1257,11 @@ def main() -> None:
         args.command = "repl"
         args.func = run_repl
 
-    _configure_base_dir_if_missing(
-        getattr(args, "base_dir", None),
-        prompt_if_tty=(args.command == "repl" and sys.stdin.isatty()),
-    )
+    if args.command not in {"autopilot", "terminal-observation"}:
+        _configure_base_dir_if_missing(
+            getattr(args, "base_dir", None),
+            prompt_if_tty=(args.command == "repl" and sys.stdin.isatty()),
+        )
     try:
         args.func(args)
     except (ValueError, FileNotFoundError) as err:

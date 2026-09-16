@@ -134,6 +134,26 @@ class TestJournal(BaseDirTestCase):
         self.assertIn("Work centered on", payload["narrative"])
         self.assertIn("Work still in motion", payload["narrative"])
         self.assertEqual(len(payload["entries"]), 2)
+        self.assertEqual(payload["project_changes"][0]["name"], "file_memory")
+        self.assertIn("bar/FileMemoryBar.swift", payload["project_changes"][0]["files"])
+
+    def test_live_day_summary_keeps_file_changes_out_of_timeline_noise(self) -> None:
+        conn = ensure_db()
+        now = _date.today().isoformat() + "T12:00:00"
+        conn.execute(
+            """INSERT INTO activity_events
+               (event_uuid, event_type, occurred_at, doc_path, project_path,
+                inferred, payload, source, created_at)
+               VALUES ('test-file-change', 'file_changed', ?, ?, ?, 0, '{}', 'test', ?)""",
+            (now, str(self.tmp / "built.app"), str(self.tmp / "client-project"), now),
+        )
+        conn.commit()
+        with mock.patch("file_memory_tracker.collect_time", return_value={}), \
+                mock.patch("file_memory_git.collect_git_activity", return_value=[]), \
+                mock.patch("file_memory_git.collect_worktree_activity", return_value=[]):
+            payload = file_memory_journal.build_day_summary(conn, _date.today())
+        self.assertEqual(payload["changed_files"][0]["path"], str(self.tmp / "built.app"))
+        self.assertEqual(payload["changed_files"][0]["project"], str(self.tmp / "client-project"))
 
     def test_scribe_plist_is_periodic_local_and_low_impact(self) -> None:
         parsed = plistlib.loads(plistlib.dumps(file_memory_journal._scribe_plist(180)))
@@ -158,6 +178,17 @@ class TestJournal(BaseDirTestCase):
 
 
 class TestGitCollector(BaseDirTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        # Git collector tests must not discover unrelated repositories from
+        # the developer machine's home directory.
+        self._scan_roots = mock.patch("file_memory_git._SCAN_PARENTS", [])
+        self._scan_roots.start()
+
+    def tearDown(self) -> None:
+        self._scan_roots.stop()
+        super().tearDown()
+
     def _make_repo(self) -> Path:
         import subprocess as sp
 
@@ -283,6 +314,68 @@ class TestGitCollector(BaseDirTestCase):
         self.assertTrue(any(entry["file_path"] in paths for entry in result["entries"]))
         self.assertFalse((self.tmp / "base" / "conversations").exists())
 
+    def test_project_research_structurally_filters_selected_calendar_day(self) -> None:
+        import file_memory_research
+
+        root = self.tmp / "projects"
+        repo = root / "kist-date"
+        repo.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "LIST Test"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "list@example.test"], cwd=repo, check=True)
+
+        def commit(name: str, body: str, at: str) -> None:
+            (repo / name).write_text(body)
+            subprocess.run(["git", "add", name], cwd=repo, check=True)
+            environment = os.environ.copy()
+            environment["GIT_AUTHOR_DATE"] = at
+            environment["GIT_COMMITTER_DATE"] = at
+            subprocess.run(
+                ["git", "commit", "-qm", "build " + name], cwd=repo,
+                check=True, env=environment,
+            )
+
+        commit("README.md", "older documentation", "2026-08-25T09:00:00-0400")
+        commit("built.txt", "selected-day artifact", "2026-08-26T10:00:00-0400")
+        commit("later.txt", "later artifact", "2026-08-27T11:00:00-0400")
+
+        older_memory = repo / "older-memory.bin"
+        selected_memory = repo / "selected-memory.bin"
+        older_memory.write_bytes(b"old")
+        selected_memory.write_bytes(b"selected")
+        conn = ensure_db()
+        older_id = remember_file(
+            conn, older_memory, "kist-date build memory", "test", "kist-date",
+            "", 3, "", "",
+        )
+        selected_id = remember_file(
+            conn, selected_memory, "kist-date build memory", "test", "kist-date",
+            "", 3, "", "",
+        )
+        conn.execute(
+            "UPDATE entries SET saved_at=? WHERE id=?",
+            ("2026-08-25T12:00:00", older_id),
+        )
+        conn.execute(
+            "UPDATE entries SET saved_at=? WHERE id=?",
+            ("2026-08-26T12:00:00", selected_id),
+        )
+        conn.commit()
+
+        result = file_memory_research.research_query(
+            "what did the kist-date project build yesterday",
+            day="2026-08-26", roots=[root], synthesize=False,
+        )
+
+        self.assertEqual(result["date"], "2026-08-26")
+        source_paths = {Path(item["file_path"]).name for item in result["sources"]}
+        self.assertEqual(source_paths, {"built.txt"})
+        entry_paths = {Path(item["file_path"]).name for item in result["entries"]}
+        self.assertIn("selected-memory.bin", entry_paths)
+        self.assertNotIn("older-memory.bin", entry_paths)
+        self.assertNotIn("README.md", source_paths)
+        self.assertNotIn("later.txt", source_paths)
+
     def test_research_command_is_wired_for_scoped_file_followups(self) -> None:
         from file_memory_cli import build_parser
 
@@ -294,6 +387,10 @@ class TestGitCollector(BaseDirTestCase):
         self.assertTrue(args.json)
         scan = build_parser().parse_args(["research", "kist loop", "--scan-only"])
         self.assertTrue(scan.scan_only)
+        dated = build_parser().parse_args([
+            "research", "kist loop", "--date", "2026-08-26",
+        ])
+        self.assertEqual(dated.date, "2026-08-26")
 
 if __name__ == "__main__":
     unittest.main()

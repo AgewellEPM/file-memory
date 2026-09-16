@@ -70,5 +70,58 @@ class TestAiMetadataRobustness(BaseDirTestCase):
         meta = infer_file_metadata(path, origin_hint="test", use_gemini=False)
         self.assertNotIn("ai-fallback", meta.tags)
 
+class TestFallbackCategories(BaseDirTestCase):
+    """Secretary-grade Clean Up: one assertion per (filename, category)
+    site so a regressed extension names itself."""
+
+    CASES = [
+        ("Screenshot 2026-09-02 at 3.05.07 AM.png", "Screenshots"),
+        ("Screen Recording 2026-09-02.mov", "Screen Recordings"),
+        ("photo.heic", "Images"),
+        ("clip.mp4", "Videos"),
+        ("song.mp3", "Audio"),
+        ("bundle.zip", "Archives"),
+        ("installer.dmg", "Installers"),
+        ("setup.pkg", "Installers"),
+        ("report.pdf", "PDFs"),
+        ("numbers.xlsx", "Spreadsheets"),
+        ("data.csv", "Spreadsheets"),
+        ("deck.key", "Presentations"),
+        ("slides.pptx", "Presentations"),
+        ("logo.svg", "Design"),
+        ("mock.sketch", "Design"),
+        ("novel.epub", "Books"),
+        ("face.ttf", "Fonts"),
+        ("letter.docx", "Documents"),
+        ("notes.md", "Documents"),
+        ("config.yml", "Data"),
+        ("payload.json", "Data"),
+        ("site.webloc", "Links"),
+        ("script.sh", "Code"),
+        ("query.sql", "Code"),
+        ("page.html", "Code"),
+        ("mystery.xyz", DEFAULT_ORGANIZE_CATEGORY),
+    ]
+
+    def test_every_category_site(self) -> None:
+        from file_memory_ai import _fallback_category
+
+        for name, expected in self.CASES:
+            with self.subTest(file=name):
+                self.assertEqual(
+                    _fallback_category(Path(name)), expected,
+                    f"{name} must categorize as {expected}",
+                )
+
+    def test_screenshot_name_beats_image_extension(self) -> None:
+        # The name check must run before the suffix check.
+        from file_memory_ai import _fallback_category
+
+        self.assertEqual(
+            _fallback_category(Path("Screenshot anything.png")), "Screenshots"
+        )
+        self.assertEqual(_fallback_category(Path("holiday.png")), "Images")
+
+
 if __name__ == "__main__":
     unittest.main()

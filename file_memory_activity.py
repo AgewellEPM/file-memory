@@ -32,6 +32,7 @@ MAX_OBSERVED_GAP_SECONDS = 15.0
 ENGAGED_IDLE_SECONDS = 150.0
 WORK_SESSION_BREAK_SECONDS = 4 * 3600.0
 DEV_AGENT_LABEL = "com.list.activity-collector.dev"
+PRODUCTION_AGENT_LABEL = "com.list.activity-collector"
 DEFAULT_ACTIVITY_EXCLUDES = [
     "/.Trash/", "/Library/Keychains/", "/.file_memory/", "/.git/",
     "/.build/", "/build/", "/DerivedData/", "/node_modules/",
@@ -233,6 +234,76 @@ def record_heartbeat(
     dropped_events: int = 0,
     commit: bool = True,
 ) -> None:
+    encoded_permissions = json.dumps(permissions or {}, sort_keys=True)
+    encoded_details = json.dumps(details or {}, sort_keys=True)
+    values = (
+        instance_id, ACTIVITY_VERSION, _iso(started_at),
+        _iso(observed_at), monotonic_seconds, status,
+        encoded_permissions, encoded_details, max(0, int(dropped_events)),
+    )
+    columns = {
+        str(row[1]) for row in conn.execute(
+            "PRAGMA table_info(activity_heartbeats)"
+        ).fetchall()
+    }
+    if "machine_id" in columns:
+        # Early LIST builds keyed heartbeats by (machine_id, source). Existing
+        # user catalogs retain that valid schema, while current catalogs key by
+        # source alone. Update the matching legacy row explicitly so calendar
+        # ingestion works without a destructive table rebuild or an invalid
+        # ON CONFLICT(source) clause.
+        existing = conn.execute(
+            """
+            SELECT machine_id FROM activity_heartbeats
+            WHERE source=? ORDER BY datetime(observed_at) DESC LIMIT 1
+            """,
+            (source,),
+        ).fetchone()
+        if existing is not None:
+            conn.execute(
+                """
+                UPDATE activity_heartbeats SET
+                    instance_id=?, collector_version=?, started_at=?, observed_at=?,
+                    monotonic_seconds=?, status=?, permissions=?, details=?,
+                    dropped_events=?
+                WHERE machine_id=? AND source=?
+                """,
+                values + (existing[0], source),
+            )
+        else:
+            detail_map = details if isinstance(details, dict) else {}
+            host_name = os.uname().nodename or "Mac"
+            machine_id = _clean(detail_map.get("machine_id")) or (
+                "macos-" + str(uuid.uuid5(uuid.NAMESPACE_DNS, host_name))
+            )
+            conn.execute(
+                """
+                INSERT INTO activity_heartbeats(
+                    machine_id, machine_name, platform, source, instance_id,
+                    collector_version, started_at, observed_at, monotonic_seconds,
+                    status, permissions, details, dropped_events
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(machine_id, source) DO UPDATE SET
+                    instance_id=excluded.instance_id,
+                    collector_version=excluded.collector_version,
+                    started_at=excluded.started_at,
+                    observed_at=excluded.observed_at,
+                    monotonic_seconds=excluded.monotonic_seconds,
+                    status=excluded.status,
+                    permissions=excluded.permissions,
+                    details=excluded.details,
+                    dropped_events=excluded.dropped_events
+                """,
+                (
+                    machine_id,
+                    _clean(detail_map.get("machine_name")) or host_name,
+                    _clean(detail_map.get("platform")) or "macos",
+                    source,
+                ) + values,
+            )
+        if commit:
+            conn.commit()
+        return
     conn.execute(
         """
         INSERT INTO activity_heartbeats(
@@ -250,12 +321,7 @@ def record_heartbeat(
             details=excluded.details,
             dropped_events=excluded.dropped_events
         """,
-        (
-            source, instance_id, ACTIVITY_VERSION, _iso(started_at),
-            _iso(observed_at), monotonic_seconds, status,
-            json.dumps(permissions or {}, sort_keys=True),
-            json.dumps(details or {}, sort_keys=True), max(0, int(dropped_events)),
-        ),
+        (source,) + values,
     )
     if commit:
         conn.commit()
@@ -1065,10 +1131,20 @@ def uninstall_bundled_collector() -> bool:
 
 
 def collector_launch_status() -> dict:
-    result = subprocess.run(
-        ["launchctl", "print", f"{_launchctl_domain()}/{DEV_AGENT_LABEL}"],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10,
-    )
+    result = None
+    active_label = DEV_AGENT_LABEL
+    for label in (PRODUCTION_AGENT_LABEL, DEV_AGENT_LABEL):
+        probe = subprocess.run(
+            ["launchctl", "print", f"{_launchctl_domain()}/{label}"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10,
+        )
+        if probe.returncode == 0:
+            result = probe
+            active_label = label
+            break
+        if result is None:
+            result = probe
+    assert result is not None
     state = "not_installed" if not _collector_plist_path().exists() else "not_loaded"
     pid = None
     if result.returncode == 0:
@@ -1081,5 +1157,19 @@ def collector_launch_status() -> dict:
                     pid = int(stripped.split("=", 1)[1].strip())
                 except ValueError:
                     pass
-    return {"label": DEV_AGENT_LABEL, "state": state, "pid": pid,
+    else:
+        # Ad-hoc builds can be blocked from registering a LaunchAgent. The
+        # native List app then owns the exact bundled helper as a supervised
+        # child; report that real running process instead of claiming tracking
+        # is dead merely because launchd is not its parent.
+        direct = subprocess.run(
+            ["pgrep", "-f", "ListActivityCollector.app/Contents/MacOS/ListActivityCollector"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5,
+        )
+        direct_pids = [int(value) for value in direct.stdout.split() if value.isdigit()]
+        if direct.returncode == 0 and direct_pids:
+            state = "running"
+            pid = direct_pids[0]
+            active_label = "com.list.activity-collector.embedded"
+    return {"label": active_label, "state": state, "pid": pid,
             "plist": str(_collector_plist_path())}

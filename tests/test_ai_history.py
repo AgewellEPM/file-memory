@@ -192,6 +192,20 @@ class TestAIHistory(BaseDirTestCase):
         self.assertIn("2026-08-21", days)
         self.assertIn("2026-08-22", days)
 
+        project = "/Users/luke/proj"
+        selected_day = h._iso_to_local_naive("2026-08-21T09:00:00Z")[:10]
+        filtered_projects = h.history_projects(conn, day=selected_day)
+        self.assertEqual(len(filtered_projects), 1)
+        filtered_files = h.history_files(conn, project, day=selected_day)
+        self.assertEqual([row["file_path"] for row in filtered_files], ["/p/a.py"])
+        filtered_timeline = h.project_timeline(conn, project, day=selected_day)
+        self.assertEqual([row["file_path"] for row in filtered_timeline], ["/p/a.py"])
+        filtered_buckets = h.history_buckets(
+            conn, project=project, granularity="hour", day=selected_day
+        )
+        self.assertTrue(filtered_buckets)
+        self.assertTrue(all(row["bucket"].startswith(selected_day) for row in filtered_buckets))
+
     # ----- point-in-time reconstruction -----
 
     def _read_call(self, file_path, ts, tid, offset=None, limit=None):

@@ -236,13 +236,22 @@ def list_notes(
     *,
     limit: int = 200,
     include_archived: bool = False,
+    day: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    sql = "SELECT * FROM notes"
+    clauses: List[str] = []
+    params: List[Any] = []
     if not include_archived:
-        sql += " WHERE archived=0"
+        clauses.append("archived=0")
+    if day:
+        clauses.append("(substr(created_at,1,10)=? OR substr(updated_at,1,10)=?)")
+        params.extend([day, day])
+    sql = "SELECT * FROM notes"
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
     # Pinned first, then most-recently-updated.
     sql += " ORDER BY pinned DESC, updated_at DESC LIMIT ?"
-    rows = conn.execute(sql, (max(1, int(limit)),)).fetchall()
+    params.append(max(1, int(limit)))
+    rows = conn.execute(sql, params).fetchall()
     return [_note_to_dict(r) for r in rows]
 
 
@@ -306,16 +315,24 @@ def delete_note(conn: sqlite3.Connection, note_id: str) -> None:
 
 
 def _load_embeddings(
-    conn: sqlite3.Connection, *, include_archived: bool = False
+    conn: sqlite3.Connection, *, include_archived: bool = False,
+    day: Optional[str] = None,
 ) -> List[Tuple[str, List[float]]]:
     sql = (
         "SELECT e.note_id AS note_id, e.dim AS dim, e.vec AS vec "
         "FROM note_embeddings e JOIN notes n ON n.id = e.note_id"
     )
+    clauses: List[str] = []
+    params: List[Any] = []
     if not include_archived:
-        sql += " WHERE n.archived = 0"
+        clauses.append("n.archived = 0")
+    if day:
+        clauses.append("(substr(n.created_at,1,10)=? OR substr(n.updated_at,1,10)=?)")
+        params.extend([day, day])
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
     out: List[Tuple[str, List[float]]] = []
-    for row in conn.execute(sql).fetchall():
+    for row in conn.execute(sql, params).fetchall():
         dim = row["dim"]
         blob = row["vec"]
         # A corrupt/truncated blob must degrade gracefully, not crash search.
@@ -333,9 +350,12 @@ def _rank(
     k: int,
     include_archived: bool,
     exclude_id: Optional[str] = None,
+    day: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     scored: List[Tuple[float, str]] = []
-    for note_id, vec in _load_embeddings(conn, include_archived=include_archived):
+    for note_id, vec in _load_embeddings(
+        conn, include_archived=include_archived, day=day
+    ):
         if exclude_id is not None and note_id == exclude_id:
             continue
         scored.append((_cosine(query_vec, vec), note_id))
@@ -349,7 +369,8 @@ def _rank(
 
 
 def related_notes(
-    conn: sqlite3.Connection, note_id: str, *, k: int = 6
+    conn: sqlite3.Connection, note_id: str, *, k: int = 6,
+    day: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Notes most similar in meaning to ``note_id`` (excludes the note itself)."""
     row = conn.execute(
@@ -362,9 +383,12 @@ def related_notes(
         if note is None:
             raise FileNotFoundError("no note with id %s" % note_id)
         return _text_search(conn, note["title"] + " " + note["body"], k=k,
-                            include_archived=False, exclude_id=note_id)
+                            include_archived=False, exclude_id=note_id, day=day)
     query_vec = _unpack_vec(row["vec"], row["dim"])
-    return _rank(conn, query_vec, k=k, include_archived=False, exclude_id=note_id)
+    return _rank(
+        conn, query_vec, k=k, include_archived=False,
+        exclude_id=note_id, day=day,
+    )
 
 
 def semantic_search(
@@ -373,6 +397,7 @@ def semantic_search(
     *,
     k: int = 12,
     include_archived: bool = False,
+    day: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Rank notes by meaning against a free-text query.
 
@@ -381,23 +406,40 @@ def semantic_search(
     """
     query = (query or "").strip()
     if not query:
-        return list_notes(conn, limit=k, include_archived=include_archived)
+        return list_notes(
+            conn, limit=k, include_archived=include_archived, day=day
+        )
     query_vec = embed_text(query)
     if query_vec is None:
-        return _text_search(conn, query, k=k, include_archived=include_archived)
-    ranked = _rank(conn, query_vec, k=k, include_archived=include_archived)
+        return _text_search(
+            conn, query, k=k, include_archived=include_archived, day=day
+        )
+    ranked = _rank(
+        conn, query_vec, k=k, include_archived=include_archived, day=day
+    )
     # Notes with no embedding row (created while ollama was down) are invisible
     # to _rank. Fold in keyword matches for those so they are never lost.
-    ranked = _merge_unembedded(conn, ranked, query, k=k, include_archived=include_archived)
+    ranked = _merge_unembedded(
+        conn, ranked, query, k=k, include_archived=include_archived, day=day
+    )
     if ranked:
         return ranked[:k]
     # Nothing embedded and nothing keyword-matched — degrade to text.
-    return _text_search(conn, query, k=k, include_archived=include_archived)
+    return _text_search(
+        conn, query, k=k, include_archived=include_archived, day=day
+    )
 
 
-def _valid_embedding_ids(conn: sqlite3.Connection, *, include_archived: bool) -> set:
+def _valid_embedding_ids(
+    conn: sqlite3.Connection, *, include_archived: bool,
+    day: Optional[str] = None,
+) -> set:
     """Ids of notes with a USABLE embedding (corrupt blobs don't count)."""
-    return {note_id for note_id, _ in _load_embeddings(conn, include_archived=include_archived)}
+    return {
+        note_id for note_id, _ in _load_embeddings(
+            conn, include_archived=include_archived, day=day
+        )
+    }
 
 
 def _merge_unembedded(
@@ -407,17 +449,22 @@ def _merge_unembedded(
     *,
     k: int,
     include_archived: bool,
+    day: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Append keyword matches for notes that have no usable embedding.
 
     "Usable" excludes corrupt/truncated vectors, so a note whose embedding blob
     is malformed is still reachable by keyword even when other notes rank.
     """
-    have = _valid_embedding_ids(conn, include_archived=include_archived)
+    have = _valid_embedding_ids(
+        conn, include_archived=include_archived, day=day
+    )
     ranked_ids = {n["id"] for n in ranked}
     extras = [
         n
-        for n in _text_search(conn, query, k=k, include_archived=include_archived)
+        for n in _text_search(
+            conn, query, k=k, include_archived=include_archived, day=day
+        )
         if n["id"] not in have and n["id"] not in ranked_ids
     ]
     return ranked + extras
@@ -430,6 +477,7 @@ def _text_search(
     k: int,
     include_archived: bool,
     exclude_id: Optional[str] = None,
+    day: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     tokens = [t for t in query.lower().split() if t]
     if not tokens:
@@ -443,6 +491,9 @@ def _text_search(
     sql = "SELECT * FROM notes WHERE (" + " OR ".join(clauses) + ")"
     if not include_archived:
         sql += " AND archived=0"
+    if day:
+        sql += " AND (substr(created_at,1,10)=? OR substr(updated_at,1,10)=?)"
+        params.extend([day, day])
     if exclude_id is not None:
         sql += " AND id != ?"
         params.append(exclude_id)
@@ -484,7 +535,8 @@ NOTES_CONTEXT_MIN_SCORE = 0.55
 
 
 def notes_context_for(
-    conn: sqlite3.Connection, message: str, *, limit: int = 4
+    conn: sqlite3.Connection, message: str, *, limit: int = 4,
+    day: Optional[str] = None,
 ) -> str:
     """A compact context block of notes relevant to ``message`` for chat.
 
@@ -493,7 +545,9 @@ def notes_context_for(
     """
     try:
         ensure_notes_schema(conn)
-        hits = semantic_search(conn, message, k=limit, include_archived=False)
+        hits = semantic_search(
+            conn, message, k=limit, include_archived=False, day=day
+        )
     except sqlite3.Error:
         return ""
     # Drop weakly-related semantic hits; keep keyword-fallback hits (no score).
@@ -535,7 +589,8 @@ def cmd_notes(args: argparse.Namespace) -> None:
                              tags=args.tags or "", pinned=bool(args.pinned)))
         elif action == "list":
             _emit(list_notes(conn, limit=(args.limit or 200),
-                            include_archived=bool(args.archived)))
+                            include_archived=bool(args.archived),
+                            day=(getattr(args, "date", None) or None)))
         elif action == "get":
             _emit(get_note(conn, args.id))
         elif action == "update":
@@ -549,10 +604,14 @@ def cmd_notes(args: argparse.Namespace) -> None:
             delete_note(conn, args.id)
             _emit({"ok": True, "deleted": args.id})
         elif action == "related":
-            _emit(related_notes(conn, args.id, k=(args.limit or 6)))
+            _emit(related_notes(
+                conn, args.id, k=(args.limit or 6),
+                day=(getattr(args, "date", None) or None),
+            ))
         elif action == "search":
             _emit(semantic_search(conn, args.query or "", k=(args.limit or 12),
-                                 include_archived=bool(args.archived)))
+                                 include_archived=bool(args.archived),
+                                 day=(getattr(args, "date", None) or None)))
         elif action == "reembed":
             _emit({"ok": True, "reembedded": reembed_missing(conn)})
         else:

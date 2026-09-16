@@ -529,6 +529,57 @@ def build_day_summary(conn, day: date) -> dict:
         """,
         (timeline_start, timeline_end),
     ).fetchall()
+    # File/build evidence is a first-class day surface, not merely a few
+    # opportunistic items in the general activity timeline. Query it
+    # separately so a busy day of app/terminal events cannot push all file
+    # changes outside the timeline LIMIT before the UI sees them.
+    changed_rows = conn.execute(
+        """
+        SELECT doc_path, project_path, occurred_at
+        FROM activity_events
+        WHERE datetime(occurred_at) >= datetime(?) AND datetime(occurred_at) < datetime(?)
+          AND event_type='file_changed' AND doc_path IS NOT NULL AND doc_path != ''
+        ORDER BY datetime(occurred_at) DESC LIMIT 600
+        """,
+        (timeline_start, timeline_end),
+    ).fetchall()
+    changed_candidates = []
+    seen_changed_paths = set()
+    captured_paths = {str(row["file_path"]) for row in display_rows}
+    noisy_fragments = (
+        "/.file_memory/", "/.git/", "/Library/Caches/", "/node_modules/",
+        "/.DocumentRevisions-V100/", "/ollama/cache/",
+    )
+    noisy_suffixes = {".tmp", ".lock", ".wal", ".shm", ".qcow2", ".log", ".crdownload"}
+    useful_suffixes = {
+        ".swift", ".py", ".rs", ".c", ".h", ".m", ".mm", ".js", ".ts",
+        ".tsx", ".jsx", ".sh", ".md", ".txt", ".json", ".yaml", ".yml",
+        ".plist", ".xcodeproj", ".app", ".pkg", ".dmg", ".exe", ".dll",
+        ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".png", ".jpg", ".jpeg",
+    }
+    for event in changed_rows:
+        path = str(event["doc_path"])
+        name = Path(path).name
+        # Browser partials and hidden scratch files are transport noise, not
+        # useful answers to “what did I create or build?”
+        if (not name or name.startswith(".com.") or Path(path).suffix.lower() in noisy_suffixes
+                or any(fragment in path for fragment in noisy_fragments)
+                or path in captured_paths or path in seen_changed_paths
+                or Path(path).is_dir()):
+            continue
+        seen_changed_paths.add(path)
+        score = 0
+        if path.startswith(str(Path.home()) + "/"): score += 4
+        if Path(path).suffix.lower() in useful_suffixes: score += 4
+        if event["project_path"]: score += 2
+        changed_candidates.append((score, event["occurred_at"] or "", {
+            "path": path,
+            "project": event["project_path"],
+            "occurred_at": event["occurred_at"],
+            "change": "observed",
+        }))
+    changed_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    changed_files = [item[2] for item in changed_candidates[:60]]
     activity_timeline = []
     seen_timeline = set()
     timeline_type_counts: Counter = Counter()
@@ -686,6 +737,19 @@ def build_day_summary(conn, day: date) -> dict:
             if time_rollup.get("work_session_seconds") else "—",
         "work_session_started_at": time_rollup.get("work_session_started_at"),
         "activity_timeline": activity_timeline,
+        "changed_files": changed_files,
+        "project_changes": [
+            {
+                "name": repo.get("name") or Path(repo.get("repo") or "").name,
+                "repo": repo.get("repo"),
+                "commits": repo.get("commits", []),
+                "files": repo.get("files", []),
+                "created": int(repo.get("created") or 0),
+                "modified": int(repo.get("modified") or 0),
+                "deleted": int(repo.get("deleted") or 0),
+            }
+            for repo in git_activity + worktrees
+        ],
         "top_topics": [topic_labels[key] for key, _count in topic_counts.most_common(5)],
         "commits": commits,
         "working_changes": working_changes,
@@ -707,7 +771,163 @@ def build_day_summary(conn, day: date) -> dict:
             preview = ensure_preview_cache(source) or preview
         entry["thumbnail_path"] = str(preview) if preview.is_file() else None
         payload["entries"].append(entry)
+
+    # Model-authored narrative overlay. Past days keep their written story
+    # unconditionally (the data is settled). Today's data changes by the
+    # minute (engaged time, captures), so a fingerprint mismatch alone must
+    # not reject a story written moments ago — it goes stale only once it is
+    # BOTH out of fingerprint and older than 30 minutes.
+    payload["narrative_source"] = "live-template"
+    ai_record = load_ai_narrative(day)
+    if ai_record:
+        recent = False
+        try:
+            written = datetime.fromisoformat(str(ai_record.get("generated_at")))
+            recent = (datetime.now() - written) < timedelta(minutes=30)
+        except (TypeError, ValueError):
+            pass
+        stale_today = (day == date.today() and not recent
+                       and ai_record.get("fingerprint") != _day_fingerprint(payload))
+        if stale_today:
+            payload["narrative_ai_stale"] = True
+        else:
+            payload["narrative"] = str(ai_record["narrative"]).strip()
+            payload["narrative_source"] = f"ai:{ai_record.get('provider') or 'unknown'}"
+            payload["narrative_generated_at"] = ai_record.get("generated_at")
     return payload
+
+
+# ---------------------------------------------------------------------------
+# AI day narrative — model-authored, cached per day.
+#
+# The live template (compose_live_narrative) is deterministic on purpose, but
+# that means every day opens with the same boilerplate. This layer lets the
+# user's chosen model (`models use <provider> <model>`) write the day's actual
+# story once, caches it beside the live draft, and build_day_summary overlays
+# it whenever it is current. Past days keep their story forever.
+
+def ai_narrative_path(day: date) -> Path:
+    return _resolve_base_dir() / "live" / f"{day.isoformat()}-ai.json"
+
+
+def _day_fingerprint(payload: dict) -> str:
+    """Stable digest of the inputs that should change the day's story."""
+    import hashlib
+
+    basis = "|".join(str(payload.get(key) or "") for key in (
+        "items_captured", "commits", "working_changes",
+        "terminal_session_count", "conversations", "engaged_seconds",
+    ))
+    return hashlib.sha256(basis.encode("utf-8")).hexdigest()[:16]
+
+
+def load_ai_narrative(day: date) -> Optional[dict]:
+    try:
+        data = json.loads(ai_narrative_path(day).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict) and str(data.get("narrative") or "").strip():
+        return data
+    return None
+
+
+def _ai_narrative_prompt(day: date, payload: dict) -> str:
+    lines = []
+    for entry in payload.get("entries", [])[:40]:
+        name = Path(str(entry.get("file_path") or "")).name
+        summary = str(entry.get("summary") or "").strip()
+        lines.append(f"- {name}: {summary}" if summary else f"- {name}")
+    commits = [
+        f"- [{change.get('name')}] {commit.get('subject')}"
+        for change in payload.get("project_changes", [])
+        for commit in change.get("commits", [])[:6]
+    ]
+    sessions = [
+        f"- [{s.get('project')}] {s.get('summary')}"
+        for s in payload.get("terminal_sessions", [])[:20]
+        if str(s.get("summary") or "").strip()
+    ]
+    return (
+        f"Write the private day journal narrative for {day.isoformat()} "
+        f"({day.strftime('%A')}). Two short paragraphs of plain prose, "
+        "specific to THIS day's evidence below. Name the real projects and "
+        "what actually moved. Return ONLY the prose — no JSON, no lists, no "
+        "headers, no markdown — and do not open with generic phrasing like "
+        "'Work centered on'.\n\n"
+        f"Engaged time: {payload.get('engaged_time')}. "
+        f"Items captured: {payload.get('items_captured')}. "
+        f"Commits: {payload.get('commits')}.\n"
+        + ("\nCAPTURES:\n" + "\n".join(lines) if lines else "")
+        + ("\n\nCOMMITS:\n" + "\n".join(commits) if commits else "")
+        + ("\n\nTERMINAL SESSIONS:\n" + "\n".join(sessions) if sessions else "")
+    )
+
+
+def _clean_ai_narrative(text: str) -> str:
+    """Models routinely ignore "plain prose" and return fenced or
+    JSON-wrapped output. Unwrap it; return "" when no real prose is left."""
+    text = text.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return text
+
+    def strings_in(node):
+        if isinstance(node, str):
+            return [node]
+        if isinstance(node, dict):
+            return [s for value in node.values() for s in strings_in(value)]
+        if isinstance(node, list):
+            return [s for value in node for s in strings_in(value)]
+        return []
+
+    # Models nest the prose arbitrarily deep ({"2026-09-07": {"summary":
+    # ...}}); the longest string anywhere in the structure is the story.
+    strings = strings_in(data)
+    return max(strings, key=len).strip() if strings else ""
+
+
+def write_ai_narrative(conn, day: date, provider: Optional[str] = None,
+                       model: Optional[str] = None) -> dict:
+    """Ask the user's chosen model for the day's story and cache it.
+
+    Provider/model resolution goes through complete_text, so the saved
+    `models use` choice applies. Raises ValueError when no provider answers
+    or answers without real prose — callers must never pretend a narrative
+    was refreshed.
+    """
+    from file_memory_providers import complete_text
+
+    payload = build_day_summary(conn, day)
+    text, used = complete_text(_ai_narrative_prompt(day, payload),
+                               provider=provider, model=model)
+    text = _clean_ai_narrative(text or "")
+    if len(text) < 40:
+        raise ValueError(
+            "no AI provider produced a usable narrative; "
+            "the day narrative was not refreshed"
+        )
+    record = {
+        "date": day.isoformat(),
+        "narrative": text,
+        "provider": used,
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "fingerprint": _day_fingerprint(payload),
+    }
+    path = ai_narrative_path(day)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(record, ensure_ascii=False, indent=2),
+                         encoding="utf-8")
+    temporary.replace(path)
+    return record
 
 
 def live_summary_path(day: date) -> Path:
@@ -846,11 +1066,21 @@ def cmd_day_summary(args: argparse.Namespace) -> None:
         parsed = parse_datetime(args.date)
         target = parsed.date() if parsed else target
     conn = ensure_db()
+    ai_error = None
+    if getattr(args, "ai", False):
+        try:
+            write_ai_narrative(conn, target)
+        except ValueError as exc:
+            # Emit the payload regardless — the UI must keep working — but
+            # carry the failure honestly instead of pretending a refresh.
+            ai_error = str(exc)
     if getattr(args, "write", False):
         path, payload = write_live_summary(conn, target)
     else:
         path = live_summary_path(target)
         payload = build_day_summary(conn, target)
+    if ai_error:
+        payload["narrative_ai_error"] = ai_error
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, default=str))
     else:
@@ -960,9 +1190,18 @@ def cmd_journal(args: argparse.Namespace) -> None:
         day = parsed.date() if parsed else day
 
     conn = ensure_db()
-    path, entry_id = write_journal(conn, day, use_ai=not getattr(args, "no_ai", False))
+    use_ai = not getattr(args, "no_ai", False)
+    path, entry_id = write_journal(conn, day, use_ai=use_ai)
     if entry_id is None:
         print(f"No captures on {day.isoformat()} — wrote empty journal {path}")
     else:
         print(f"Journal written and remembered (entry {entry_id}): {path}")
         print(path.read_text()[:600])
+    if use_ai and entry_id is not None:
+        # Close the day with its model-authored narrative so the Days UI
+        # never shows the boilerplate template for a finished day.
+        try:
+            record = write_ai_narrative(conn, day)
+            print(f"Day narrative written by {record['provider']}.")
+        except ValueError as exc:
+            print(f"Day narrative not refreshed: {exc}")

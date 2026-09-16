@@ -400,6 +400,9 @@ graph:
 
 - **Files** answers what exists and provides readable previews plus grounded research.
 - **Days** answers what happened using observed local activity and a live daily summary.
+- **Videos** plays finalized five-minute TinkyStream archives from the external
+  PRO-G40 and shows their local visual transcript, in-depth description,
+  connected action chain, and graph patterns.
 - **Chat** answers what it means and keeps every cited file attached to the conversation.
 - **Topics** groups meaningful concepts across files, projects, days, and conversations.
 - **People** shows explicit `person:Name` relationships without guessing identities.
@@ -424,6 +427,75 @@ python3 file_memory.py bar --rebuild  # force rebuild after editing bar/FileMemo
 
 The app is a thin shell: every query goes through `ask`/`search --json`, so
 CLI, MCP, and the bar always agree.
+
+### Five-minute TinkyStream video memory
+
+TinkyStream keeps its 300-frame, 1 FPS live recycler unchanged. Whenever that
+ring completes, the recorder finalizes a separate H.264 MP4 and manifest under
+`/Volumes/PRO-G40/TinkyStream Archive/YYYY-MM-DD/`. LIST watches only those
+finalized manifest/MP4 pairs; it ignores hidden in-progress files, interrupted
+fragments, and migration backups.
+
+Each archive is analyzed by an installed local Ollama vision model in
+minute-sized contact sheets. LIST joins those visual observations with its
+independent activity ledger, writes `.transcript.md` and `.analysis.json`
+beside the MP4 on the PRO-G40, remembers the video as a searchable file, and
+adds applications, projects, topics, action steps, repeated patterns, and
+chronological continuation links to the memory graph. Visible passwords,
+access codes, API keys, tokens, private keys, and recovery phrases are replaced
+with `[REDACTED SECRET]` before durable storage. Observed facts and inferred
+intent remain explicitly distinguished.
+
+```bash
+python3 file_memory.py videos list --json
+python3 file_memory.py videos show --id <archive-id> --json
+python3 file_memory.py videos process --limit 1 --json
+python3 file_memory.py videos profile --json
+python3 file_memory.py videos workflows --json
+python3 file_memory.py videos status --json
+```
+
+After each completed analysis, LIST also rebuilds an evidence-counted work-style
+profile at `PRO-G40/TinkyStream Archive/List Memory/behavior-profile.json` and
+`.md`. The profile counts independent videos, observed minutes, application
+context, connected actions, and every material gap between finalized manifests;
+it only promotes a routine after it repeats in at least two videos with adequate
+confidence. List Chat receives that profile plus the detailed matching video
+action chains and is explicitly told not to infer behavior during capture gaps,
+so later questions and proposed workflows stay grounded in what the archive
+actually showed.
+
+Screen pixels and focus changes cannot identify who caused an action. Every
+model-authored frame caption, transition, minute summary, narrative, and action
+step therefore uses unconfirmed-actor wording when needed and records that
+attribution as unknown; the archived MP4 remains the reviewable source evidence.
+
+Repeated, directly observed application transitions also become durable
+`evidence_candidate` workflow records in the local catalog and external
+profile. Opposite transitions are folded into one connected navigation
+candidate, every candidate cites the independent source videos, and
+`executable` remains `false`. `videos workflows --json` exposes these
+reviewable candidates without performing any UI action. Focus changes alone
+cannot identify their actor, so candidates retain `actor_attribution: unknown`
+until separate evidence distinguishes Luke's intent from an agent, automation,
+notification, or operating-system focus change.
+
+This learned profile is descriptive, not an authority grant. One-off actions
+and passive/static screens are not treated as habits, observed actions remain
+distinct from inferred intent, and computer control stays disabled. Turning a
+learned sequence into an executable workflow still requires a named workflow,
+a current-state dry run, and explicit approval.
+
+The List login app supervises the periodic worker under its own macOS privacy
+identity. It is single-instance, runs at most one video at a time, and never
+falls through to a cloud AI provider. `videos install` remains available for
+machines where a standalone Python LaunchAgent has been explicitly granted
+removable-volume access; the native List supervisor is preferred. If the
+external drive is absent, processing pauses without consuming a retry, while
+the catalog and graph remain visible until the PRO-G40 is reconnected. A local
+Ollama outage before analysis begins likewise pauses rather than spending a
+content-analysis attempt; the worker resumes after the private model service
+is ready.
 
 ### Live daily scribe
 

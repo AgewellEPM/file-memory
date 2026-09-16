@@ -41,7 +41,13 @@ def format_tags(raw_tags: Optional[str]) -> str:
 
 
 def _fallback_category(path: Path) -> str:
+    name = path.name.lower()
     suffix = path.suffix.lower()
+    # Name checks first: a screenshot is a Screenshot, not a generic Image.
+    if name.startswith(("screenshot", "screen shot")):
+        return "Screenshots"
+    if name.startswith(("screen recording", "screenrecording")):
+        return "Screen Recordings"
     if suffix in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic", ".tif", ".tiff"}:
         return "Images"
     if suffix in {".mov", ".mp4", ".m4v", ".avi", ".mkv", ".webm", ".mpg", ".mpeg"}:
@@ -50,25 +56,33 @@ def _fallback_category(path: Path) -> str:
         return "Audio"
     if suffix in {".zip", ".gz", ".tar", ".bz2", ".xz", ".7z", ".rar"}:
         return "Archives"
+    if suffix in {".dmg", ".pkg", ".mpkg", ".iso", ".xip"}:
+        return "Installers"
     if suffix in {".pdf"}:
         return "PDFs"
-    if suffix in {
-        ".doc",
-        ".docx",
-        ".txt",
-        ".md",
-        ".rtf",
-        ".odt",
-        ".ppt",
-        ".pptx",
-        ".xls",
-        ".xlsx",
-        ".csv",
-    }:
+    if suffix in {".xls", ".xlsx", ".csv", ".numbers", ".tsv"}:
+        return "Spreadsheets"
+    if suffix in {".ppt", ".pptx", ".key"}:
+        return "Presentations"
+    if suffix in {".psd", ".ai", ".sketch", ".fig", ".svg", ".eps", ".afdesign"}:
+        return "Design"
+    if suffix in {".epub", ".mobi", ".azw3"}:
+        return "Books"
+    if suffix in {".ttf", ".otf", ".woff", ".woff2"}:
+        return "Fonts"
+    if suffix in {".doc", ".docx", ".txt", ".md", ".rtf", ".odt", ".pages"}:
         return "Documents"
+    if suffix in {".json", ".xml", ".yml", ".yaml", ".toml", ".plist", ".sqlite", ".db", ".log"}:
+        return "Data"
+    if suffix in {".webloc", ".url"}:
+        return "Links"
     if suffix in {".app"}:
         return "Apps"
-    if suffix in {".py", ".js", ".ts", ".tsx", ".jsx", ".swift", ".go", ".rb", ".c", ".cpp", ".h", ".java", ".kt", ".rs", ".php"}:
+    if suffix in {
+        ".py", ".js", ".ts", ".tsx", ".jsx", ".swift", ".go", ".rb", ".c",
+        ".cpp", ".h", ".java", ".kt", ".rs", ".php", ".sh", ".m", ".mm",
+        ".cs", ".html", ".css", ".sql",
+    }:
         return "Code"
     return DEFAULT_ORGANIZE_CATEGORY
 
@@ -359,7 +373,19 @@ def _pick_local_metadata_model(models: list[dict], *, needs_vision: bool) -> Opt
     return str(models[0].get("name")) if models else None
 
 
-def _call_ollama_generate(model: str, prompt: str, images_b64: list[str]) -> Optional[str]:
+def _call_ollama_generate(
+    model: str,
+    prompt: str,
+    images_b64: list[str],
+    *,
+    num_predict: Optional[int] = None,
+    temperature: Optional[float] = None,
+) -> Optional[str]:
+    options: dict = {"num_ctx": 8192}
+    if num_predict is not None:
+        options["num_predict"] = max(64, int(num_predict))
+    if temperature is not None:
+        options["temperature"] = max(0.0, min(2.0, float(temperature)))
     payload: dict = {
         "model": model,
         "prompt": prompt,
@@ -367,7 +393,7 @@ def _call_ollama_generate(model: str, prompt: str, images_b64: list[str]) -> Opt
         "format": "json",
         # Default ctx is 4096, which image tokens alone can overflow (400
         # exceed_context_size_error observed with a 1.3MB screenshot).
-        "options": {"num_ctx": 8192},
+        "options": options,
     }
     if images_b64:
         payload["images"] = images_b64

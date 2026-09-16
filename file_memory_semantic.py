@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -127,60 +128,153 @@ def sync_semantic_graph(conn) -> dict:
     }
 
 
-def semantic_facets(conn, kind: str = "topics", limit: int = 80) -> dict:
-    sync_semantic_graph(conn)
+def _day_path_evidence(conn, day: str) -> dict[str, str]:
+    """Return paths with direct catalog/activity/AI evidence on one local day.
+
+    Stored timestamps begin with an ISO calendar date, so a half-open lexical
+    range has the same semantics as the former ``substr(..., 1, 10)`` filter.
+    Unlike ``substr``, the range can use each table's timestamp index.  That is
+    important for the activity table, which can contain hundreds of thousands
+    of rows on a long-running installation.
+    """
+    selected = date.fromisoformat(day)
+    start = selected.isoformat()
+    end = (selected + timedelta(days=1)).isoformat()
+    evidence: dict[str, str] = {}
+    for row in conn.execute(
+        """
+        SELECT file_path AS path, MAX(saved_at) AS seen
+        FROM entries WHERE saved_at>=? AND saved_at<?
+        GROUP BY file_path
+        """,
+        (start, end),
+    ).fetchall():
+        if row["path"]:
+            evidence[row["path"]] = row["seen"] or day
+    for row in conn.execute(
+        """
+        SELECT doc_path AS path, MAX(occurred_at) AS seen
+        FROM activity_events
+        WHERE doc_path IS NOT NULL AND doc_path != ''
+          AND occurred_at>=? AND occurred_at<?
+        GROUP BY doc_path
+        """,
+        (start, end),
+    ).fetchall():
+        if row["path"]:
+            evidence[row["path"]] = max(
+                evidence.get(row["path"], ""), row["seen"] or day
+            )
+    has_ai_edits = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_edits'"
+    ).fetchone()
+    if has_ai_edits:
+        for row in conn.execute(
+            """
+            SELECT file_path AS path, MAX(occurred_at) AS seen
+            FROM ai_edits
+            WHERE file_path IS NOT NULL AND file_path != ''
+              AND occurred_at>=? AND occurred_at<?
+            GROUP BY file_path
+            """,
+            (start, end),
+        ).fetchall():
+            if row["path"]:
+                evidence[row["path"]] = max(
+                    evidence.get(row["path"], ""), row["seen"] or day
+                )
+    return evidence
+
+
+def semantic_facets(
+    conn, kind: str = "topics", limit: int = 80,
+    day: Optional[str] = None,
+) -> dict:
     node_type = {"topics": "topic", "people": "person"}.get(kind)
     if node_type is None:
         raise ValueError("kind must be topics or people")
+
+    # ``remember_file`` and the tag editor maintain these relationships at
+    # write time.  Facet browsing must remain a read: the previous eager call
+    # to ``sync_semantic_graph`` scanned the entire activity table, committed
+    # graph writes, and made concurrent Topics/People requests contend for
+    # SQLite's single writer lock.
     rows = conn.execute(
         """
-        SELECT n.id, n.label, n.detail, n.temperature, n.updated_at,
-               COUNT(DISTINCT CASE
-                   WHEN other.node_type IN ('claim','file') THEN other.id END) AS item_count,
-               MAX(CASE WHEN other.node_type='claim' THEN e.saved_at END) AS last_seen
-        FROM memory_nodes n
-        LEFT JOIN memory_relations r ON r.status='active'
-             AND (r.from_node=n.id OR r.to_node=n.id)
-        LEFT JOIN memory_nodes other ON other.id=CASE
-             WHEN r.from_node=n.id THEN r.to_node ELSE r.from_node END
+        SELECT facet.id, facet.label, facet.temperature, facet.updated_at,
+               other.id AS item_id, other.file_path,
+               CASE WHEN other.node_type='claim' THEN e.saved_at END AS item_seen
+        FROM memory_nodes facet
+        JOIN memory_relations r
+          ON r.from_node=facet.id AND r.status='active'
+        JOIN memory_nodes other ON other.id=r.to_node
         LEFT JOIN entries e ON e.id=other.entry_id
-        WHERE n.status='active' AND n.node_type=?
-        GROUP BY n.id
-        HAVING item_count > 0
-        ORDER BY item_count DESC, datetime(COALESCE(last_seen,n.updated_at)) DESC,
-                 lower(n.label)
-        LIMIT ?
+        WHERE facet.status='active' AND facet.node_type=?
+          AND other.node_type IN ('claim','file')
+          AND other.file_path IS NOT NULL
+        UNION ALL
+        SELECT facet.id, facet.label, facet.temperature, facet.updated_at,
+               other.id AS item_id, other.file_path,
+               CASE WHEN other.node_type='claim' THEN e.saved_at END AS item_seen
+        FROM memory_nodes facet
+        JOIN memory_relations r
+          ON r.to_node=facet.id AND r.status='active'
+        JOIN memory_nodes other ON other.id=r.from_node
+        LEFT JOIN entries e ON e.id=other.entry_id
+        WHERE facet.status='active' AND facet.node_type=?
+          AND other.node_type IN ('claim','file')
+          AND other.file_path IS NOT NULL
         """,
-        (node_type, max(limit * 5, 200)),
+        (node_type, node_type),
     ).fetchall()
-    facets = []
+    day_evidence = _day_path_evidence(conn, day) if day else None
+
+    grouped: dict[int, dict] = {}
     for row in rows:
-        label = " ".join((row["label"] or "").split())
+        path = row["file_path"]
+        if day_evidence is not None and path not in day_evidence:
+            continue
+        facet = grouped.setdefault(int(row["id"]), {
+            "id": int(row["id"]),
+            "label": row["label"],
+            "temperature": row["temperature"],
+            "updated_at": row["updated_at"],
+            "item_ids": set(),
+            "paths": {},
+        })
+        facet["item_ids"].add(int(row["item_id"]))
+        seen = (
+            day_evidence[path]
+            if day_evidence is not None
+            else (row["item_seen"] or row["updated_at"] or "")
+        )
+        facet["paths"][path] = max(facet["paths"].get(path, ""), seen)
+
+    facets = []
+    for facet in grouped.values():
+        label = " ".join((facet["label"] or "").split())
         if not label or (node_type == "topic" and label.lower() in _TOPIC_NOISE):
             continue
-        paths = [
-            value["file_path"] for value in conn.execute(
-                """
-                SELECT DISTINCT other.file_path
-                FROM memory_relations r
-                JOIN memory_nodes other ON other.id=CASE
-                    WHEN r.from_node=? THEN r.to_node ELSE r.from_node END
-                WHERE r.status='active' AND (r.from_node=? OR r.to_node=?)
-                  AND other.file_path IS NOT NULL
-                LIMIT 6
-                """,
-                (row["id"], row["id"], row["id"]),
-            ).fetchall()
-        ]
+        sorted_paths = sorted(
+            facet["paths"],
+            key=lambda path: (facet["paths"][path], path),
+            reverse=True,
+        )
+        last_seen = max(facet["paths"].values(), default=facet["updated_at"])
         facets.append({
-            "id": row["id"], "label": label, "kind": node_type,
-            "count": int(row["item_count"] or 0),
-            "temperature": float(row["temperature"] or 3.0),
-            "last_seen": row["last_seen"] or row["updated_at"],
-            "paths": paths,
+            "id": facet["id"], "label": label, "kind": node_type,
+            "count": len(facet["item_ids"]),
+            "temperature": float(facet["temperature"] or 3.0),
+            "last_seen": last_seen,
+            "paths": sorted_paths[:6],
         })
-        if len(facets) >= limit:
-            break
+    # ISO timestamps sort lexically, but Python's key cannot mix descending
+    # recency with ascending labels in one simple tuple.  Stable sorts retain
+    # the requested count/recency/label ordering without parsing every value.
+    facets.sort(key=lambda item: item["label"].lower())
+    facets.sort(key=lambda item: item["last_seen"] or "", reverse=True)
+    facets.sort(key=lambda item: item["count"], reverse=True)
+    facets = facets[:max(0, limit)]
     return {
         "kind": kind,
         "title": "Topics" if kind == "topics" else "People",

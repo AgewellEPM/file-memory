@@ -13,12 +13,13 @@ import base64
 import json
 import mimetypes
 import re
+from datetime import date as calendar_date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
-from file_memory_git import _git, discover_matching_projects
+from file_memory_git import _git, discover_matching_projects, git_project_history
 from file_memory_providers import chat_complete, complete_text
-from file_memory_search import ask_entries
+from file_memory_search import ask_entries, parse_time_window
 from file_memory_storage import ensure_db
 
 
@@ -184,6 +185,63 @@ def _candidate_sources(project: dict, query: str) -> list[Path]:
     return [path for _score, _low, path in candidates[:_MAX_SOURCES_PER_PROJECT]]
 
 
+def _path_inside(path: Path, root: Path) -> Optional[Path]:
+    try:
+        return path.expanduser().absolute().relative_to(root.expanduser().absolute())
+    except (OSError, ValueError):
+        return None
+
+
+def _day_project_evidence(
+    project: dict,
+    selected_day: calendar_date,
+    memory_rows: list,
+) -> tuple[list[dict], set[str]]:
+    """Return date-bounded Git events and project-relative evidence paths."""
+    root = Path(project["path"])
+    try:
+        commits = git_project_history(root, day=selected_day, limit=500)
+    except (OSError, ValueError):
+        commits = []
+    paths = {
+        str(change.get("path") or "")
+        for commit in commits
+        for change in commit.get("files", [])
+        if change.get("path")
+    }
+    for row in memory_rows:
+        raw_path = row["file_path"] if "file_path" in row.keys() else ""
+        if not raw_path:
+            continue
+        relative = _path_inside(Path(raw_path), root)
+        if relative is not None:
+            paths.add(str(relative))
+    return commits, paths
+
+
+def _day_source_paths(project: dict, query: str, relative_paths: set[str]) -> list[Path]:
+    """Only current readable files backed by an event on the selected day."""
+    root = Path(project["path"])
+    terms = _query_terms(query)
+    candidates: list[tuple[int, str, Path]] = []
+    for raw in relative_paths:
+        relative = Path(raw)
+        if relative.is_absolute() or ".." in relative.parts:
+            continue
+        path = root / relative
+        if not _is_text_source(path):
+            continue
+        low = str(relative).lower()
+        tokens = set(re.findall(r"[a-z0-9][a-z0-9_-]*", low))
+        score = 20 * len(tokens.intersection(terms))
+        if path.name.lower().startswith("readme"):
+            score += 10
+        score += sum(1 for hint in _SOURCE_NAME_HINTS if hint in low)
+        candidates.append((score, low, path))
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    return [path for _score, _low, path in candidates[:_MAX_SOURCES_PER_PROJECT]]
+
+
 def _scoped_project(path: Path) -> Path:
     current = path if path.is_dir() else path.parent
     for candidate in [current, *current.parents]:
@@ -300,12 +358,15 @@ def research_query(
     query: str,
     *,
     path: Optional[str] = None,
+    day: Optional[str] = None,
     limit: int = 40,
     roots: Optional[list[Path]] = None,
     synthesize: bool = True,
 ) -> dict:
     """Return a synthesis and clickable grounding rows without persisting chat."""
     clean_query = query.strip()
+    clean_day = (day or "").strip()
+    selected_day = calendar_date.fromisoformat(clean_day) if clean_day else None
     selected = Path(path).expanduser() if path else None
     if selected and selected.exists():
         projects = [_project_record_for_scope(selected)]
@@ -313,6 +374,68 @@ def research_query(
         projects = discover_matching_projects(
             clean_query + " project", limit=_MAX_PROJECTS, roots=roots
         )
+
+    conn = ensure_db()
+    since = until = None
+    if selected_day is not None:
+        since = datetime.combine(selected_day, datetime.min.time())
+        until = since + timedelta(days=1)
+    memory_query = clean_query
+    if selected_day is not None:
+        _natural_start, _natural_end, memory_query = parse_time_window(clean_query)
+    try:
+        memory_rows, _filters, _mode = ask_entries(
+            conn, memory_query, limit=min(limit, 10), since=since, until=until
+        )
+    except Exception:
+        memory_rows = []
+    if selected_day is not None:
+        # An explicit calendar selection is authoritative even when the query
+        # itself contains a conflicting relative phrase such as "yesterday".
+        # Fail closed instead of allowing ask's natural-language window to
+        # leak another day into the selected-day Files surface.
+        memory_rows = [
+            row for row in memory_rows
+            if str(row["saved_at"] or "")[:10] == clean_day
+        ]
+
+    day_evidence: dict[str, set[str]] = {}
+    if selected_day is not None:
+        dated_projects: list[dict] = []
+        for original in projects:
+            project = dict(original)
+            commits, evidence_paths = _day_project_evidence(
+                project, selected_day, memory_rows
+            )
+            root = Path(project["path"])
+            if selected and selected.exists():
+                selected_relative = _path_inside(selected, root)
+                if selected_relative is None or str(selected_relative) not in evidence_paths:
+                    continue
+            if not commits and not evidence_paths:
+                continue
+            ordered = sorted(commits, key=lambda item: item.get("occurred_at") or "")
+            first_commit = ordered[0] if ordered else None
+            last_commit = ordered[-1] if ordered else None
+            top_folders = sorted({Path(value).parts[0] for value in evidence_paths
+                                  if len(Path(value).parts) > 1})
+            top_files = sorted({Path(value).name for value in evidence_paths
+                                if len(Path(value).parts) == 1})
+            project.update({
+                "synopsis": f"Local project evidence recorded on {clean_day}.",
+                "branch": "",
+                "first": (f"{clean_day}|{first_commit['subject']}" if first_commit else ""),
+                "latest": (f"{clean_day}|{last_commit['subject']}" if last_commit else ""),
+                "git_state": f"calendar evidence for {clean_day}",
+                "folders": top_folders[:24],
+                "folder_count": len(top_folders),
+                "files": top_files[:24],
+                "top_level_file_count": len(top_files),
+                "tracked_file_count": len(evidence_paths),
+            })
+            day_evidence[str(root)] = evidence_paths
+            dated_projects.append(project)
+        projects = dated_projects
 
     source_rows: list[dict] = []
     context_parts: list[str] = []
@@ -325,13 +448,21 @@ def research_query(
                 ".png", ".jpg", ".jpeg", ".gif", ".heic", ".webp", ".tiff", ".bmp",
             }
         )
-        source_paths = [] if selected_is_image else _candidate_sources(project, clean_query)
-        if selected and selected.exists() and selected.is_file():
+        if selected_is_image:
+            source_paths = []
+        elif selected_day is not None:
+            source_paths = _day_source_paths(
+                project, clean_query, day_evidence.get(str(root), set())
+            )
+        else:
+            source_paths = _candidate_sources(project, clean_query)
+        if (selected and selected.exists() and selected.is_file()
+                and (selected_day is None or selected in source_paths)):
             source_paths.insert(0, selected)
         source_paths = list(dict.fromkeys(source_paths))[:_MAX_SOURCES_PER_PROJECT]
         folder_text = ", ".join(project["folders"]) or "(none)"
         file_text = ", ".join(project["files"]) or "(none)"
-        project_block = [
+        project_block = ([f"SELECTED CALENDAR DAY: {clean_day}"] if selected_day else []) + [
             f"PROJECT: {project['name']}",
             f"EXACT LOCATION: {project['path']}",
             f"DOCUMENTED SYNOPSIS: {project['synopsis']}",
@@ -345,6 +476,8 @@ def research_query(
         for source_path in source_paths:
             excerpt = _read_excerpt(source_path)
             summary = _source_summary(source_path, excerpt)
+            if selected_day is not None:
+                summary = f"Changed on {clean_day}; current readable contents: {summary}"
             if (source_path.parent == root
                     and source_path.name.lower().startswith("readme") and excerpt):
                 documentation[project["name"]] = _documentation_digest(excerpt)
@@ -364,11 +497,6 @@ def research_query(
             project_block.append(f"\nSOURCE FILE: {display}\nEXACT PATH: {source_path}\n{excerpt}")
         context_parts.append("\n".join(project_block))
 
-    conn = ensure_db()
-    try:
-        memory_rows, _filters, _mode = ask_entries(conn, clean_query, limit=min(limit, 10))
-    except Exception:
-        memory_rows = []
     if projects:
         project_anchors: set[str] = set()
         for project in projects:
@@ -467,6 +595,7 @@ def research_query(
 
     return {
         "query": clean_query,
+        "date": clean_day or None,
         "summary": reply,
         "provider": provider,
         "project_paths": [project["path"] for project in projects],
@@ -480,6 +609,7 @@ def cmd_research(args: argparse.Namespace) -> None:
     payload = research_query(
         args.query,
         path=getattr(args, "path", None),
+        day=getattr(args, "date", None),
         limit=getattr(args, "limit", 40),
         synthesize=not getattr(args, "scan_only", False),
     )

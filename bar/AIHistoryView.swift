@@ -102,6 +102,8 @@ final class AIHistoryPane: NSView {
     private var selectedProject: String?
     private var selectedFile: String?
     private var selectedHour: String?
+    private var selectedDayISO: String?
+    private var requestedInitialScan = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -252,12 +254,21 @@ final class AIHistoryPane: NSView {
 
     // MARK: data
 
-    func reload() {
+    func reload(day: String? = nil) {
+        selectedDayISO = day
+        selectedProject = nil
+        selectedFile = nil
+        selectedHour = nil
+        restoreBar.isHidden = true
+        atField.stringValue = ""
         // Show the existing index instantly, then freshen in the background so
         // opening the tab always reflects the latest AI edits (scan is
         // idempotent + incremental, so this is cheap after the first run).
         loadProjects()
-        Backend.decode(["ai-history", "scan", "--json"], ScanResult.self) { [weak self] res, _ in
+        guard !requestedInitialScan else { return }
+        requestedInitialScan = true
+        Backend.decode(["ai-history", "scan", "--json"], ScanResult.self,
+                       key: "ai-history-scan") { [weak self] res, _ in
             guard let self = self else { return }
             if (res?.total ?? 0) >= 0 { self.loadProjects() }
         }
@@ -274,9 +285,17 @@ final class AIHistoryPane: NSView {
 
     private struct ScanResult: Decodable { let total: Int? }
 
+    private func dated(_ args: [String]) -> [String] {
+        guard let day = selectedDayISO, !day.isEmpty else { return args }
+        return args + ["--date", day]
+    }
+
     private func loadProjects() {
-        Backend.decode(["ai-history", "projects", "--json"], [AIHProject].self) { [weak self] projs, err in
+        let requestedDay = selectedDayISO
+        Backend.decode(dated(["ai-history", "projects", "--json"]), [AIHProject].self,
+                       key: "ai-history-projects") { [weak self] projs, err in
             guard let self = self else { return }
+            guard self.selectedDayISO == requestedDay else { return }
             self.clear(self.projectsStack)
             let projects = projs ?? []
             if projects.isEmpty {
@@ -302,8 +321,11 @@ final class AIHistoryPane: NSView {
         filesHeader.stringValue = "Files · \((key as NSString).lastPathComponent)"
         diffView.string = ""
         diffHeader.stringValue = "Changes"
-        Backend.decode(["ai-history", "files", key, "--json"], [AIHFile].self) { [weak self] files, _ in
+        let requestedDay = selectedDayISO
+        Backend.decode(dated(["ai-history", "files", key, "--json"]), [AIHFile].self,
+                       key: "ai-history-files") { [weak self] files, _ in
             guard let self = self else { return }
+            guard self.selectedDayISO == requestedDay, self.selectedProject == key else { return }
             self.clear(self.filesStack)
             let list = files ?? []
             if list.isEmpty {
@@ -316,9 +338,11 @@ final class AIHistoryPane: NSView {
     }
 
     private func loadBuckets(_ project: String) {
-        Backend.decode(["ai-history", "buckets", project, "--granularity", "hour", "--json"],
-                       [AIHBucket].self) { [weak self] buckets, _ in
+        let requestedDay = selectedDayISO
+        Backend.decode(dated(["ai-history", "buckets", project, "--granularity", "hour", "--json"]),
+                       [AIHBucket].self, key: "ai-history-buckets") { [weak self] buckets, _ in
             guard let self = self else { return }
+            guard self.selectedDayISO == requestedDay, self.selectedProject == project else { return }
             self.clear(self.hoursStack)
             let list = buckets ?? []
             self.hoursHeader.stringValue = "By hour · \(list.count) active hours (click to drill in)"
@@ -335,18 +359,28 @@ final class AIHistoryPane: NSView {
         selectedFile = nil
         restoreBar.isHidden = true
         diffHeader.stringValue = "Changes · \(bucket.replacingOccurrences(of: "T", with: " "))h"
-        Backend.decode(["ai-history", "timeline", project, "--hour", bucket, "--json"],
-                       [AIHChange].self) { [weak self] changes, _ in
-            self?.renderDiffs(changes ?? [], path: bucket, showFile: true)
+        let requestedDay = selectedDayISO
+        Backend.decode(dated(["ai-history", "timeline", project, "--hour", bucket, "--json"]),
+                       [AIHChange].self, key: "ai-history-timeline") { [weak self] changes, _ in
+            guard let self = self, self.selectedDayISO == requestedDay,
+                  self.selectedProject == project, self.selectedHour == bucket else { return }
+            self.renderDiffs(changes ?? [], path: bucket, showFile: true)
         }
     }
 
     private func selectFile(_ path: String) {
         selectedFile = path
         restoreBar.isHidden = false
+        if atField.stringValue.isEmpty, let day = selectedDayISO {
+            atField.stringValue = day + "T23:59:59"
+        }
         diffHeader.stringValue = "Changes · \((path as NSString).lastPathComponent)"
-        Backend.decode(["ai-history", "file", path, "--json"], [AIHChange].self) { [weak self] changes, _ in
-            self?.renderDiffs(changes ?? [], path: path, showFile: false)
+        let requestedDay = selectedDayISO
+        Backend.decode(dated(["ai-history", "file", path, "--json"]), [AIHChange].self,
+                       key: "ai-history-file") { [weak self] changes, _ in
+            guard let self = self, self.selectedDayISO == requestedDay,
+                  self.selectedFile == path else { return }
+            self.renderDiffs(changes ?? [], path: path, showFile: false)
         }
     }
 

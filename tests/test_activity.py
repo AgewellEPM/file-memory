@@ -124,6 +124,52 @@ class TestActivityTracker(BaseDirTestCase):
         self.assertEqual(rollup["coverage_percent"], 20.0)
         self.assertEqual(rollup["collector_status"], "healthy")
 
+    def test_heartbeat_updates_legacy_machine_keyed_catalog(self) -> None:
+        conn = ensure_db()
+        conn.executescript(
+            """
+            DROP TABLE activity_heartbeats;
+            CREATE TABLE activity_heartbeats (
+                machine_id TEXT NOT NULL,
+                machine_name TEXT,
+                platform TEXT NOT NULL DEFAULT 'unknown',
+                source TEXT NOT NULL,
+                instance_id TEXT,
+                collector_version TEXT,
+                started_at TEXT NOT NULL,
+                observed_at TEXT NOT NULL,
+                monotonic_seconds REAL,
+                status TEXT NOT NULL,
+                permissions TEXT,
+                details TEXT,
+                dropped_events INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(machine_id, source)
+            );
+            INSERT INTO activity_heartbeats(
+                machine_id,machine_name,platform,source,instance_id,
+                collector_version,started_at,observed_at,status
+            ) VALUES(
+                'legacy-mac','Mac','macos','list-native','old','0',
+                '2026-08-10T08:00:00','2026-08-10T08:00:05','running'
+            );
+            """
+        )
+        activity.record_heartbeat(
+            conn, source="list-native", instance_id="native-new",
+            started_at="2026-08-10T09:00:00",
+            observed_at="2026-08-10T09:00:05",
+            permissions={"accessibility": True},
+        )
+        row = conn.execute(
+            "SELECT * FROM activity_heartbeats WHERE source='list-native'"
+        ).fetchone()
+        self.assertEqual(row["machine_id"], "legacy-mac")
+        self.assertEqual(row["instance_id"], "native-new")
+        self.assertEqual(row["observed_at"], "2026-08-10T09:00:05.000")
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM activity_heartbeats").fetchone()[0], 1
+        )
+
     def test_evidence_interval_is_split_at_midnight(self) -> None:
         conn = ensure_db()
         t0 = _dt(2026, 8, 10, 23, 59, 55)

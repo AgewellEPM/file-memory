@@ -182,6 +182,66 @@ def _project_name(project: str) -> str:
     return Path(project).name if project else ""
 
 
+def _git_project_for_file(file_path: str) -> Optional[str]:
+    """Nearest Git/worktree root for a file, excluding root and the user home."""
+    if not file_path:
+        return None
+    candidate = Path(file_path).expanduser()
+    # Some adapters report a logical artifact label in ``file_path`` (for
+    # example a Perslis build receipt whose target is "Diablo II").  Resolving
+    # that label against LIST's own cwd would falsely attribute the event to
+    # the file_memory repository.  Only filesystem-absolute evidence is safe
+    # to re-root without an explicit project base.
+    if not candidate.is_absolute():
+        return None
+    current = candidate if candidate.is_dir() else candidate.parent
+    try:
+        home = Path.home().resolve()
+    except OSError:
+        home = Path.home()
+    for parent in (current, *current.parents):
+        if not (parent / ".git").exists():
+            continue
+        try:
+            resolved = parent.resolve()
+        except OSError:
+            resolved = parent
+        if resolved not in {Path("/"), home}:
+            return str(resolved)
+    return None
+
+
+def _normalized_edit_project(edit: dict) -> tuple[Optional[str], str]:
+    rooted = _git_project_for_file(str(edit.get("file_path") or ""))
+    if rooted:
+        return rooted, Path(rooted).name
+    project = str(edit.get("project") or "")
+    try:
+        broad = Path(project).expanduser().resolve() in {Path("/"), Path.home().resolve()}
+    except OSError:
+        broad = project in {"/", str(Path.home())}
+    if broad:
+        return None, "Unscoped AI edits"
+    return (project or None), str(edit.get("project_name") or _project_name(project))
+
+
+def reproject_ai_history(conn: sqlite3.Connection) -> int:
+    """Move broad transcript-cwd rows under the actual Git root of each file."""
+    changed = 0
+    rows = conn.execute(
+        "SELECT DISTINCT file_path, project, project_name FROM ai_edits"
+    ).fetchall()
+    for row in rows:
+        normalized, name = _normalized_edit_project(dict(row))
+        if normalized == row["project"] and name == (row["project_name"] or ""):
+            continue
+        changed += conn.execute(
+            "UPDATE ai_edits SET project=?, project_name=? WHERE file_path=?",
+            (normalized, name, row["file_path"]),
+        ).rowcount
+    return changed
+
+
 # ---------------------------------------------------------------------------
 # Adapter: Claude Code  (COMPLETE)
 # ---------------------------------------------------------------------------
@@ -526,6 +586,9 @@ def _ingest_edit(conn: sqlite3.Connection, edit: dict) -> int:
     0 if it was a dedup no-op or the edit lacked the required keys."""
     if not (edit.get("occurred_at") and edit.get("file_path")):
         return 0
+    project, project_name = _normalized_edit_project(edit)
+    edit["project"] = project
+    edit["project_name"] = project_name
     src = edit["source"]
     uid = _uid(src, edit.get("session_id"), edit.get("file_path"),
                edit.get("occurred_at"), edit.get("seq"),
@@ -597,6 +660,7 @@ def scan_ai_history(conn: sqlite3.Connection, *, sources: Optional[set] = None,
         for edit in adapter():
             inserted[edit["source"]] += _ingest_edit(conn, edit)
 
+    reproject_ai_history(conn)
     conn.commit()
     inserted["scanned_files"] = claude_stats.get("scanned", 0)
     inserted["skipped_files"] = claude_stats.get("skipped", 0)
@@ -607,11 +671,17 @@ def scan_ai_history(conn: sqlite3.Connection, *, sources: Optional[set] = None,
 # Query API (feeds the CLI/JSON the Swift view consumes)
 # ---------------------------------------------------------------------------
 
-def history_projects(conn: sqlite3.Connection, limit: int = 100) -> list:
+def history_projects(
+    conn: sqlite3.Connection, limit: int = 100,
+    day: Optional[str] = None,
+) -> list:
     """Projects an AI has touched, most-recently-active first."""
     ensure_ai_history_schema(conn)
+    where = "WHERE substr(occurred_at,1,10) = ?" if day else ""
+    params: list = [day] if day else []
+    params.append(max(1, int(limit)))
     rows = conn.execute(
-        """
+        f"""
         SELECT COALESCE(NULLIF(project,''), project_name) AS project,
                project_name,
                COUNT(*) AS edits,
@@ -621,20 +691,30 @@ def history_projects(conn: sqlite3.Connection, limit: int = 100) -> list:
                MAX(occurred_at) AS last_edit,
                MIN(occurred_at) AS first_edit
         FROM ai_edits
+        {where}
         GROUP BY COALESCE(NULLIF(project,''), project_name)
         ORDER BY last_edit DESC
         LIMIT ?
         """,
-        (max(1, int(limit)),),
+        tuple(params),
     ).fetchall()
     return [dict(r) for r in rows]
 
 
-def history_files(conn: sqlite3.Connection, project: str, limit: int = 500) -> list:
+def history_files(
+    conn: sqlite3.Connection, project: str, limit: int = 500,
+    day: Optional[str] = None,
+) -> list:
     """Files edited within a project, most-recently-changed first."""
     ensure_ai_history_schema(conn)
+    where = "COALESCE(NULLIF(project,''), project_name) = ?"
+    params: list = [project]
+    if day:
+        where += " AND substr(occurred_at,1,10) = ?"
+        params.append(day)
+    params.append(max(1, int(limit)))
     rows = conn.execute(
-        """
+        f"""
         SELECT file_path,
                COUNT(*) AS changes,
                SUM(added) AS added,
@@ -642,35 +722,45 @@ def history_files(conn: sqlite3.Connection, project: str, limit: int = 500) -> l
                GROUP_CONCAT(DISTINCT source) AS sources,
                MAX(occurred_at) AS last_edit
         FROM ai_edits
-        WHERE COALESCE(NULLIF(project,''), project_name) = ?
+        WHERE {where}
         GROUP BY file_path
         ORDER BY last_edit DESC
         LIMIT ?
         """,
-        (project, max(1, int(limit))),
+        tuple(params),
     ).fetchall()
     return [dict(r) for r in rows]
 
 
-def file_timeline(conn: sqlite3.Connection, file_path: str, limit: int = 500) -> list:
+def file_timeline(
+    conn: sqlite3.Connection, file_path: str, limit: int = 500,
+    day: Optional[str] = None,
+) -> list:
     """Every change to one file, oldest-first — the GitHub-style change log."""
     ensure_ai_history_schema(conn)
+    where = "file_path = ?"
+    params: list = [file_path]
+    if day:
+        where += " AND substr(occurred_at,1,10) = ?"
+        params.append(day)
+    params.append(max(1, int(limit)))
     rows = conn.execute(
-        """
+        f"""
         SELECT source, coverage, session_id, agent, tool, change_kind,
                occurred_at, added, removed, summary, diff_text
         FROM ai_edits
-        WHERE file_path = ?
+        WHERE {where}
         ORDER BY occurred_at ASC, seq ASC
         LIMIT ?
         """,
-        (file_path, max(1, int(limit))),
+        tuple(params),
     ).fetchall()
     return [dict(r) for r in rows]
 
 
 def project_timeline(conn: sqlite3.Connection, project: str, limit: int = 1000,
-                     hour: Optional[str] = None) -> list:
+                     hour: Optional[str] = None,
+                     day: Optional[str] = None) -> list:
     """Chronological edit stream for a project — the Time-Machine scrub feed.
 
     `hour` (a 13-char "YYYY-MM-DDTHH" prefix) drills into one hour of the day so
@@ -678,6 +768,9 @@ def project_timeline(conn: sqlite3.Connection, project: str, limit: int = 1000,
     ensure_ai_history_schema(conn)
     where = "COALESCE(NULLIF(project,''), project_name) = ?"
     params: list = [project]
+    if day:
+        where += " AND substr(occurred_at,1,10) = ?"
+        params.append(day)
     if hour:
         where += " AND substr(occurred_at,1,13) = ?"
         params.append(hour[:13])
@@ -697,7 +790,8 @@ def project_timeline(conn: sqlite3.Connection, project: str, limit: int = 1000,
 
 
 def history_buckets(conn: sqlite3.Connection, project: Optional[str] = None,
-                    granularity: str = "hour", limit: int = 500) -> list:
+                    granularity: str = "hour", limit: int = 500,
+                    day: Optional[str] = None) -> list:
     """Activity binned by time-of-day — the drill-down index.
 
     granularity: "hour" (YYYY-MM-DDTHH) or "day" (YYYY-MM-DD). Each bucket
@@ -705,11 +799,15 @@ def history_buckets(conn: sqlite3.Connection, project: Optional[str] = None,
     the AI was busiest, then click in for the second-by-second timeline."""
     ensure_ai_history_schema(conn)
     width = 13 if granularity == "hour" else 10
-    where = ""
+    clauses: list = []
     params: list = [width]
     if project:
-        where = "WHERE COALESCE(NULLIF(project,''), project_name) = ?"
+        clauses.append("COALESCE(NULLIF(project,''), project_name) = ?")
         params.append(project)
+    if day:
+        clauses.append("substr(occurred_at,1,10) = ?")
+        params.append(day)
+    where = "WHERE " + " AND ".join(clauses) if clauses else ""
     params.append(max(1, int(limit)))
     rows = conn.execute(
         f"""
@@ -1007,19 +1105,30 @@ def cmd_ai_history(args) -> None:
             print(f"Ingested {total} AI edits: "
                   + ", ".join(f"{k}={v}" for k, v in inserted_by_source.items()))
     elif action == "projects":
-        emit(history_projects(conn, limit=(getattr(args, "limit", 0) or 100)))
+        emit(history_projects(
+            conn, limit=(getattr(args, "limit", 0) or 100),
+            day=(getattr(args, "date", "") or None),
+        ))
     elif action == "files":
-        emit(history_files(conn, args.target, limit=(getattr(args, "limit", 0) or 500)))
+        emit(history_files(
+            conn, args.target, limit=(getattr(args, "limit", 0) or 500),
+            day=(getattr(args, "date", "") or None),
+        ))
     elif action == "file":
-        emit(file_timeline(conn, args.target, limit=(getattr(args, "limit", 0) or 500)))
+        emit(file_timeline(
+            conn, args.target, limit=(getattr(args, "limit", 0) or 500),
+            day=(getattr(args, "date", "") or None),
+        ))
     elif action == "timeline":
         emit(project_timeline(conn, args.target,
                               limit=(getattr(args, "limit", 0) or 1000),
-                              hour=(getattr(args, "hour", "") or None)))
+                              hour=(getattr(args, "hour", "") or None),
+                              day=(getattr(args, "date", "") or None)))
     elif action == "buckets":
         emit(history_buckets(conn, project=(args.target or None),
                              granularity=(getattr(args, "granularity", "hour") or "hour"),
-                             limit=(getattr(args, "limit", 0) or 500)))
+                             limit=(getattr(args, "limit", 0) or 500),
+                             day=(getattr(args, "date", "") or None)))
     elif action == "restore":
         result = reconstruct_file(args.target, at=(getattr(args, "at", "") or None))
         do_write = getattr(args, "write", False)

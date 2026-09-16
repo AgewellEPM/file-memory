@@ -119,31 +119,114 @@ def cmd_activity(args: argparse.Namespace) -> None:
 
 
 def cmd_days(args: argparse.Namespace) -> None:
-    """Per-day capture counts for the Logs calendar + day-card list."""
+    """Per-day evidence counts for the shared calendar + day-card list."""
     import json as _json
     from datetime import date as _date, timedelta as _td
 
     conn = ensure_db()
+    # The native collector writes an append-only spool. Calendar refresh is a
+    # user-visible synchronization boundary, so ingest it before computing
+    # badges instead of waiting for a separate status/day-summary command.
+    ingest_spool(conn)
     rows = conn.execute(
         """
-        SELECT date(saved_at) AS day, COUNT(*) AS count
+        SELECT date(saved_at) AS day, COUNT(DISTINCT file_path) AS count
         FROM entries
         WHERE saved_at >= date('now', '-60 days')
         GROUP BY date(saved_at)
         """
     ).fetchall()
-    counts = {r["day"]: r["count"] for r in rows}
+    counts = {r["day"]: int(r["count"] or 0) for r in rows if r["day"]}
+
+    def table_exists(name: str) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+        ).fetchone() is not None
+
+    def add_counts(query: str) -> None:
+        for row in conn.execute(query).fetchall():
+            if row["day"]:
+                counts[row["day"]] = counts.get(row["day"], 0) + int(row["count"] or 0)
+
+    if table_exists("activity_events"):
+        add_counts(
+            """
+            SELECT substr(occurred_at,1,10) AS day,
+                   COUNT(DISTINCT CASE
+                       WHEN event_type = 'file_changed'
+                           THEN 'project-files:' || COALESCE(
+                               NULLIF(project_path,''), NULLIF(source,''),
+                               NULLIF(app,''), 'unscoped'
+                           )
+                       WHEN doc_path IS NOT NULL AND doc_path != ''
+                           THEN 'file:' || doc_path
+                       WHEN project_path IS NOT NULL AND project_path != ''
+                           THEN 'project:' || project_path
+                       WHEN event_type LIKE 'vm_%'
+                           THEN 'vm:' || COALESCE(NULLIF(window_title,''), payload, event_uuid)
+                       ELSE event_type || ':' || COALESCE(NULLIF(app,''), source)
+                   END) AS count
+            FROM activity_events
+            WHERE occurred_at IS NOT NULL AND occurred_at != ''
+              AND event_type IN ('file_changed','command_start','command_end',
+                                 'screen_capture','vm_opened','vm_viewed',
+                                 'vm_controlled','vm_stopped')
+            GROUP BY substr(occurred_at,1,10)
+            """
+        )
+    if table_exists("notes"):
+        add_counts(
+            """
+            SELECT day, COUNT(*) AS count FROM (
+                SELECT id, substr(created_at,1,10) AS day FROM notes
+                UNION
+                SELECT id, substr(updated_at,1,10) AS day FROM notes
+            ) WHERE day IS NOT NULL AND day != '' GROUP BY day
+            """
+        )
+    if table_exists("ai_edits"):
+        add_counts(
+            """
+            SELECT substr(occurred_at,1,10) AS day,
+                   COUNT(DISTINCT COALESCE(
+                       NULLIF(project,''), NULLIF(project_name,''), file_path
+                   )) AS count
+            FROM ai_edits
+            WHERE occurred_at IS NOT NULL AND occurred_at != ''
+            GROUP BY substr(occurred_at,1,10)
+            """
+        )
+    if table_exists("recovery_checkpoints"):
+        add_counts(
+            """
+            SELECT substr(completed_at,1,10) AS day,
+                   COUNT(DISTINCT project_id) AS count
+            FROM recovery_checkpoints GROUP BY substr(completed_at,1,10)
+            """
+        )
+    if table_exists("project_task_events"):
+        add_counts(
+            """
+            SELECT substr(occurred_at,1,10) AS day,
+                   COUNT(DISTINCT task_id) AS count
+            FROM project_task_events GROUP BY substr(occurred_at,1,10)
+            """
+        )
     journal_dir = _resolve_base_dir() / "journal"
     have_journal = set()
     if journal_dir.is_dir():
         have_journal = {p.stem for p in journal_dir.glob("*.md")}
+    conversation_dir = _resolve_base_dir() / "conversations"
+    have_conversation = set()
+    if conversation_dir.is_dir():
+        have_conversation = {p.stem for p in conversation_dir.glob("*.md")}
 
     today = _date.today()
     days = []
-    for offset in range(0, 45):
+    for offset in range(0, 90):
         d = today - _td(days=offset)
         iso = d.isoformat()
-        count = counts.get(iso, 0)
+        count = counts.get(iso, 0) + (1 if iso in have_conversation else 0)
         if count == 0 and iso not in have_journal and offset > 0:
             continue  # only surface days that actually have activity
         days.append({

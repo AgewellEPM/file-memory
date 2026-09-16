@@ -7,6 +7,8 @@ APP="List.app"
 LEGACY_APP="FileMemoryBar.app"
 rm -rf "$APP" "$LEGACY_APP"
 mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/Resources"
+cp assets/applications/retro-memory.png "$APP/Contents/Resources/retro-memory.png"
 mkdir -p "$APP/Contents/Library/LaunchAgents"
 mkdir -p "$APP/Contents/Library/LoginItems/ListActivityCollector.app/Contents/MacOS"
 
@@ -20,13 +22,21 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleDisplayName</key><string>List</string>
     <key>CFBundleExecutable</key><string>List</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.6.0</string>
+    <key>CFBundleShortVersionString</key><string>0.6.1</string>
     <key>LSMinimumSystemVersion</key><string>12.0</string>
     <key>LSUIElement</key><true/>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key><true/>
     </dict>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>List indexes files you choose to remember and connects them to your local work history.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>List indexes files you choose to remember and connects them to your local work history.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>List indexes files you choose to remember and connects them to your local work history.</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>List reads finalized TinkyStream archives and stores their private transcripts on your PRO-G40 drive.</string>
 </dict>
 </plist>
 PLIST
@@ -41,7 +51,7 @@ cat > "$APP/Contents/Library/LoginItems/ListActivityCollector.app/Contents/Info.
     <key>CFBundleDisplayName</key><string>List Activity Collector</string>
     <key>CFBundleExecutable</key><string>ListActivityCollector</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFBundleShortVersionString</key><string>1.1</string>
     <key>LSMinimumSystemVersion</key><string>12.0</string>
     <key>LSUIElement</key><true/>
 </dict>
@@ -63,7 +73,7 @@ cat > "$APP/Contents/Library/LaunchAgents/com.list.activity-collector.plist" <<'
 PLIST
 
 swiftc -O -o "$APP/Contents/Library/LoginItems/ListActivityCollector.app/Contents/MacOS/ListActivityCollector" ListActivityCollector.swift
-swiftc -O -o "$APP/Contents/MacOS/List" ListCoreClient.swift NotesView.swift AIHistoryView.swift FileMemoryBar.swift
+swiftc -O -o "$APP/Contents/MacOS/List" BackendProcessOutput.swift DayDigestStore.swift ListCoreClient.swift NotesView.swift ApplicationsView.swift ApplicationEvidenceView.swift ApplicationControlView.swift AIHistoryView.swift VideoArchiveView.swift HoursView.swift ProjectWorkspaceView.swift DesktopCleanupButton.swift AutopilotButton.swift FileMemoryBar.swift
 PERSLIS_VIEWER="${PERSLIS_VIEWER_BINARY:-$HOME/perslis-vanilla-wt/.build/release/perslis-bridge-viewer}"
 if [[ -x "$PERSLIS_VIEWER" ]]; then
     cp "$PERSLIS_VIEWER" "$APP/Contents/MacOS/PerslisBridgeViewer"

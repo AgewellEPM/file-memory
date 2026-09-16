@@ -260,6 +260,46 @@ def ensure_db() -> sqlite3.Connection:
     return conn
 
 
+def open_readonly_db() -> sqlite3.Connection:
+    """Open the existing catalog without taking a schema/write transaction.
+
+    Read-only UI commands can run in parallel with the collector and with one
+    another.  ``ensure_db`` remains the right entry point for writers and for
+    first-run initialization, but it necessarily performs schema migrations.
+    """
+    metadata_db = _resolve_base_dir() / "catalog.sqlite"
+    needs_initialization = not metadata_db.exists()
+    if not needs_initialization:
+        probe = sqlite3.connect(f"{metadata_db.as_uri()}?mode=ro", uri=True)
+        try:
+            required = {
+                "entries": {"file_path", "saved_at"},
+                "memory_nodes": {
+                    "id", "entry_id", "node_type", "label", "file_path",
+                    "temperature", "updated_at", "status",
+                },
+                "memory_relations": {"from_node", "to_node", "status"},
+                "activity_events": {"doc_path", "occurred_at"},
+            }
+            for table, columns in required.items():
+                present = {
+                    row[1] for row in probe.execute(f"PRAGMA table_info({table})")
+                }
+                if not columns.issubset(present):
+                    needs_initialization = True
+                    break
+        finally:
+            probe.close()
+    if needs_initialization:
+        initializer = ensure_db()
+        initializer.close()
+    conn = sqlite3.connect(f"{metadata_db.as_uri()}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
+    conn.execute("PRAGMA busy_timeout=5000")
+    return conn
+
+
 def ensure_graph_schema(conn: sqlite3.Connection) -> None:
     _ensure_node_columns(conn)
     _ensure_relation_columns(conn)
