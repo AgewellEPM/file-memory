@@ -21,6 +21,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleExecutable</key><string>List</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.6.0</string>
+    <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>12.0</string>
     <key>LSUIElement</key><true/>
     <key>NSAppTransportSecurity</key>
@@ -42,6 +43,7 @@ cat > "$APP/Contents/Library/LoginItems/ListActivityCollector.app/Contents/Info.
     <key>CFBundleExecutable</key><string>ListActivityCollector</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>12.0</string>
     <key>LSUIElement</key><true/>
 </dict>
@@ -62,8 +64,10 @@ cat > "$APP/Contents/Library/LaunchAgents/com.list.activity-collector.plist" <<'
 </plist>
 PLIST
 
-swiftc -O -o "$APP/Contents/Library/LoginItems/ListActivityCollector.app/Contents/MacOS/ListActivityCollector" ListActivityCollector.swift
-swiftc -O -o "$APP/Contents/MacOS/List" ListCoreClient.swift FileMemoryBar.swift
+ARCH="$(uname -m)"
+TARGET="$ARCH-apple-macos12.0"
+swiftc -O -parse-as-library -target "$TARGET" -o "$APP/Contents/Library/LoginItems/ListActivityCollector.app/Contents/MacOS/ListActivityCollector" ListActivityCollector.swift
+swiftc -O -target "$TARGET" -o "$APP/Contents/MacOS/List" AppStoreSupport.swift ListCoreClient.swift FileMemoryBar.swift
 PERSLIS_VIEWER="${PERSLIS_VIEWER_BINARY:-$HOME/perslis-vanilla-wt/.build/release/perslis-bridge-viewer}"
 if [[ -x "$PERSLIS_VIEWER" ]]; then
     cp "$PERSLIS_VIEWER" "$APP/Contents/MacOS/PerslisBridgeViewer"

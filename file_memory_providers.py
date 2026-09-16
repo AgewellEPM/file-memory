@@ -112,6 +112,8 @@ ANTHROPIC_DEFAULT_MODEL = os.environ.get("FILE_MEMORY_ANTHROPIC_MODEL", "claude-
 # Availability
 
 def _has_cli(name: str) -> bool:
+    if os.environ.get("LIST_APP_STORE") == "1":
+        return False
     return shutil.which(name) is not None
 
 
@@ -156,6 +158,10 @@ def provider_status() -> list[dict]:
             "note": "keyless via your Claude subscription",
         },
     ]
+    if os.environ.get("LIST_APP_STORE") == "1":
+        # The Store edition is local-only. It neither discovers subscription
+        # CLIs nor inherits cloud API keys from a developer shell.
+        return rows[:1]
     for name, spec in OPENAI_COMPAT.items():
         ready = _compat_ready(name)
         if name == "openai":
@@ -216,6 +222,10 @@ def resolve_chain(explicit: Optional[str] = None, *, needs_vision: bool = False)
     local first among fallbacks (privacy default). Vision-incapable
     providers are dropped when an image is in play."""
     global _warned_skipped_default
+    if os.environ.get("LIST_APP_STORE") == "1":
+        if explicit not in (None, "auto", "local"):
+            return []
+        return ["local"] if "local" in _ready_names() else []
     if explicit and explicit != "auto":
         return [explicit]
     ready = _ready_names()

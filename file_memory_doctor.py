@@ -226,11 +226,15 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     _check_runtime(report)
     _check_storage(report)
     _check_ai(report)
-    _check_folder_access(report)
-    _check_spotlight(report)
-    _check_agent(report)
-    _check_tracker(report)
-    _check_bar(report)
+    if os.environ.get("LIST_APP_STORE") == "1":
+        report.ok("App Store sandbox active", "folder access is managed by List")
+        report.ok("background activity policy", "managed by the in-app consent control")
+    else:
+        _check_folder_access(report)
+        _check_spotlight(report)
+        _check_agent(report)
+        _check_tracker(report)
+        _check_bar(report)
 
     print()
     if report.failures:

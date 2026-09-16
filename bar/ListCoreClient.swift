@@ -55,7 +55,30 @@ struct ListCoreDayTimelineEvent: Decodable, Sendable {
     let app: String?
     let location: String?
     let project: String?
+    let machineId: String?
+    let machineName: String?
+    let platform: String?
     let inferred: Bool
+}
+
+struct ListCoreDayMachineSummary: Decodable, Sendable {
+    let machineId: String
+    let machineName: String
+    let platform: String
+    let eventsExamined: Int
+    let observedSeconds: Int
+    let engagedSeconds: Int
+    let focusedSeconds: Int
+    let runtimeSeconds: Int
+    let sessionSeconds: Int
+    let unknownSeconds: Int
+    let coveragePercent: Double
+    let trackingSince: String?
+    let lastObservedAt: String?
+    let collectorStatus: String
+    let collectorMessage: String
+    let apps: [ListCoreDayRankedMetric]
+    let projects: [ListCoreDayRankedMetric]
 }
 
 struct ListCoreDayReceipt: Decodable, Sendable {
@@ -94,6 +117,7 @@ struct ListCoreDaySummary: Decodable, Sendable {
     let projects: [ListCoreDayRankedMetric]
     let entries: [ListCoreDayEntry]
     let activityTimeline: [ListCoreDayTimelineEvent]
+    let machines: [ListCoreDayMachineSummary]
     let receipt: ListCoreDayReceipt
 }
 

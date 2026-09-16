@@ -9,7 +9,10 @@ import Darwin
 import Foundation
 import ServiceManagement
 
-weak var gAppDelegate: AppDelegate?
+// NSApplication's delegate reference is not an ownership boundary. Keep the
+// delegate alive for the process lifetime so its async first-window open and
+// status-item actions cannot disappear immediately after launch.
+var gAppDelegate: AppDelegate?
 
 // MARK: - Palette — refined dark (List-style: deep navy, flat bordered
 // cards, subtle blue accent, NO glow). The glow was the "neon knockoff"
@@ -254,6 +257,7 @@ struct FMDayDigest: Decodable {
     let activity_event_count: Int?
     let projects_changed: Int?
     let activity_timeline: [FMActivityTimelineEvent]?
+    let machines: [FMDayMachineSummary]?
     let work_session_seconds: Int?
     let work_session_time: String?
     let work_session_started_at: String?
@@ -272,7 +276,28 @@ struct FMActivityTimelineEvent: Decodable {
     let app: String?
     let path: String?
     let project: String?
+    let machine_id: String?
+    let machine_name: String?
+    let platform: String?
     let inferred: Bool
+}
+
+struct FMDayMachineSummary: Decodable {
+    let machine_id: String
+    let machine_name: String
+    let platform: String
+    let event_count: Int?
+    let observed_seconds: Int
+    let engaged_seconds: Int
+    let focused_seconds: Int
+    let runtime_seconds: Int
+    let session_seconds: Int
+    let unknown_seconds: Int
+    let coverage_percent: Double
+    let tracking_since: String?
+    let last_observed_at: String?
+    let collector_status: String
+    let collector_message: String
 }
 
 struct FMViewRelation: Decodable {
@@ -310,7 +335,19 @@ struct FMPlan: Decodable {
 }
 
 struct FMTopic: Decodable { let label: String; let temperature: Double? }
-struct FMProject: Decodable { let name: String; let count: Int }
+struct FMProject: Decodable { let name: String; let count: Int; let path: String? }
+
+private struct ProjectTimeRecord: Codable {
+    var seconds: TimeInterval
+    var hourlyRate: Double
+    var runningSince: Date?
+}
+
+private struct RAMProcess {
+    let pid: Int32
+    let residentBytes: UInt64
+    let name: String
+}
 
 struct FMStats: Decodable {
     let tags: [FMProject]?
@@ -480,9 +517,7 @@ enum Backend {
     private static var keyedProcesses: [String: Process] = [:]
 
     static var projectDir: URL {
-        URL(fileURLWithPath: Bundle.main.bundlePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
+        ListDistribution.developerProjectDirectory
     }
 
     static func cancel(_ key: String) {
@@ -496,9 +531,16 @@ enum Backend {
                         completion: @escaping (Data?, String?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-            process.arguments = [projectDir.appendingPathComponent("file_memory.py").path] + args
-            process.currentDirectoryURL = projectDir
+            if let bundled = ListDistribution.backendExecutable {
+                process.executableURL = bundled
+                process.arguments = args
+                process.currentDirectoryURL = ListDistribution.baseDirectory
+            } else {
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+                process.arguments = [ListDistribution.backendScript.path] + args
+                process.currentDirectoryURL = projectDir
+            }
+            ListDistribution.configure(process)
             let out = Pipe(), err = Pipe()
             process.standardOutput = out
             process.standardError = err
@@ -798,6 +840,9 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
     private var listCoreHealth: ListCoreHealth?
     private var lastDayRefresh = Date.distantPast
     private var storageExpanded = false
+    private var ramExpanded = false
+    private var projectTimes: [String: ProjectTimeRecord] = [:]
+    private var activeProjectPaths: [String: String] = [:]
     private var daysReloadGeneration = 0
 
     // Home
@@ -908,6 +953,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
     // MARK: layout
 
     override func loadView() {
+        loadProjectTimes()
         searchField.placeholderString = "Search files, images, projects, and memory…"
         searchField.delegate = self
         searchField.target = self
@@ -1154,7 +1200,9 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
 
         // Overview (Home)
         fullWidth(navItem("Overview", symbol: "house", target: .home))
-        fullWidth(navItem("Network", symbol: "network", target: .network))
+        if !ListDistribution.isAppStore {
+            fullWidth(navItem("Network", symbol: "network", target: .network))
+        }
         sidebarStack.setCustomSpacing(14, after: sidebarStack.arrangedSubviews.last!)
 
         // MEMORY section — List order.
@@ -1164,12 +1212,18 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
         fullWidth(navItem("Files", symbol: "doc.text", target: .files))
         fullWidth(navItem("Topics", symbol: "globe", target: .graph))
         fullWidth(navItem("People", symbol: "person.2", target: .people))
-        fullWidth(navItem("Virtual Machines", symbol: "desktopcomputer", target: .virtualMachines))
+        if !ListDistribution.isAppStore {
+            fullWidth(navItem("Virtual Machines", symbol: "desktopcomputer", target: .virtualMachines))
+        }
 
         // ACTIVE PROJECTS — REAL git repos with recent commits (what you're
         // actually building), not the capture tool's internal buckets.
         let dotColors: [NSColor] = [Neon.orange, Neon.green, Neon.cyan, Neon.purple, Neon.red]
         let projects = stats?.active_projects ?? []
+        activeProjectPaths = Dictionary(uniqueKeysWithValues: projects.compactMap {
+            guard let path = $0.path else { return nil }
+            return ($0.name, path)
+        })
         if !projects.isEmpty {
             sidebarStack.setCustomSpacing(10, after: sidebarStack.arrangedSubviews.last!)
             sidebarStack.addArrangedSubview(sidebarHeader("ACTIVE PROJECTS"))
@@ -1211,23 +1265,142 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
         label.font = .systemFont(ofSize: 13, weight: .medium)
         label.textColor = Neon.text
         label.lineBreakMode = .byTruncatingTail
-        let count = NSTextField(labelWithString: "\(count)")
-        count.font = .systemFont(ofSize: 11)
-        count.textColor = Neon.dim
-        let row = NSStackView(views: [dot, label, NSView(), count])
+        let record = projectTimes[name]
+        let elapsed = elapsedSeconds(record)
+        let detail = record?.runningSince == nil
+            ? (elapsed > 0 ? compactDuration(Int(elapsed)) : "\(count)")
+            : "● \(compactDuration(Int(elapsed)))"
+        let time = NSTextField(labelWithString: detail)
+        time.font = .systemFont(ofSize: 11, weight: record?.runningSince == nil ? .regular : .semibold)
+        time.textColor = record?.runningSince == nil ? Neon.dim : Neon.green
+        time.toolTip = elapsed > 0 ? billingSummary(name) : "\(count) recent commits"
+        let row = NSStackView(views: [dot, label, NSView(), time])
         row.orientation = .horizontal
         row.spacing = 9
         row.edgeInsets = NSEdgeInsets(top: 2, left: 4, bottom: 2, right: 2)
         let click = NSClickGestureRecognizer(target: self, action: #selector(projectClicked(_:)))
         row.addGestureRecognizer(click)
-        row.identifier = NSUserInterfaceItemIdentifier("query:\(name)")
+        row.identifier = NSUserInterfaceItemIdentifier("project:\(name)")
         return row
     }
 
     @objc private func projectClicked(_ g: NSClickGestureRecognizer) {
         guard let id = g.view?.identifier?.rawValue else { return }
-        searchField.stringValue = String(id.dropFirst("query:".count))
-        showMode(.files); runSearch()
+        showProjectTimer(String(id.dropFirst("project:".count)))
+    }
+
+    private func elapsedSeconds(_ record: ProjectTimeRecord?) -> TimeInterval {
+        guard let record = record else { return 0 }
+        return record.seconds + (record.runningSince.map { max(0, Date().timeIntervalSince($0)) } ?? 0)
+    }
+
+    private func billingSummary(_ name: String) -> String {
+        guard let record = projectTimes[name] else { return "Not tracked yet" }
+        let seconds = elapsedSeconds(record)
+        return "\(compactDuration(Int(seconds))) · \(String(format: "$%.2f", seconds / 3600 * record.hourlyRate)) billable at \(String(format: "$%.2f/hr", record.hourlyRate))"
+    }
+
+    private func loadProjectTimes() {
+        guard let data = UserDefaults.standard.data(forKey: "projectTimeRecords.v1"),
+              let records = try? JSONDecoder().decode([String: ProjectTimeRecord].self,
+                                                       from: data) else { return }
+        projectTimes = records
+    }
+
+    private func saveProjectTimes() {
+        guard let data = try? JSONEncoder().encode(projectTimes) else { return }
+        UserDefaults.standard.set(data, forKey: "projectTimeRecords.v1")
+    }
+
+    private func startTracking(_ name: String) {
+        // One active assignment at a time prevents accidentally billing two
+        // projects for the same terminal work interval.
+        for key in projectTimes.keys where key != name {
+            guard var other = projectTimes[key], let started = other.runningSince else { continue }
+            other.seconds += max(0, Date().timeIntervalSince(started))
+            other.runningSince = nil
+            projectTimes[key] = other
+        }
+        var record = projectTimes[name] ?? ProjectTimeRecord(seconds: 0,
+                                                             hourlyRate: 150,
+                                                             runningSince: nil)
+        if record.runningSince == nil { record.runningSince = Date() }
+        projectTimes[name] = record
+        saveProjectTimes()
+        replaceProjectSidebar()
+    }
+
+    private func stopTracking(_ name: String) {
+        guard var record = projectTimes[name], let started = record.runningSince else { return }
+        record.seconds += max(0, Date().timeIntervalSince(started))
+        record.runningSince = nil
+        projectTimes[name] = record
+        saveProjectTimes()
+        replaceProjectSidebar()
+    }
+
+    private func replaceProjectSidebar() {
+        rebuildSidebar(stats: latestStats)
+    }
+
+    private func openProjectTerminal(_ name: String) {
+        guard let path = activeProjectPaths[name], FileManager.default.fileExists(atPath: path) else {
+            setStatus("project folder is unavailable", busy: false)
+            return
+        }
+        startTracking(name)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        process.arguments = ["-a", "Terminal", path]
+        do {
+            try process.run()
+            setStatus("tracking \(name) · terminal opened")
+        } catch {
+            stopTracking(name)
+            setStatus("could not open Terminal: \(error.localizedDescription)", busy: false)
+        }
+    }
+
+    private func showProjectTimer(_ name: String) {
+        let running = projectTimes[name]?.runningSince != nil
+        let alert = NSAlert()
+        alert.messageText = name
+        alert.informativeText = "\(billingSummary(name))\n\(activeProjectPaths[name] ?? "Project folder unavailable")"
+        alert.addButton(withTitle: running ? "Stop tracking" : "Open Terminal & Track")
+        alert.addButton(withTitle: "Set hourly rate")
+        alert.addButton(withTitle: "View project files")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            running ? stopTracking(name) : openProjectTerminal(name)
+        case .alertSecondButtonReturn:
+            setProjectRate(name)
+        case .alertThirdButtonReturn:
+            searchField.stringValue = name
+            showMode(.files)
+            runSearch()
+        default: break
+        }
+    }
+
+    private func setProjectRate(_ name: String) {
+        let field = NSTextField(string: String(format: "%.2f", projectTimes[name]?.hourlyRate ?? 150))
+        field.placeholderString = "Hourly rate"
+        field.frame = NSRect(x: 0, y: 0, width: 220, height: 24)
+        let alert = NSAlert()
+        alert.messageText = "Hourly billing rate for \(name)"
+        alert.informativeText = "Enter the amount billed per tracked hour."
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Save rate")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn,
+              let rate = Double(field.stringValue), rate >= 0 else { return }
+        var record = projectTimes[name] ?? ProjectTimeRecord(seconds: 0,
+                                                             hourlyRate: rate,
+                                                             runningSince: nil)
+        record.hourlyRate = rate
+        projectTimes[name] = record
+        saveProjectTimes()
+        replaceProjectSidebar()
     }
 
     private func quickAction(_ title: String, symbol: String, shortcut: String,
@@ -1315,10 +1488,30 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
         let memoryLabel = system.memoryUsed > 0
             ? "\(byteText(system.memoryUsed)) / \(byteText(system.memoryTotal))"
             : byteText(system.memoryTotal)
-        stack.addArrangedSubview(statusRow("RAM", memoryLabel))
+        let ramToggle = NSButton(title: "RAM", target: self, action: #selector(toggleRAMDetails))
+        ramToggle.isBordered = false
+        ramToggle.font = .systemFont(ofSize: 11)
+        ramToggle.contentTintColor = Neon.dim
+        let ramValue = NSTextField(labelWithString: "\(memoryLabel)  \(ramExpanded ? "⌃" : "⌄")")
+        ramValue.font = .systemFont(ofSize: 11, weight: .semibold)
+        ramValue.textColor = Neon.text
+        let ramRow = NSStackView(views: [ramToggle, NSView(), ramValue])
+        ramRow.orientation = .horizontal
+        stack.addArrangedSubview(ramRow)
         let memoryFraction = system.memoryTotal > 0
             ? CGFloat(Double(system.memoryUsed) / Double(system.memoryTotal)) : 0
         stack.addArrangedSubview(progressBar(memoryFraction, color: Neon.purple))
+        if ramExpanded {
+            let processes = memoryProcesses().prefix(6)
+            if processes.isEmpty {
+                let unavailable = NSTextField(labelWithString: "Process details unavailable")
+                unavailable.font = .systemFont(ofSize: 9)
+                unavailable.textColor = Neon.dim
+                stack.addArrangedSubview(unavailable)
+            } else {
+                for process in processes { stack.addArrangedSubview(ramProcessRow(process)) }
+            }
+        }
 
         let storageHeader = NSTextField(labelWithString: "CONNECTED STORAGE")
         storageHeader.font = .boldSystemFont(ofSize: 9)
@@ -1395,7 +1588,67 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
         liveStatusCard = replacement
     }
 
+    @objc private func toggleRAMDetails() {
+        ramExpanded.toggle()
+        replaceLiveStatusCard()
+    }
+
+    private func memoryProcesses() -> [RAMProcess] {
+        let output = systemCommand("/bin/ps", ["-axo", "pid=,rss=,comm="])
+        return output.split(separator: "\n").compactMap { line in
+            let fields = line.split(maxSplits: 2, whereSeparator: { $0.isWhitespace })
+            guard fields.count == 3, let pid = Int32(fields[0]), let rss = UInt64(fields[1]) else {
+                return nil
+            }
+            return RAMProcess(pid: pid, residentBytes: rss * 1024, name: String(fields[2]))
+        }.sorted { $0.residentBytes > $1.residentBytes }
+    }
+
+    private func ramProcessRow(_ process: RAMProcess) -> NSView {
+        let name = URL(fileURLWithPath: process.name).lastPathComponent
+        let label = NSTextField(labelWithString: name)
+        label.font = .systemFont(ofSize: 9, weight: .medium)
+        label.textColor = Neon.text
+        label.lineBreakMode = .byTruncatingMiddle
+        label.toolTip = "PID \(process.pid) · \(process.name)"
+        let usage = NSTextField(labelWithString: byteText(process.residentBytes))
+        usage.font = .monospacedDigitSystemFont(ofSize: 9, weight: .regular)
+        usage.textColor = Neon.dim
+        let stop = NSButton(title: "Stop", target: self, action: #selector(stopRAMProcess(_:)))
+        stop.isBordered = false
+        stop.font = .systemFont(ofSize: 9, weight: .semibold)
+        stop.contentTintColor = Neon.red
+        stop.identifier = NSUserInterfaceItemIdentifier("pid:\(process.pid)")
+        stop.toolTip = "Ask PID \(process.pid) to quit"
+        let row = NSStackView(views: [label, NSView(), usage, stop])
+        row.orientation = .horizontal
+        row.spacing = 5
+        return row
+    }
+
+    @objc private func stopRAMProcess(_ sender: NSButton) {
+        guard let raw = sender.identifier?.rawValue,
+              let pid = Int32(raw.dropFirst("pid:".count)), pid > 1,
+              pid != ProcessInfo.processInfo.processIdentifier,
+              let process = memoryProcesses().first(where: { $0.pid == pid }) else { return }
+        let name = URL(fileURLWithPath: process.name).lastPathComponent
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Stop \(name)?"
+        alert.informativeText = "LIST will send a normal quit request (SIGTERM) to PID \(pid). Unsaved work in that app could be lost."
+        alert.addButton(withTitle: "Stop process")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        if Darwin.kill(pid, SIGTERM) == 0 {
+            setStatus("asked \(name) to stop")
+        } else {
+            setStatus("could not stop \(name): \(String(cString: strerror(errno)))", busy: false)
+        }
+        replaceLiveStatusCard()
+    }
+
     private func systemCommand(_ executable: String, _ arguments: [String]) -> String {
+        guard !ListDistribution.isAppStore else { return "" }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -1583,6 +1836,13 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
     }
 
     @objc private func quickCapture() {
+        if ListDistribution.isAppStore {
+            let alert = NSAlert()
+            alert.messageText = "Capture with macOS"
+            alert.informativeText = "Press Shift–Command–4, save into an authorized folder, then List will index it."
+            alert.runModal()
+            return
+        }
         // Interactive screen selection → lands in a watched folder, agent captures it.
         let dest = NSHomeDirectory() + "/Desktop"
         let task = Process()
@@ -2486,6 +2746,10 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
     @objc private func ctxDetails() { if let (p, _) = contextPath() { showDetail(p) } }
     @objc private func ctxQuickLook() {
         guard let (path, _) = contextPath() else { return }
+        if ListDistribution.isAppStore {
+            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+            return
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/qlmanage")
         process.arguments = ["-p", path]
@@ -4403,6 +4667,10 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
     // MARK: mode switching
 
     func showMode(_ newMode: Mode) {
+        if ListDistribution.isAppStore,
+           newMode == .network || newMode == .virtualMachines {
+            return
+        }
         mode = newMode
         pushState("mode:\(newMode.rawValue)")
         highlightSidebar()
@@ -4860,6 +5128,10 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
     }
     @objc private func detailQuickLook() {
         guard let path = detailPath else { return }
+        if ListDistribution.isAppStore {
+            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+            return
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/qlmanage")
         process.arguments = ["-p", path]
@@ -5249,7 +5521,12 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
 
         let time = event.occurred_at.count >= 16
             ? String(event.occurred_at.dropFirst(11).prefix(5)) : "—"
-        let when = NSTextField(labelWithString: time + (event.inferred ? " · inferred" : ""))
+        var context = [time]
+        if let machine = event.machine_name, !machine.isEmpty {
+            context.append(machine)
+        }
+        if event.inferred { context.append("inferred") }
+        let when = NSTextField(labelWithString: context.joined(separator: " · "))
         when.font = .systemFont(ofSize: 10)
         when.textColor = event.inferred ? Neon.orange : Neon.dim
         let label = NSTextField(labelWithString: event.label)
@@ -5276,6 +5553,58 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
             ))
         }
         return row
+    }
+
+    private func dayMachineCard(_ machine: FMDayMachineSummary, color: NSColor) -> NSView {
+        let symbol = machine.platform.lowercased() == "windows"
+            ? "desktopcomputer" : "laptopcomputer"
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: machine.machine_name)
+        icon.contentTintColor = color
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 28).isActive = true
+
+        let name = NSTextField(labelWithString: machine.machine_name)
+        name.font = .systemFont(ofSize: 13, weight: .semibold)
+        name.textColor = Neon.text
+        name.lineBreakMode = .byTruncatingTail
+        let platform = NSTextField(labelWithString: machine.platform.uppercased())
+        platform.font = .systemFont(ofSize: 9, weight: .medium)
+        platform.textColor = Neon.dim
+        let identity = NSStackView(views: [name, platform])
+        identity.orientation = .vertical
+        identity.alignment = .leading
+        identity.spacing = 2
+        let healthy = machine.collector_status == "healthy"
+        let status = NSTextField(labelWithString:
+            "● " + machine.collector_status.replacingOccurrences(of: "_", with: " ").uppercased()
+        )
+        status.font = .systemFont(ofSize: 9, weight: .semibold)
+        status.textColor = healthy ? Neon.green : Neon.orange
+        let header = NSStackView(views: [icon, identity, NSView(), status])
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.spacing = 9
+
+        let engaged = NSTextField(labelWithString: compactDuration(machine.engaged_seconds))
+        engaged.font = .monospacedDigitSystemFont(ofSize: 18, weight: .bold)
+        engaged.textColor = Neon.text
+        let measurement = NSTextField(labelWithString:
+            "engaged · \(compactDuration(machine.observed_seconds)) observed · "
+            + String(format: "%.0f%% coverage", machine.coverage_percent)
+        )
+        measurement.font = .systemFont(ofSize: 10)
+        measurement.textColor = Neon.dim
+        let stack = NSStackView(views: [header, engaged, measurement])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.edgeInsets = NSEdgeInsets(top: 13, left: 14, bottom: 13, right: 14)
+        header.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28).isActive = true
+        Neon.capturedCard(stack, radius: 10)
+        stack.toolTip = machine.collector_message
+        return stack
     }
 
     private func rebuildDayContent(iso: String, raw: String, digest: FMDayDigest?,
@@ -5324,6 +5653,30 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
         cards.spacing = 12
         dayContentStack.addArrangedSubview(cards)
         cards.widthAnchor.constraint(equalTo: dayContentStack.widthAnchor, constant: -10).isActive = true
+
+        if let machines = digest?.machines, !machines.isEmpty {
+            let machineTitle = NSTextField(labelWithString:
+                "COMPUTERS (\(machines.count)) · COMBINED WALL CLOCK ABOVE"
+            )
+            machineTitle.font = .systemFont(ofSize: 10, weight: .semibold)
+            machineTitle.textColor = Neon.dim
+            dayContentStack.addArrangedSubview(machineTitle)
+            let machineRow = NSStackView()
+            machineRow.orientation = .horizontal
+            machineRow.alignment = .top
+            machineRow.distribution = .fillEqually
+            machineRow.spacing = 12
+            let machineColors = [Neon.cyan, Neon.purple, Neon.orange, Neon.green]
+            for (index, machine) in machines.prefix(4).enumerated() {
+                machineRow.addArrangedSubview(dayMachineCard(
+                    machine, color: machineColors[index % machineColors.count]
+                ))
+            }
+            dayContentStack.addArrangedSubview(machineRow)
+            machineRow.widthAnchor.constraint(
+                equalTo: dayContentStack.widthAnchor, constant: -10
+            ).isActive = true
+        }
 
         let summaryTitle = NSTextField(labelWithString: "✦  DAY SUMMARY")
         summaryTitle.font = .systemFont(ofSize: 11, weight: .semibold)
@@ -5504,7 +5857,29 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
                 app: event.app,
                 path: event.location,
                 project: event.project,
+                machine_id: event.machineId,
+                machine_name: event.machineName,
+                platform: event.platform,
                 inferred: event.inferred
+            )
+        }
+        let machines = core.machines.map { machine in
+            FMDayMachineSummary(
+                machine_id: machine.machineId,
+                machine_name: machine.machineName,
+                platform: machine.platform,
+                event_count: machine.eventsExamined,
+                observed_seconds: machine.observedSeconds,
+                engaged_seconds: machine.engagedSeconds,
+                focused_seconds: machine.focusedSeconds,
+                runtime_seconds: machine.runtimeSeconds,
+                session_seconds: machine.sessionSeconds,
+                unknown_seconds: machine.unknownSeconds,
+                coverage_percent: machine.coveragePercent,
+                tracking_since: machine.trackingSince,
+                last_observed_at: machine.lastObservedAt,
+                collector_status: machine.collectorStatus,
+                collector_message: machine.collectorMessage
             )
         }
         let engagedTime = compactDuration(receipt.engagedSeconds)
@@ -5551,6 +5926,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
             // projects-changed field with provenance.
             projects_changed: native.projects_changed,
             activity_timeline: timeline.isEmpty ? native.activity_timeline : timeline,
+            machines: machines.isEmpty ? native.machines : machines,
             work_session_seconds: native.work_session_seconds,
             work_session_time: native.work_session_time,
             work_session_started_at: native.work_session_started_at,
@@ -6321,7 +6697,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
     }
 
     @objc private func openPrivacy() {
-        NSWorkspace.shared.open(Backend.projectDir.appendingPathComponent("docs/PRIVACY.md"))
+        if let url = ListDistribution.privacyDocument { NSWorkspace.shared.open(url) }
     }
 
     // MARK: keyboard
@@ -6395,6 +6771,10 @@ final class SettingsViewController: NSViewController {
     private let commandPopup = NSPopUpButton()
     private let screenPopup = NSPopUpButton()
     private let pauseButton = NSButton()
+    private let activityConsentButton = NSButton(
+        checkboxWithTitle: "Enable activity journal", target: nil, action: nil
+    )
+    private let authorizedFoldersLabel = NSTextField(labelWithString: "")
     private var currentDefault: String?
     private var trackingPaused = false
 
@@ -6420,15 +6800,34 @@ final class SettingsViewController: NSViewController {
         pauseButton.target = self
         pauseButton.action = #selector(toggleTracking)
         pauseButton.bezelStyle = .rounded
-        let shellButton = NSButton(title: "Install Terminal Tracking", target: self,
-                                   action: #selector(installTerminalTracking))
-        shellButton.bezelStyle = .rounded
         let permissionsButton = NSButton(title: "Open macOS Permissions", target: self,
                                          action: #selector(openTrackingPermissions))
         permissionsButton.bezelStyle = .rounded
-        let trackingActions = NSStackView(views: [pauseButton, shellButton, permissionsButton])
+        let trackingActions: NSStackView
+        if ListDistribution.isAppStore {
+            activityConsentButton.target = self
+            activityConsentButton.action = #selector(toggleActivityConsent)
+            activityConsentButton.state = ListDistribution.activityCollectorEnabled ? .on : .off
+            let foldersButton = NSButton(title: "Manage Indexed Folders…", target: self,
+                                         action: #selector(manageAuthorizedFolders))
+            foldersButton.bezelStyle = .rounded
+            trackingActions = NSStackView(views: [
+                activityConsentButton, foldersButton, permissionsButton,
+            ])
+        } else {
+            let shellButton = NSButton(title: "Install Terminal Tracking", target: self,
+                                       action: #selector(installTerminalTracking))
+            shellButton.bezelStyle = .rounded
+            trackingActions = NSStackView(views: [pauseButton, shellButton, permissionsButton])
+        }
         trackingActions.orientation = .horizontal
         trackingActions.spacing = 8
+
+        authorizedFoldersLabel.font = .systemFont(ofSize: 10)
+        authorizedFoldersLabel.textColor = .secondaryLabelColor
+        authorizedFoldersLabel.lineBreakMode = .byTruncatingMiddle
+        authorizedFoldersLabel.stringValue = ListDistribution.isAppStore
+            ? authorizedFolderSummary() : ""
 
         let separator = NSBox()
         separator.boxType = .separator
@@ -6436,8 +6835,10 @@ final class SettingsViewController: NSViewController {
         let title = NSTextField(labelWithString: "AI Models")
         title.font = .boldSystemFont(ofSize: 15)
         let subtitle = NSTextField(wrappingLabelWithString:
-            "Every provider answers the same calls — capture, journal, chat, and the " +
-            "menu bar all use whichever you pick. Local never leaves this Mac.")
+            ListDistribution.isAppStore
+                ? "The App Store edition uses only Ollama on this Mac. File content is never sent to a cloud model."
+                : "Every provider answers the same calls — capture, journal, chat, and the " +
+                  "menu bar all use whichever you pick. Local never leaves this Mac.")
         subtitle.font = .systemFont(ofSize: 11)
         subtitle.textColor = .secondaryLabelColor
 
@@ -6453,7 +6854,9 @@ final class SettingsViewController: NSViewController {
         providerStack.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
         scroll.heightAnchor.constraint(equalToConstant: 300).isActive = true
 
-        modelField.placeholderString = "optional model override (e.g. grok-4, qwen-vl-max)"
+        modelField.placeholderString = ListDistribution.isAppStore
+            ? "optional local Ollama model (e.g. qwen3-vl)"
+            : "optional model override (e.g. grok-4, qwen-vl-max)"
         let testButton = NSButton(title: "Test Default", target: self, action: #selector(testDefault))
         testButton.bezelStyle = .rounded
         let modelRow = NSStackView(views: [modelField, testButton])
@@ -6465,16 +6868,25 @@ final class SettingsViewController: NSViewController {
         resultLabel.textColor = .secondaryLabelColor
         resultLabel.lineBreakMode = .byTruncatingTail
 
-        let root = NSStackView(views: [
+        var rootViews: [NSView] = [
             trackingTitle, trackingStatusLabel, policyRow, trackingActions,
+            authorizedFoldersLabel,
             separator, title, subtitle, scroll, modelRow, resultLabel,
-        ])
+        ]
+        if ListDistribution.isAppStore {
+            let deleteButton = NSButton(title: "Delete Local List Data…", target: self,
+                                        action: #selector(deleteLocalData))
+            deleteButton.bezelStyle = .rounded
+            deleteButton.contentTintColor = .systemRed
+            rootViews.append(deleteButton)
+        }
+        let root = NSStackView(views: rootViews)
         root.orientation = .vertical
         root.alignment = .leading
         root.spacing = 10
         root.edgeInsets = NSEdgeInsets(top: 18, left: 20, bottom: 16, right: 20)
         root.translatesAutoresizingMaskIntoConstraints = false
-        for sub in [trackingStatusLabel, policyRow, trackingActions, separator,
+        for sub in [trackingStatusLabel, policyRow, trackingActions, authorizedFoldersLabel, separator,
                     subtitle, scroll, modelRow] as [NSView] {
             sub.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -40).isActive = true
         }
@@ -6494,6 +6906,13 @@ final class SettingsViewController: NSViewController {
     }
 
     private func reloadActivity() {
+        if ListDistribution.isAppStore && !ListDistribution.activityCollectorEnabled {
+            trackingStatusLabel.stringValue = "Activity journal is off. No background collector is registered."
+            trackingStatusLabel.textColor = .secondaryLabelColor
+            setActivityPolicyControlsEnabled(false)
+            return
+        }
+        setActivityPolicyControlsEnabled(true)
         Backend.decode(["activity", "status", "--json"], FMActivityStatusResponse.self) {
             [weak self] response, error in
             guard let self else { return }
@@ -6555,17 +6974,82 @@ final class SettingsViewController: NSViewController {
         }
     }
 
+    @objc private func toggleActivityConsent() {
+        let enabled = activityConsentButton.state == .on
+        let applied = gAppDelegate?.setActivityCollectorEnabled(enabled) ?? false
+        if !applied {
+            activityConsentButton.state = enabled ? .off : .on
+            trackingStatusLabel.stringValue = enabled
+                ? "Activity journal could not be registered. Check Login Items in System Settings."
+                : "The collector could not be stopped. Check Login Items in System Settings."
+            setActivityPolicyControlsEnabled(activityConsentButton.state == .on)
+            return
+        }
+        trackingStatusLabel.stringValue = enabled
+            ? "Activity journal enabled. macOS may ask for permission."
+            : "Activity journal disabled. The background collector is stopped."
+        setActivityPolicyControlsEnabled(enabled)
+        if enabled {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                self?.reloadActivity()
+            }
+        }
+    }
+
+    @objc private func manageAuthorizedFolders() {
+        let alert = NSAlert()
+        alert.messageText = "Manage indexed folders"
+        alert.informativeText = "Add folders, replace the current list, or revoke all saved folder access."
+        for title in ["Add Folders…", "Replace List…", "Revoke All", "Cancel"] {
+            alert.addButton(withTitle: title)
+        }
+        let choice = alert.runModal().rawValue
+            - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        switch choice {
+        case 0:
+            AuthorizedFolderStore.shared.chooseFolders()
+        case 1:
+            AuthorizedFolderStore.shared.chooseFolders(replacingExisting: true)
+        case 2:
+            AuthorizedFolderStore.shared.removeAll()
+        default:
+            return
+        }
+        authorizedFoldersLabel.stringValue = authorizedFolderSummary()
+        gAppDelegate?.indexAuthorizedFolders()
+    }
+
+    private func setActivityPolicyControlsEnabled(_ enabled: Bool) {
+        privacyPopup.isEnabled = enabled
+        commandPopup.isEnabled = enabled
+        screenPopup.isEnabled = enabled
+    }
+
+    @objc private func deleteLocalData() {
+        gAppDelegate?.confirmAndDeleteLocalData()
+    }
+
+    private func authorizedFolderSummary() -> String {
+        let paths = AuthorizedFolderStore.shared.activeURLs.map(\.path)
+        return paths.isEmpty ? "No indexed folders" : "Indexed: " + paths.joined(separator: " · ")
+    }
+
     @objc private func openTrackingPermissions() {
         let alert = NSAlert()
         alert.messageText = "List collector permissions"
         alert.informativeText = "Choose the macOS privacy pane to open. List will immediately report the real grant state after the collector restarts."
-        for title in ["Accessibility", "Input Monitoring", "Full Disk Access",
-                      "Screen Recording", "Cancel"] {
+        let titles = ListDistribution.isAppStore
+            ? ["Accessibility", "Input Monitoring", "Screen Recording", "Cancel"]
+            : ["Accessibility", "Input Monitoring", "Full Disk Access",
+               "Screen Recording", "Cancel"]
+        for title in titles {
             alert.addButton(withTitle: title)
         }
         let response = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
-        let anchors = ["Privacy_Accessibility", "Privacy_ListenEvent",
-                       "Privacy_AllFiles", "Privacy_ScreenCapture"]
+        let anchors = ListDistribution.isAppStore
+            ? ["Privacy_Accessibility", "Privacy_ListenEvent", "Privacy_ScreenCapture"]
+            : ["Privacy_Accessibility", "Privacy_ListenEvent",
+               "Privacy_AllFiles", "Privacy_ScreenCapture"]
         guard response >= 0, response < anchors.count,
               let url = URL(string:
                 "x-apple.systempreferences:com.apple.preference.security?\(anchors[response])") else {
@@ -6643,15 +7127,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var window: NSWindow?
     private var settingsWindow: NSWindow?
+    private var onboardingWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         gAppDelegate = self
         NSApp.setActivationPolicy(.accessory)
+        try? ListDistribution.prepareDataDirectory()
+        AuthorizedFolderStore.shared.restoreAccess()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        registerActivityCollector()
         if let button = statusItem.button {
-            let iconURL = Backend.projectDir.appendingPathComponent("bar/assets/menubar-icon.png")
-            if let icon = NSImage(contentsOf: iconURL) {
+            if let iconURL = ListDistribution.menuBarIcon,
+               let icon = NSImage(contentsOf: iconURL) {
                 icon.size = NSSize(width: 20, height: 20)
                 icon.isTemplate = false
                 button.image = icon
@@ -6664,26 +7150,162 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.action = #selector(toggleWindow)
             button.target = self
         }
+        if ListDistribution.isAppStore,
+           !ListDistribution.hasCompletedOnboarding {
+            presentStoreOnboarding()
+            return
+        }
+        if ListDistribution.isAppStore && !ListDistribution.activityCollectorEnabled {
+            setActivityCollectorEnabled(false)
+        }
+        if ListDistribution.activityCollectorEnabled {
+            registerActivityCollector()
+        }
         // A direct launch is an explicit request to see List; open the
         // journal immediately. The menu-bar button still hides/reopens it.
-        DispatchQueue.main.async { [weak self] in self?.toggleWindow() }
+        DispatchQueue.main.async { [weak self] in self?.showJournalWindow() }
     }
 
-    private func registerActivityCollector() {
+    func applicationShouldHandleReopen(
+        _ sender: NSApplication, hasVisibleWindows flag: Bool
+    ) -> Bool {
+        if !flag {
+            DispatchQueue.main.async { [weak self] in self?.showJournalWindow() }
+        }
+        return true
+    }
+
+    private func registerActivityCollector(attempt: Int = 0) {
         guard #available(macOS 13.0, *) else { return }
-        let service = SMAppService.agent(plistName: "com.list.activity-collector.plist")
-        if service.status == .notRegistered {
-            do {
-                try service.register()
-            } catch {
-                NSLog("List activity collector registration needs approval: \(error)")
+        let plistName = ListDistribution.isAppStore
+            ? "com.agewellepm.list.activity-collector.plist"
+            : "com.list.activity-collector.plist"
+        let service = SMAppService.agent(plistName: plistName)
+        let locationKey = "ListActivityCollectorRegistration.v2.\(plistName)"
+        let bundleLocation = Bundle.main.bundleURL.resolvingSymlinksInPath().path
+        let registeredLocation = UserDefaults.standard.string(forKey: locationKey)
+        do {
+            // SMAppService remembers the bundle that originally registered an
+            // agent. During a dev checkout move (or a non-App-Store relocation)
+            // that otherwise leaves launchd respawning the collector from the
+            // abandoned app forever. Refresh only when the owning bundle moved.
+            if registeredLocation != bundleLocation && service.status != .notRegistered {
+                if attempt == 0 { try service.unregister() }
+                guard attempt < 60 else {
+                    NSLog("List activity collector relocation timed out")
+                    return
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    self?.registerActivityCollector(attempt: attempt + 1)
+                }
+                return
             }
+            if service.status == .notRegistered {
+                try service.register()
+                UserDefaults.standard.set(bundleLocation, forKey: locationKey)
+            }
+        } catch {
+            NSLog("List activity collector registration needs approval: \(error)")
+        }
+    }
+
+    @discardableResult
+    func setActivityCollectorEnabled(_ enabled: Bool) -> Bool {
+        ListDistribution.activityCollectorEnabled = enabled
+        guard #available(macOS 13.0, *) else { return !enabled }
+        let service = SMAppService.agent(plistName: "com.agewellepm.list.activity-collector.plist")
+        do {
+            if enabled {
+                if service.status == .notRegistered { try service.register() }
+            } else if service.status != .notRegistered {
+                try service.unregister()
+            }
+            return true
+        } catch {
+            NSLog("List activity collector preference could not be applied: \(error)")
+            return false
+        }
+    }
+
+    private func presentStoreOnboarding() {
+        let controller = StoreOnboardingViewController()
+        let onboarding = NSWindow(contentViewController: controller)
+        onboarding.title = "Welcome to List"
+        onboarding.styleMask = [.titled, .closable]
+        onboarding.isReleasedWhenClosed = false
+        controller.onFinish = { [weak self, weak onboarding] enableActivity in
+            ListDistribution.hasCompletedOnboarding = true
+            self?.setActivityCollectorEnabled(enableActivity)
+            onboarding?.orderOut(nil)
+            self?.onboardingWindow = nil
+            self?.indexAuthorizedFolders()
+            self?.toggleWindow()
+        }
+        onboarding.center()
+        onboardingWindow = onboarding
+        NSApp.activate(ignoringOtherApps: true)
+        onboarding.makeKeyAndOrderFront(nil)
+    }
+
+    func indexAuthorizedFolders() {
+        let roots = AuthorizedFolderStore.shared.activeURLs
+        guard !roots.isEmpty else { return }
+        var args = ["index"]
+        for root in roots { args.append(contentsOf: ["--root", root.path]) }
+        Backend.runData(args) { _, error in
+            if let error { NSLog("List initial index failed: \(error)") }
+        }
+    }
+
+    func confirmAndDeleteLocalData() {
+        guard ListDistribution.isAppStore else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "Delete all local List data?"
+        alert.informativeText = "This permanently removes the local catalog, notes, thumbnails, activity evidence, and saved folder permissions. List will quit when deletion finishes. Your original files are not deleted."
+        alert.addButton(withTitle: "Delete Data")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        guard setActivityCollectorEnabled(false) else {
+            let failure = NSAlert()
+            failure.alertStyle = .warning
+            failure.messageText = "List could not stop its activity collector"
+            failure.informativeText = "Turn off List in System Settings → General → Login Items, then try deleting local data again."
+            failure.runModal()
+            return
+        }
+        AuthorizedFolderStore.shared.removeAll()
+        do {
+            if FileManager.default.fileExists(atPath: ListDistribution.baseDirectory.path) {
+                try FileManager.default.removeItem(at: ListDistribution.baseDirectory)
+            }
+            ListDistribution.hasCompletedOnboarding = false
+            NSApp.terminate(nil)
+        } catch {
+            let failure = NSAlert(error: error)
+            failure.messageText = "List could not delete all local data"
+            failure.runModal()
         }
     }
 
     @objc func toggleWindow() {
+        if let onboardingWindow, onboardingWindow.isVisible {
+            NSApp.activate(ignoringOtherApps: true)
+            onboardingWindow.makeKeyAndOrderFront(nil)
+            return
+        }
         if let existing = window, existing.isVisible {
             existing.orderOut(nil)
+            return
+        }
+        showJournalWindow()
+    }
+
+    private func showJournalWindow() {
+        if let onboardingWindow, onboardingWindow.isVisible {
+            NSApp.activate(ignoringOtherApps: true)
+            onboardingWindow.makeKeyAndOrderFront(nil)
             return
         }
         if window == nil {

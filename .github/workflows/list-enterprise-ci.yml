@@ -88,3 +88,33 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run Python regression suite
         run: python3 -m unittest discover -s tests
+
+  mac-app-store-bundle:
+    name: Mac App Store bundle (unsigned)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install Store build tools
+        shell: bash
+        run: |
+          brew install xcodegen
+          python3 -m venv .build-tools/app-store
+          .build-tools/app-store/bin/python -m pip install -r requirements-app-store-build.txt
+      - name: Generate and build the Store project
+        shell: bash
+        run: |
+          ./scripts/generate-app-store-project.sh
+          xcodebuild \
+            -project List.xcodeproj \
+            -scheme List-AppStore \
+            -configuration Release \
+            -derivedDataPath bar/build/DerivedData \
+            ARCHS="$(uname -m)" \
+            CODE_SIGNING_ALLOWED=NO \
+            -quiet build
+      - name: Validate the Store bundle
+        shell: bash
+        run: ./scripts/validate-app-store-bundle.sh

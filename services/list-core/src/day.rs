@@ -3,7 +3,7 @@ use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, Utc};
 use list_contracts::{
     DAY_INDEX_SCHEMA_V1, DAY_SUMMARY_SCHEMA_V1, DayEntryV1, DayEvidenceReceiptV1, DayIndexItemV1,
-    DayIndexV1, DayRankedMetricV1, DaySummaryV1, DayTimelineEventV1,
+    DayIndexV1, DayMachineSummaryV1, DayRankedMetricV1, DaySummaryV1, DayTimelineEventV1,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::Value;
@@ -18,6 +18,9 @@ const HEALTHY_AFTER_SECONDS: i64 = 20;
 
 #[derive(Clone, Debug)]
 struct Snapshot {
+    machine_id: String,
+    machine_name: String,
+    platform: String,
     source: String,
     instance_id: String,
     occurred_at: NaiveDateTime,
@@ -30,6 +33,9 @@ struct Snapshot {
 
 #[derive(Clone, Debug)]
 struct Segment {
+    machine_id: String,
+    machine_name: String,
+    platform: String,
     start: NaiveDateTime,
     end: NaiveDateTime,
     priority: u8,
@@ -59,6 +65,7 @@ struct Rollup {
     mode: String,
     apps: HashMap<String, f64>,
     projects: HashMap<String, f64>,
+    machines: Vec<DayMachineSummaryV1>,
 }
 
 pub(crate) async fn index(state: &AppState, limit: usize) -> Result<DayIndexV1> {
@@ -238,6 +245,7 @@ fn build_summary(path: &Path, date: NaiveDate, now: NaiveDateTime) -> Result<Day
         projects,
         entries,
         activity_timeline: timeline,
+        machines: rollup.machines,
         receipt: DayEvidenceReceiptV1 {
             mode: rollup.mode,
             events_examined: rollup.event_count,
@@ -282,15 +290,21 @@ fn activity_rollup(connection: &Connection, date: NaiveDate, now: NaiveDateTime)
 
     let mut all_events = Vec::new();
     if has_events {
-        let mut statement = connection.prepare(
+        let machine_projection = if column_exists(connection, "activity_events", "machine_id")? {
+            "machine_id,COALESCE(machine_name,machine_id),COALESCE(platform,'unknown')"
+        } else {
+            "'legacy-local','Legacy Mac','unknown'"
+        };
+        let query = format!(
             "SELECT source,COALESCE(instance_id,''),event_type,occurred_at,monotonic_seconds,\
-                    app,doc_path,project_path,idle_seconds,payload \
+                    app,doc_path,project_path,idle_seconds,payload,{machine_projection} \
              FROM activity_events \
-             WHERE datetime(occurred_at)>=datetime(?1) AND datetime(occurred_at)<datetime(?2) \
-             ORDER BY datetime(occurred_at),id",
-        )?;
+             WHERE occurred_at>=?1 AND occurred_at<?2 \
+             ORDER BY occurred_at,id"
+        );
+        let mut statement = connection.prepare(&query)?;
         let rows = statement.query_map(
-            params![scan_lower.to_string(), scan_upper.to_string()],
+            params![catalog_timestamp(scan_lower), catalog_timestamp(scan_upper)],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -303,6 +317,9 @@ fn activity_rollup(connection: &Connection, date: NaiveDate, now: NaiveDateTime)
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<f64>>(8)?,
                     row.get::<_, Option<String>>(9)?,
+                    row.get::<_, String>(10)?,
+                    row.get::<_, String>(11)?,
+                    row.get::<_, String>(12)?,
                 ))
             },
         )?;
@@ -317,6 +334,9 @@ fn activity_rollup(connection: &Connection, date: NaiveDate, now: NaiveDateTime)
         .iter()
         .filter(|(row, _)| row.2 == "snapshot")
         .map(|(row, occurred_at)| Snapshot {
+            machine_id: row.10.clone(),
+            machine_name: row.11.clone(),
+            platform: row.12.clone(),
             source: row.0.clone(),
             instance_id: row.1.clone(),
             occurred_at: *occurred_at,
@@ -332,15 +352,18 @@ fn activity_rollup(connection: &Connection, date: NaiveDate, now: NaiveDateTime)
         return legacy_rollup(connection, date, has_sessions, all_events.len() as u64);
     }
 
-    let mut groups: HashMap<(String, String), Vec<Snapshot>> = HashMap::new();
+    let mut groups: HashMap<(String, String, String), Vec<Snapshot>> = HashMap::new();
     for snapshot in &snapshots {
         groups
-            .entry((snapshot.source.clone(), snapshot.instance_id.clone()))
+            .entry((
+                snapshot.machine_id.clone(), snapshot.source.clone(),
+                snapshot.instance_id.clone(),
+            ))
             .or_default()
             .push(snapshot.clone());
     }
     let mut segments = Vec::new();
-    for ((source, _), source_rows) in &mut groups {
+    for ((_machine_id, source, _), source_rows) in &mut groups {
         source_rows.sort_by(|left, right| {
             match (left.monotonic_seconds, right.monotonic_seconds) {
                 (Some(left), Some(right)) => left.total_cmp(&right),
@@ -373,9 +396,16 @@ fn activity_rollup(connection: &Connection, date: NaiveDate, now: NaiveDateTime)
                 continue;
             }
             segments.push(Segment {
+                machine_id: current.machine_id.clone(),
+                machine_name: current.machine_name.clone(),
+                platform: current.platform.clone(),
                 start,
                 end,
-                priority: if source == "list-native" { 3 } else { 2 },
+                priority: if source == "list-native" || source == "list-windows" {
+                    3
+                } else {
+                    2
+                },
                 app: current.app.clone(),
                 doc_path: current.doc_path.clone(),
                 project_path: current.project_path.clone(),
@@ -383,6 +413,7 @@ fn activity_rollup(connection: &Connection, date: NaiveDate, now: NaiveDateTime)
             });
         }
     }
+    let local_machine = catalog_local_machine(connection)?;
     add_legacy_segments(
         connection,
         has_sessions,
@@ -390,6 +421,7 @@ fn activity_rollup(connection: &Connection, date: NaiveDate, now: NaiveDateTime)
         scan_upper,
         lower,
         upper,
+        &local_machine,
         &mut segments,
     )?;
 
@@ -410,6 +442,20 @@ fn activity_rollup(connection: &Connection, date: NaiveDate, now: NaiveDateTime)
             .count() as u64,
         ..Rollup::default()
     };
+    let mut machine_rollups: HashMap<String, Rollup> = HashMap::new();
+    let mut machine_metadata: HashMap<String, (String, String)> = HashMap::new();
+    for snapshot in &snapshots {
+        machine_rollups
+            .entry(snapshot.machine_id.clone())
+            .or_insert_with(|| Rollup {
+                mode: "evidence".to_owned(),
+                ..Rollup::default()
+            });
+        machine_metadata.insert(
+            snapshot.machine_id.clone(),
+            (snapshot.machine_name.clone(), snapshot.platform.clone()),
+        );
+    }
     for boundary in boundaries.windows(2) {
         let start = boundary[0];
         let end = boundary[1];
@@ -418,42 +464,73 @@ fn activity_rollup(connection: &Connection, date: NaiveDate, now: NaiveDateTime)
             segment_index += 1;
         }
         active.retain(|segment| segment.end >= end);
-        let Some(chosen) = active
+        let mut selected_by_machine: HashMap<&str, &Segment> = HashMap::new();
+        for segment in active
             .iter()
             .filter(|segment| segment.start <= start && segment.end >= end)
-            .max_by_key(|segment| segment.priority)
             .copied()
-        else {
+        {
+            let selected = selected_by_machine.get(segment.machine_id.as_str()).copied();
+            if selected.map_or(true, |selected| segment.priority > selected.priority) {
+                selected_by_machine.insert(segment.machine_id.as_str(), segment);
+            }
+        }
+        if selected_by_machine.is_empty() {
             continue;
-        };
+        }
         let amount = (end - start).num_milliseconds() as f64 / 1000.0;
         rollup.observed += amount;
-        if chosen
-            .app
-            .as_deref()
-            .is_some_and(|app| !app.trim().is_empty())
-        {
+        let any_focused = selected_by_machine.values().any(|segment| {
+            segment.app.as_deref().is_some_and(|app| !app.trim().is_empty())
+        });
+        if any_focused {
             rollup.focused += amount;
         }
-        if chosen
-            .app
-            .as_deref()
-            .is_some_and(|app| !app.trim().is_empty())
-            && chosen
-                .idle_seconds
-                .is_some_and(|idle| idle < ENGAGED_IDLE_SECONDS)
-        {
+        let any_engaged = selected_by_machine.values().any(|segment| {
+            segment.app.as_deref().is_some_and(|app| !app.trim().is_empty())
+                && segment.idle_seconds.is_some_and(|idle| idle < ENGAGED_IDLE_SECONDS)
+        });
+        if any_engaged {
             rollup.engaged += amount;
-            if let Some(app) = &chosen.app {
+        }
+        for selected in selected_by_machine.values().copied() {
+            let machine = machine_rollups
+                .entry(selected.machine_id.clone())
+                .or_insert_with(|| Rollup {
+                    mode: "evidence".to_owned(),
+                    ..Rollup::default()
+                });
+            machine_metadata.insert(
+                selected.machine_id.clone(),
+                (selected.machine_name.clone(), selected.platform.clone()),
+            );
+            machine.observed += amount;
+            let focused = selected
+                .app
+                .as_deref()
+                .is_some_and(|app| !app.trim().is_empty());
+            if focused {
+                machine.focused += amount;
+            }
+            let engaged = focused
+                && selected.idle_seconds.is_some_and(|idle| idle < ENGAGED_IDLE_SECONDS);
+            if !engaged {
+                continue;
+            }
+            machine.engaged += amount;
+            if let Some(app) = &selected.app {
+                *machine.apps.entry(app.clone()).or_default() += amount;
                 *rollup.apps.entry(app.clone()).or_default() += amount;
             }
-            if let Some(project) = chosen
+            if let Some(project) = selected
                 .project_path
                 .as_deref()
                 .filter(|value| !value.is_empty())
             {
+                *machine.projects.entry(project.to_owned()).or_default() += amount;
                 *rollup.projects.entry(project.to_owned()).or_default() += amount;
-            } else if let Some(project) = chosen.doc_path.as_deref().and_then(project_parent) {
+            } else if let Some(project) = selected.doc_path.as_deref().and_then(project_parent) {
+                *machine.projects.entry(project.clone()).or_default() += amount;
                 *rollup.projects.entry(project).or_default() += amount;
             }
         }
@@ -487,7 +564,7 @@ fn activity_rollup(connection: &Connection, date: NaiveDate, now: NaiveDateTime)
         let heartbeat = connection
             .query_row(
                 "SELECT observed_at,status,permissions,details FROM activity_heartbeats \
-                 ORDER BY datetime(observed_at) DESC LIMIT 1",
+                 ORDER BY observed_at DESC LIMIT 1",
                 [],
                 |row| {
                     Ok((
@@ -576,6 +653,124 @@ fn activity_rollup(connection: &Connection, date: NaiveDate, now: NaiveDateTime)
     rollup.tracking_since = Some(first.format("%Y-%m-%dT%H:%M:%S").to_string());
     rollup.last_observed_at = Some(last.format("%Y-%m-%dT%H:%M:%S").to_string());
     rollup.runtime = command_runtime(&all_events, lower, upper, last.min(now))?;
+    let heartbeat_has_machine = table_exists(connection, "activity_heartbeats")?
+        && column_exists(connection, "activity_heartbeats", "machine_id")?;
+    let mut machines = Vec::new();
+    for (machine_id, mut machine) in machine_rollups {
+        let machine_inferred = all_events
+            .iter()
+            .filter(|(row, when)| {
+                row.10 == machine_id && row.2 == "inferred_activity"
+                    && *when >= lower && *when < upper
+            })
+            .map(|(_, when)| *when)
+            .collect::<Vec<_>>();
+        let machine_first = segments
+            .iter()
+            .filter(|segment| segment.machine_id == machine_id)
+            .map(|segment| segment.start)
+            .chain(machine_inferred.iter().copied())
+            .min()
+            .or_else(|| {
+                snapshots.iter()
+                    .filter(|snapshot| snapshot.machine_id == machine_id)
+                    .map(|snapshot| snapshot.occurred_at.max(lower))
+                    .min()
+            });
+        let mut machine_last = segments
+            .iter()
+            .filter(|segment| segment.machine_id == machine_id)
+            .map(|segment| segment.end)
+            .chain(machine_inferred.iter().copied())
+            .max()
+            .or_else(|| {
+                snapshots.iter()
+                    .filter(|snapshot| snapshot.machine_id == machine_id)
+                    .map(|snapshot| snapshot.occurred_at.min(upper))
+                    .max()
+            });
+        let heartbeat = if heartbeat_has_machine {
+            connection.query_row(
+                "SELECT observed_at,status FROM activity_heartbeats WHERE machine_id=?1 \
+                 ORDER BY observed_at DESC LIMIT 1",
+                [&machine_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            ).optional()?
+        } else if machine_id == "legacy-local" && table_exists(connection, "activity_heartbeats")? {
+            connection.query_row(
+                "SELECT observed_at,status FROM activity_heartbeats \
+                 ORDER BY observed_at DESC LIMIT 1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            ).optional()?
+        } else {
+            None
+        };
+        let (collector_status, collector_message) = if let Some((observed, status)) = heartbeat {
+            let observed_at = local_naive(&observed);
+            if date == now.date() {
+                if let Some(observed_at) = observed_at {
+                    if machine_last.map_or(true, |last| observed_at > last) {
+                        machine_last = Some(observed_at.min(upper).min(now));
+                    }
+                }
+            }
+            let age = observed_at.map(|at| (now - at).num_seconds().max(0)).unwrap_or(i64::MAX);
+            if status == "running" && age <= HEALTHY_AFTER_SECONDS {
+                ("healthy".to_owned(), "Collector is live".to_owned())
+            } else if status == "paused" {
+                ("paused".to_owned(), "Tracking is paused".to_owned())
+            } else {
+                ("stale".to_owned(), format!("No heartbeat for {age}s"))
+            }
+        } else {
+            ("stale".to_owned(), "Collector heartbeat is unavailable".to_owned())
+        };
+        let (session, tracking_since, last_observed_at) = match (machine_first, machine_last) {
+            (Some(first), Some(last)) => (
+                ((last - first).num_milliseconds() as f64 / 1000.0).max(0.0),
+                Some(first.format("%Y-%m-%dT%H:%M:%S").to_string()),
+                Some(last.format("%Y-%m-%dT%H:%M:%S").to_string()),
+            ),
+            _ => (0.0, None, None),
+        };
+        machine.session = session;
+        machine.unknown = (session - machine.observed).max(0.0);
+        machine.event_count = all_events.iter().filter(|(row, when)| {
+            row.10 == machine_id && *when >= lower && *when < upper
+        }).count() as u64;
+        let (machine_name, platform) = machine_metadata
+            .remove(&machine_id)
+            .unwrap_or_else(|| (machine_id.clone(), "unknown".to_owned()));
+        machines.push(DayMachineSummaryV1 {
+            machine_id,
+            machine_name,
+            platform,
+            events_examined: machine.event_count,
+            observed_seconds: rounded(machine.observed),
+            engaged_seconds: rounded(machine.engaged),
+            focused_seconds: rounded(machine.focused),
+            runtime_seconds: rounded(machine.runtime),
+            session_seconds: rounded(machine.session),
+            unknown_seconds: rounded(machine.unknown),
+            coverage_percent: if machine.session > 0.0 {
+                ((machine.observed / machine.session) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            },
+            tracking_since,
+            last_observed_at,
+            collector_status,
+            collector_message,
+            apps: ranked(&machine.apps, 8),
+            projects: ranked(&machine.projects, 8),
+        });
+    }
+    machines.sort_by(|left, right| {
+        right.observed_seconds.cmp(&left.observed_seconds)
+            .then_with(|| left.machine_name.cmp(&right.machine_name))
+    });
+    rollup.machines = machines;
     Ok(rollup)
 }
 
@@ -642,6 +837,7 @@ fn add_legacy_segments(
     scan_upper: NaiveDateTime,
     lower: NaiveDateTime,
     upper: NaiveDateTime,
+    local_machine: &(String, String, String),
     segments: &mut Vec<Segment>,
 ) -> Result<()> {
     if !has_sessions {
@@ -673,6 +869,9 @@ fn add_legacy_segments(
         let end = end.min(upper);
         if end > start {
             segments.push(Segment {
+                machine_id: local_machine.0.clone(),
+                machine_name: local_machine.1.clone(),
+                platform: local_machine.2.clone(),
                 start,
                 end,
                 priority: 1,
@@ -684,6 +883,28 @@ fn add_legacy_segments(
         }
     }
     Ok(())
+}
+
+fn catalog_local_machine(connection: &Connection) -> Result<(String, String, String)> {
+    if table_exists(connection, "activity_events")?
+        && column_exists(connection, "activity_events", "machine_id")?
+    {
+        let identity = connection.query_row(
+            "SELECT machine_id,COALESCE(machine_name,machine_id),COALESCE(platform,'macos') \
+             FROM activity_events WHERE platform='macos' \
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?;
+        if let Some(identity) = identity {
+            return Ok(identity);
+        }
+    }
+    Ok((
+        "legacy-local".to_owned(),
+        "Legacy Mac".to_owned(),
+        "unknown".to_owned(),
+    ))
 }
 
 type RawEvent = (
@@ -698,6 +919,9 @@ type RawEvent = (
         Option<String>,
         Option<f64>,
         Option<String>,
+        String,
+        String,
+        String,
     ),
     NaiveDateTime,
 );
@@ -708,7 +932,7 @@ fn command_runtime(
     upper: NaiveDateTime,
     runtime_end: NaiveDateTime,
 ) -> Result<f64> {
-    let mut starts: HashMap<String, NaiveDateTime> = HashMap::new();
+    let mut starts: HashMap<(String, String), NaiveDateTime> = HashMap::new();
     let mut runtime = 0.0;
     for (row, when) in events {
         if row.2 != "command_start" && row.2 != "command_end" {
@@ -726,9 +950,10 @@ fn command_runtime(
         else {
             continue;
         };
+        let key = (row.10.clone(), command_id.to_owned());
         if row.2 == "command_start" {
-            starts.insert(command_id.to_owned(), *when);
-        } else if let Some(start) = starts.remove(command_id) {
+            starts.insert(key, *when);
+        } else if let Some(start) = starts.remove(&key) {
             runtime += overlap_seconds(start, *when, lower, upper);
         }
     }
@@ -799,15 +1024,23 @@ fn collect_timeline(connection: &Connection, date: NaiveDate) -> Result<Vec<DayT
     }
     let lower = date.and_hms_opt(0, 0, 0).unwrap();
     let upper = lower + ChronoDuration::days(1);
-    let mut statement = connection.prepare(
-        "SELECT id,event_type,occurred_at,app,window_title,doc_path,project_path,volume_path,inferred,payload \
-         FROM activity_events WHERE datetime(occurred_at)>=datetime(?1) AND datetime(occurred_at)<datetime(?2) \
+    let machine_projection = if column_exists(connection, "activity_events", "machine_id")? {
+        "machine_id,COALESCE(machine_name,machine_id),COALESCE(platform,'unknown')"
+    } else {
+        "'legacy-local','Legacy Mac','unknown'"
+    };
+    let query = format!(
+        "SELECT id,event_type,occurred_at,app,window_title,doc_path,project_path,volume_path,inferred,payload,{machine_projection} \
+         FROM activity_events WHERE occurred_at>=?1 AND occurred_at<?2 \
          AND event_type IN ('app_activated','command_start','command_end','file_changed','volume_mounted',\
            'volume_unmounted','system_sleep','system_wake','session_inactive','session_active',\
            'screen_capture','collector_started','inferred_activity','session_start','session_end') \
-         ORDER BY datetime(occurred_at) DESC LIMIT 500",
-    )?;
-    let rows = statement.query_map(params![lower.to_string(), upper.to_string()], |row| {
+         ORDER BY occurred_at DESC LIMIT 500"
+    );
+    let mut statement = connection.prepare(&query)?;
+    let rows = statement.query_map(
+        params![catalog_timestamp(lower), catalog_timestamp(upper)],
+        |row| {
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
@@ -819,8 +1052,12 @@ fn collect_timeline(connection: &Connection, date: NaiveDate) -> Result<Vec<DayT
             row.get::<_, Option<String>>(7)?,
             row.get::<_, i64>(8)?,
             row.get::<_, Option<String>>(9)?,
+            row.get::<_, String>(10)?,
+            row.get::<_, String>(11)?,
+            row.get::<_, String>(12)?,
         ))
-    })?;
+        },
+    )?;
     let mut timeline = Vec::new();
     let mut seen = HashSet::new();
     let mut file_changes = 0;
@@ -836,6 +1073,9 @@ fn collect_timeline(connection: &Connection, date: NaiveDate) -> Result<Vec<DayT
             volume_path,
             inferred,
             payload,
+            machine_id,
+            machine_name,
+            platform,
         ) = row?;
         if event_type == "file_changed" && file_changes >= 5 {
             continue;
@@ -846,6 +1086,7 @@ fn collect_timeline(connection: &Connection, date: NaiveDate) -> Result<Vec<DayT
         }
         let minute = occurred_at.get(..16).unwrap_or(&occurred_at);
         if !seen.insert((
+            machine_id.clone(),
             event_type.clone(),
             app.clone(),
             location.clone(),
@@ -881,6 +1122,9 @@ fn collect_timeline(connection: &Connection, date: NaiveDate) -> Result<Vec<DayT
             app,
             location,
             project: project_path,
+            machine_id: Some(machine_id),
+            machine_name: Some(machine_name),
+            platform: Some(platform),
             inferred: inferred != 0,
         });
         if timeline.len() >= 20 {
@@ -1039,6 +1283,13 @@ fn local_naive(value: &str) -> Option<NaiveDateTime> {
         .map(|value| value.with_timezone(&Local).naive_local())
         .or_else(|| NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f").ok())
         .or_else(|| NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f").ok())
+}
+
+fn catalog_timestamp(value: NaiveDateTime) -> String {
+    // Activity facts are normalized to local, millisecond ISO-8601 strings at
+    // ingestion. Matching that representation keeps range queries on the
+    // occurred_at indexes instead of forcing a full-catalog datetime() scan.
+    value.format("%Y-%m-%dT%H:%M:%S%.3f").to_string()
 }
 
 fn json_bool_map(raw: Option<&str>) -> BTreeMap<String, bool> {
@@ -1246,5 +1497,47 @@ mod tests {
         assert_eq!(summary.receipt.coverage_percent, 20.0);
         assert_eq!(summary.receipt.source_records_modified, 0);
         assert!(summary.narrative.contains("does not label that time idle"));
+    }
+
+    #[test]
+    fn summary_keeps_parallel_machines_separate_and_unions_wall_clock_time() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("catalog.sqlite");
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch(
+            "CREATE TABLE activity_events(\
+                id INTEGER PRIMARY KEY,event_type TEXT,source TEXT,instance_id TEXT,occurred_at TEXT,\
+                monotonic_seconds REAL,app TEXT,window_title TEXT,doc_path TEXT,project_path TEXT,\
+                volume_path TEXT,idle_seconds REAL,inferred INTEGER DEFAULT 0,payload TEXT,\
+                machine_id TEXT,machine_name TEXT,platform TEXT);\
+             CREATE TABLE activity_heartbeats(machine_id TEXT,source TEXT,observed_at TEXT,status TEXT,permissions TEXT,details TEXT,PRIMARY KEY(machine_id,source));\
+             CREATE TABLE entries(id INTEGER PRIMARY KEY,file_path TEXT,summary TEXT,why TEXT,tags TEXT,saved_at TEXT,linked_to TEXT,origin TEXT);",
+        ).unwrap();
+        for (machine_id, machine_name, platform, source, app) in [
+            ("mac-one", "Luke's Mac", "macos", "list-native", "Xcode"),
+            ("win-one", "Windows 11", "windows", "list-windows", "PowerShell"),
+        ] {
+            for seconds in [0, 5, 10] {
+                connection.execute(
+                    "INSERT INTO activity_events(event_type,source,instance_id,occurred_at,monotonic_seconds,app,idle_seconds,payload,machine_id,machine_name,platform) VALUES('snapshot',?1,?1,?2,?3,?4,0,'{}',?5,?6,?7)",
+                    params![source, format!("2026-08-10T12:00:{seconds:02}"), seconds as f64, app, machine_id, machine_name, platform],
+                ).unwrap();
+            }
+            connection.execute(
+                "INSERT INTO activity_heartbeats(machine_id,source,observed_at,status,permissions,details) VALUES(?1,?2,'2026-08-10T12:00:10','running','{}','{}')",
+                params![machine_id, source],
+            ).unwrap();
+        }
+        drop(connection);
+        let summary = build_summary(
+            &path,
+            NaiveDate::from_ymd_opt(2026, 8, 10).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 8, 10).unwrap().and_hms_opt(12, 0, 10).unwrap(),
+        ).unwrap();
+        assert_eq!(summary.receipt.observed_seconds, 10);
+        assert_eq!(summary.receipt.engaged_seconds, 10);
+        assert_eq!(summary.machines.len(), 2);
+        assert!(summary.machines.iter().all(|machine| machine.engaged_seconds == 10));
+        assert_eq!(summary.apps.len(), 2);
     }
 }

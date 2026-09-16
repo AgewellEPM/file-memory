@@ -85,14 +85,15 @@ def collect_terminal_sessions(conn, day: date) -> list:
     """Terminal (Claude Code) work anchors for the day — the signal the journal
     was blind to. Shared by the live day summary and the written journal so both
     the timeline and the judgment see the same evidence."""
-    lower = datetime.combine(day, datetime.min.time()).isoformat()
-    upper = (datetime.combine(day, datetime.min.time()) + timedelta(days=1)).isoformat()
+    lower = datetime.combine(day, datetime.min.time()).isoformat(timespec="milliseconds")
+    upper = (datetime.combine(day, datetime.min.time())
+             + timedelta(days=1)).isoformat(timespec="milliseconds")
     rows = conn.execute(
         """
         SELECT project_path, occurred_at, payload FROM activity_events
         WHERE source='list-terminal'
-          AND datetime(occurred_at) >= datetime(?) AND datetime(occurred_at) < datetime(?)
-        ORDER BY datetime(occurred_at) ASC
+          AND occurred_at >= ? AND occurred_at < ?
+        ORDER BY occurred_at ASC
         """,
         (lower, upper),
     ).fetchall()
@@ -510,22 +511,25 @@ def build_day_summary(conn, day: date) -> dict:
     git_activity = collect_git_activity(day)
     worktrees = collect_worktree_activity() if day == date.today() else []
     time_rollup = collect_time(conn, day)
-    timeline_start = datetime.combine(day, datetime.min.time()).isoformat()
+    timeline_start = datetime.combine(
+        day, datetime.min.time()
+    ).isoformat(timespec="milliseconds")
     timeline_end = (datetime.combine(day, datetime.min.time())
-                    + timedelta(days=1)).isoformat()
+                    + timedelta(days=1)).isoformat(timespec="milliseconds")
     activity_rows = conn.execute(
         """
         SELECT id, event_type, occurred_at, app, window_title, doc_path,
-               project_path, volume_path, inferred, payload, source
+               project_path, volume_path, inferred, payload, source,
+               machine_id, machine_name, platform
         FROM activity_events
-        WHERE datetime(occurred_at) >= datetime(?) AND datetime(occurred_at) < datetime(?)
+        WHERE occurred_at >= ? AND occurred_at < ?
           AND event_type IN (
             'app_activated','input','command_start','command_end','file_changed',
             'volume_mounted','volume_unmounted','system_sleep','system_wake',
             'session_inactive','session_active','screen_capture','collector_started',
             'inferred_activity','session_start','session_end'
           )
-        ORDER BY datetime(occurred_at) DESC LIMIT 160
+        ORDER BY occurred_at DESC LIMIT 160
         """,
         (timeline_start, timeline_end),
     ).fetchall()
@@ -540,8 +544,8 @@ def build_day_summary(conn, day: date) -> dict:
         "file_changed": "File changed",
         "volume_mounted": "Drive connected",
         "volume_unmounted": "Drive disconnected",
-        "system_sleep": "Mac slept",
-        "system_wake": "Mac woke",
+        "system_sleep": "Computer slept",
+        "system_wake": "Computer woke",
         "session_inactive": "Session locked",
         "session_active": "Session resumed",
         "screen_capture": "Context captured",
@@ -572,7 +576,9 @@ def build_day_summary(conn, day: date) -> dict:
         elif event["event_type"].startswith("volume_") and raw_path:
             detail = raw_path
         minute = (event["occurred_at"] or "")[:16]
-        dedupe = (event["event_type"], event["app"], raw_path, minute)
+        dedupe = (
+            event["machine_id"], event["event_type"], event["app"], raw_path, minute
+        )
         if dedupe in seen_timeline:
             continue
         if event["event_type"] == "file_changed" and timeline_type_counts["file_changed"] >= 5:
@@ -586,6 +592,9 @@ def build_day_summary(conn, day: date) -> dict:
             "occurred_at": event["occurred_at"], "label": label,
             "detail": str(detail)[:180], "app": event["app"],
             "path": raw_path, "project": event["project_path"],
+            "machine_id": event["machine_id"],
+            "machine_name": event["machine_name"] or event["machine_id"],
+            "platform": event["platform"],
             "inferred": bool(event["inferred"]),
         })
         if len(activity_timeline) >= 20:
@@ -686,6 +695,23 @@ def build_day_summary(conn, day: date) -> dict:
             if time_rollup.get("work_session_seconds") else "—",
         "work_session_started_at": time_rollup.get("work_session_started_at"),
         "activity_timeline": activity_timeline,
+        "machines": [
+            {
+                **{
+                    key: value for key, value in machine.items()
+                    if key not in {"apps", "files", "projects"}
+                },
+                "apps": [
+                    {"name": name, "seconds": seconds}
+                    for name, seconds in machine.get("apps", [])[:8]
+                ],
+                "projects": [
+                    {"name": name, "seconds": seconds}
+                    for name, seconds in machine.get("projects", [])[:8]
+                ],
+            }
+            for machine in time_rollup.get("machines", [])
+        ],
         "top_topics": [topic_labels[key] for key, _count in topic_counts.most_common(5)],
         "commits": commits,
         "working_changes": working_changes,

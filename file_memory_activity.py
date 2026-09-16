@@ -13,6 +13,7 @@ import json
 import os
 import plistlib
 import re
+import socket
 import subprocess
 import time
 import uuid
@@ -24,9 +25,12 @@ from file_memory_config import _resolve_base_dir, iso_now, load_config
 
 ACTIVITY_VERSION = "1"
 NATIVE_SOURCE = "list-native"
+WINDOWS_SOURCE = "list-windows"
 PYTHON_SOURCE = "list-python"
 SPOOL_RELATIVE_PATH = Path("activity") / "activity-events.jsonl"
 HEARTBEAT_RELATIVE_PATH = Path("activity") / "collector-heartbeat.json"
+REMOTE_SPOOL_RELATIVE_DIR = Path("activity") / "remotes"
+MACHINE_IDENTITY_RELATIVE_PATH = Path("activity") / "machine-identity.json"
 HEALTHY_AFTER_SECONDS = 20.0
 MAX_OBSERVED_GAP_SECONDS = 15.0
 ENGAGED_IDLE_SECONDS = 150.0
@@ -47,9 +51,15 @@ def _clean(value: Any) -> Any:
 
 
 def _local_naive(value: str | datetime) -> datetime:
-    parsed = value if isinstance(value, datetime) else datetime.fromisoformat(
-        value.strip().replace("Z", "+00:00")
-    )
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        text = value.strip().replace("Z", "+00:00")
+        # .NET's round-trip "o" format emits seven fractional digits while
+        # Python 3.9 accepts at most microseconds. Truncate, never round, so an
+        # event cannot cross a second/day boundary during normalization.
+        text = re.sub(r"(\.\d{6})\d+(?=(?:[+-]\d{2}:\d{2})?$)", r"\1", text)
+        parsed = datetime.fromisoformat(text)
     if parsed.tzinfo is not None:
         parsed = parsed.astimezone().replace(tzinfo=None)
     return parsed
@@ -58,6 +68,55 @@ def _local_naive(value: str | datetime) -> datetime:
 def _iso(value: str | datetime | None = None) -> str:
     parsed = datetime.now() if value is None else _local_naive(value)
     return parsed.isoformat(timespec="milliseconds")
+
+
+def local_machine_identity(base_dir: Optional[Path] = None) -> dict[str, str]:
+    """Return the persistent identity shared by local LIST collectors."""
+    base = base_dir or _resolve_base_dir()
+    path = base / MACHINE_IDENTITY_RELATIVE_PATH
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        machine_id = str(raw.get("machine_id") or "").strip()
+        if machine_id:
+            return {
+                "machine_id": machine_id[:128],
+                "machine_name": str(raw.get("machine_name") or socket.gethostname())[:128],
+                "platform": str(raw.get("platform") or "macos")[:32],
+            }
+    except (OSError, ValueError, TypeError):
+        pass
+
+    identity = {
+        "machine_id": f"macos-{uuid.uuid4()}",
+        "machine_name": socket.gethostname().removesuffix(".local")[:128] or "This Mac",
+        "platform": "macos",
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_text(
+            json.dumps(identity, ensure_ascii=False, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temporary, path)
+    except OSError:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return identity
+
+
+def _machine_identity(
+    machine_id: Optional[str], machine_name: Optional[str], platform: Optional[str]
+) -> tuple[str, str, str]:
+    if not _clean(machine_id):
+        local = local_machine_identity()
+        return local["machine_id"], local["machine_name"], local["platform"]
+    identifier = str(machine_id).strip()[:128]
+    name = str(_clean(machine_name) or identifier)[:128]
+    system = str(_clean(platform) or "unknown").lower()[:32]
+    return identifier, name, system
 
 
 def activity_settings() -> dict:
@@ -174,6 +233,9 @@ def record_event(
     event_type: str,
     *,
     source: str = PYTHON_SOURCE,
+    machine_id: Optional[str] = None,
+    machine_name: Optional[str] = None,
+    platform: Optional[str] = None,
     event_uuid: Optional[str] = None,
     instance_id: Optional[str] = None,
     occurred_at: str | datetime | None = None,
@@ -193,20 +255,25 @@ def record_event(
 ) -> bool:
     """Insert one immutable fact. Duplicate UUIDs are idempotently ignored."""
     event_uuid = event_uuid or str(uuid.uuid4())
+    machine_id, machine_name, platform = _machine_identity(
+        machine_id, machine_name, platform
+    )
     doc_path, project_path = _resolve_document_and_project(
         conn, doc_path, window_title, project_path
     )
     cur = conn.execute(
         """
         INSERT OR IGNORE INTO activity_events(
-            event_uuid, source, instance_id, event_type, occurred_at,
+            event_uuid, machine_id, machine_name, platform, source, instance_id,
+            event_type, occurred_at,
             monotonic_seconds, app, bundle_id, process_id, window_title,
             doc_path, project_path, volume_path, idle_seconds, confidence,
             inferred, payload, created_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
-            event_uuid, source, _clean(instance_id), event_type, _iso(occurred_at),
+            event_uuid, machine_id, machine_name, platform, source,
+            _clean(instance_id), event_type, _iso(occurred_at),
             monotonic_seconds, _clean(app), _clean(bundle_id), process_id,
             _clean(window_title), doc_path, project_path, _clean(volume_path),
             idle_seconds, max(0.0, min(1.0, float(confidence))),
@@ -223,6 +290,9 @@ def record_heartbeat(
     conn,
     *,
     source: str,
+    machine_id: Optional[str] = None,
+    machine_name: Optional[str] = None,
+    platform: Optional[str] = None,
     instance_id: str,
     started_at: str | datetime,
     observed_at: str | datetime | None = None,
@@ -233,13 +303,19 @@ def record_heartbeat(
     dropped_events: int = 0,
     commit: bool = True,
 ) -> None:
+    machine_id, machine_name, platform = _machine_identity(
+        machine_id, machine_name, platform
+    )
     conn.execute(
         """
         INSERT INTO activity_heartbeats(
-            source, instance_id, collector_version, started_at, observed_at,
+            machine_id, machine_name, platform, source, instance_id,
+            collector_version, started_at, observed_at,
             monotonic_seconds, status, permissions, details, dropped_events
-        ) VALUES(?,?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(source) DO UPDATE SET
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(machine_id, source) DO UPDATE SET
+            machine_name=excluded.machine_name,
+            platform=excluded.platform,
             instance_id=excluded.instance_id,
             collector_version=excluded.collector_version,
             started_at=excluded.started_at,
@@ -251,7 +327,8 @@ def record_heartbeat(
             dropped_events=excluded.dropped_events
         """,
         (
-            source, instance_id, ACTIVITY_VERSION, _iso(started_at),
+            machine_id, machine_name, platform, source, instance_id,
+            ACTIVITY_VERSION, _iso(started_at),
             _iso(observed_at), monotonic_seconds, status,
             json.dumps(permissions or {}, sort_keys=True),
             json.dumps(details or {}, sort_keys=True), max(0, int(dropped_events)),
@@ -261,9 +338,10 @@ def record_heartbeat(
         conn.commit()
 
 
-def _event_from_json(conn, item: dict) -> bool:
+def _event_from_json(conn, item: dict, *, attested_machine: Optional[dict] = None) -> bool:
     known = {
-        "source", "event_uuid", "instance_id", "occurred_at", "monotonic_seconds",
+        "source", "machine_id", "machine_name", "platform", "event_uuid",
+        "instance_id", "occurred_at", "monotonic_seconds",
         "app", "bundle_id", "process_id", "window_title", "doc_path",
         "project_path", "volume_path", "idle_seconds", "confidence", "inferred",
     }
@@ -273,6 +351,9 @@ def _event_from_json(conn, item: dict) -> bool:
     inserted = record_event(
         conn, str(item.get("event_type") or "unknown"),
         source=str(item.get("source") or NATIVE_SOURCE),
+        machine_id=_clean((attested_machine or {}).get("machine_id") or item.get("machine_id")),
+        machine_name=_clean((attested_machine or {}).get("machine_name") or item.get("machine_name")),
+        platform=_clean((attested_machine or {}).get("platform") or item.get("platform")),
         event_uuid=_clean(item.get("event_uuid")),
         instance_id=_clean(item.get("instance_id")),
         occurred_at=item.get("occurred_at"),
@@ -332,10 +413,7 @@ def _index_observed_path(conn, raw_path: Optional[str], *,
         )
 
 
-def ingest_spool(conn, base_dir: Optional[Path] = None) -> dict:
-    """Consume complete JSONL records and the native heartbeat atomically."""
-    base = base_dir or _resolve_base_dir()
-    spool = base / SPOOL_RELATIVE_PATH
+def _ingest_event_stream(conn, spool: Path, *, attested_machine: Optional[dict] = None) -> dict:
     imported = 0
     malformed = 0
     offset = 0
@@ -360,7 +438,9 @@ def ingest_spool(conn, base_dir: Optional[Path] = None) -> dict:
                     break
                 try:
                     item = json.loads(line.decode("utf-8"))
-                    if isinstance(item, dict) and _event_from_json(conn, item):
+                    if isinstance(item, dict) and _event_from_json(
+                        conn, item, attested_machine=attested_machine
+                    ):
                         imported += 1
                 except (UnicodeDecodeError, ValueError, TypeError):
                     malformed += 1
@@ -373,27 +453,123 @@ def ingest_spool(conn, base_dir: Optional[Path] = None) -> dict:
             """,
             (str(spool), offset, iso_now()),
         )
+    return {"path": str(spool), "imported": imported,
+            "malformed": malformed, "offset": offset}
 
-    heartbeat_path = base / HEARTBEAT_RELATIVE_PATH
-    if heartbeat_path.exists():
-        try:
-            heartbeat = json.loads(heartbeat_path.read_text(encoding="utf-8"))
-            if isinstance(heartbeat, dict):
-                record_heartbeat(
-                    conn,
-                    source=str(heartbeat.get("source") or NATIVE_SOURCE),
-                    instance_id=str(heartbeat.get("instance_id") or "unknown"),
-                    started_at=heartbeat.get("started_at") or heartbeat.get("observed_at") or iso_now(),
-                    observed_at=heartbeat.get("observed_at"),
-                    monotonic_seconds=heartbeat.get("monotonic_seconds"),
-                    status=str(heartbeat.get("status") or "running"),
-                    permissions=heartbeat.get("permissions"),
-                    details=heartbeat.get("details"),
-                    dropped_events=int(heartbeat.get("dropped_events") or 0),
-                    commit=False,
-                )
-        except (OSError, ValueError, TypeError):
-            malformed += 1
+
+def _ingest_heartbeat_file(
+    conn, heartbeat_path: Path, *, attested_machine: Optional[dict] = None
+) -> int:
+    if not heartbeat_path.exists():
+        return 0
+    try:
+        heartbeat = json.loads(heartbeat_path.read_text(encoding="utf-8"))
+        if not isinstance(heartbeat, dict):
+            return 1
+        machine = attested_machine or heartbeat
+        record_heartbeat(
+            conn,
+            source=str(heartbeat.get("source") or NATIVE_SOURCE),
+            machine_id=_clean(machine.get("machine_id")),
+            machine_name=_clean(machine.get("machine_name")),
+            platform=_clean(machine.get("platform")),
+            instance_id=str(heartbeat.get("instance_id") or "unknown"),
+            started_at=heartbeat.get("started_at") or heartbeat.get("observed_at") or iso_now(),
+            observed_at=heartbeat.get("observed_at"),
+            monotonic_seconds=heartbeat.get("monotonic_seconds"),
+            status=str(heartbeat.get("status") or "running"),
+            permissions=heartbeat.get("permissions"),
+            details=heartbeat.get("details"),
+            dropped_events=int(heartbeat.get("dropped_events") or 0),
+            commit=False,
+        )
+        return 0
+    except (OSError, ValueError, TypeError):
+        return 1
+
+
+def _remote_machine_identity(directory: Path) -> Optional[dict[str, str]]:
+    if directory.is_symlink() or not directory.is_dir() \
+            or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", directory.name):
+        return None
+    raw: dict = {}
+    try:
+        candidate = json.loads((directory / "identity.json").read_text(encoding="utf-8"))
+        if isinstance(candidate, dict):
+            raw = candidate
+    except (OSError, ValueError, TypeError):
+        pass
+    return {
+        "machine_id": directory.name,
+        "machine_name": str(raw.get("machine_name") or directory.name)[:128],
+        "platform": str(raw.get("platform") or "unknown").lower()[:32],
+    }
+
+
+def adopt_legacy_local_identity(conn, *, base_dir: Optional[Path] = None) -> int:
+    """Attach pre-machine-schema evidence to this Mac's persistent identity.
+
+    Remote ingestion did not exist before the machine columns were added, so
+    every ``legacy-local`` row is necessarily evidence from this catalog's
+    Mac. The rewrite is idempotent and prevents one physical Mac from showing
+    up as two computers after upgrade.
+    """
+    identity = local_machine_identity(base_dir)
+    machine_id = identity["machine_id"]
+    if machine_id == "legacy-local":
+        return 0
+    updated = conn.execute(
+        """
+        UPDATE activity_events
+        SET machine_id=?, machine_name=?, platform=?
+        WHERE machine_id='legacy-local'
+        """,
+        (machine_id, identity["machine_name"], identity["platform"]),
+    ).rowcount
+    conn.execute(
+        """
+        DELETE FROM activity_heartbeats AS legacy
+        WHERE legacy.machine_id='legacy-local'
+          AND EXISTS (
+            SELECT 1 FROM activity_heartbeats AS current
+            WHERE current.machine_id=? AND current.source=legacy.source
+          )
+        """,
+        (machine_id,),
+    )
+    conn.execute(
+        """
+        UPDATE activity_heartbeats
+        SET machine_id=?, machine_name=?, platform=?
+        WHERE machine_id='legacy-local'
+        """,
+        (machine_id, identity["machine_name"], identity["platform"]),
+    )
+    return max(0, updated)
+
+
+def ingest_spool(conn, base_dir: Optional[Path] = None) -> dict:
+    """Consume complete local and attested remote JSONL streams atomically."""
+    base = base_dir or _resolve_base_dir()
+    adopted = adopt_legacy_local_identity(conn, base_dir=base)
+    streams = [
+        _ingest_event_stream(conn, base / SPOOL_RELATIVE_PATH)
+    ]
+    malformed = _ingest_heartbeat_file(conn, base / HEARTBEAT_RELATIVE_PATH)
+
+    remote_root = base / REMOTE_SPOOL_RELATIVE_DIR
+    if remote_root.is_dir():
+        for directory in sorted(remote_root.iterdir(), key=lambda path: path.name):
+            machine = _remote_machine_identity(directory)
+            if machine is None:
+                continue
+            streams.append(_ingest_event_stream(
+                conn, directory / "events.jsonl", attested_machine=machine
+            ))
+            malformed += _ingest_heartbeat_file(
+                conn, directory / "heartbeat.json", attested_machine=machine
+            )
+
     pruned = 0
     today_key = date.today().isoformat()
     maintenance = conn.execute(
@@ -409,8 +585,15 @@ def ingest_spool(conn, base_dir: Optional[Path] = None) -> dict:
             ("last_retention_prune", today_key, iso_now()),
         )
     conn.commit()
-    return {"imported": imported, "malformed": malformed,
-            "offset": offset, "pruned": pruned}
+    local_stream = streams[0]
+    return {
+        "imported": sum(item["imported"] for item in streams),
+        "malformed": malformed + sum(item["malformed"] for item in streams),
+        "offset": local_stream["offset"],
+        "streams": streams,
+        "adopted_legacy_events": adopted,
+        "pruned": pruned,
+    }
 
 
 def _overlap_seconds(start: datetime, end: datetime,
@@ -464,7 +647,8 @@ def _legacy_rollup(conn, day: date) -> dict:
 
 
 def activity_rollup(conn, day: date, *, now: Optional[datetime] = None,
-                    ingest: bool = True) -> dict:
+                    ingest: bool = True, machine_id: Optional[str] = None,
+                    include_machines: bool = True) -> dict:
     """Reduce immutable evidence into transparent, day-bounded metrics."""
     if ingest:
         ingest_spool(conn)
@@ -473,19 +657,24 @@ def activity_rollup(conn, day: date, *, now: Optional[datetime] = None,
     upper = lower + timedelta(days=1)
     scan_lower = lower - timedelta(seconds=MAX_OBSERVED_GAP_SECONDS)
     scan_upper = upper + timedelta(seconds=MAX_OBSERVED_GAP_SECONDS)
+    machine_filter = " AND machine_id=?" if machine_id else ""
     rows = conn.execute(
-        """
+        f"""
         SELECT * FROM activity_events
-        WHERE datetime(occurred_at) >= datetime(?) AND datetime(occurred_at) < datetime(?)
-        ORDER BY datetime(occurred_at), id
+        WHERE occurred_at >= ? AND occurred_at < ?
+        {machine_filter}
+        ORDER BY occurred_at, id
         """,
-        (scan_lower.isoformat(), scan_upper.isoformat()),
+        (_iso(scan_lower), _iso(scan_upper), machine_id)
+        if machine_id else (_iso(scan_lower), _iso(scan_upper)),
     ).fetchall()
     snapshots = [row for row in rows if row["event_type"] == "snapshot"]
-    legacy = _legacy_rollup(conn, day)
+    local_machine_id = local_machine_identity()["machine_id"]
+    legacy = _legacy_rollup(conn, day) if machine_id in {None, local_machine_id} else {
+        "total_seconds": 0, "apps": [], "files": [], "projects": [],
+    }
     if not snapshots:
-        settings = activity_settings()
-        return {
+        result = {
             **legacy,
             "engaged_seconds": legacy["total_seconds"],
             "focused_seconds": legacy["total_seconds"],
@@ -502,6 +691,10 @@ def activity_rollup(conn, day: date, *, now: Optional[datetime] = None,
             "watch_roots": {}, "unavailable_roots": [],
             "event_count": len(rows), "mode": "legacy",
         }
+        return _attach_machine_rollups(
+            conn, result, day, now, machine_id=machine_id,
+            include_machines=include_machines,
+        )
 
     observed = engaged = focused = 0.0
     apps: dict[str, float] = {}
@@ -510,11 +703,13 @@ def activity_rollup(conn, day: date, *, now: Optional[datetime] = None,
     # Build source-local intervals first. During migration both collectors may
     # run; a boundary sweep picks one interval (native first) so overlap is
     # never double-counted while older Python evidence remains visible.
-    grouped: dict[tuple[str, str], list] = {}
+    grouped: dict[tuple[str, str, str], list] = {}
     for row in snapshots:
-        grouped.setdefault((row["source"], row["instance_id"] or ""), []).append(row)
+        grouped.setdefault((
+            row["machine_id"], row["source"], row["instance_id"] or ""
+        ), []).append(row)
     segments: list[dict] = []
-    for (source, _instance), source_rows in grouped.items():
+    for (_machine, source, _instance), source_rows in grouped.items():
         source_rows.sort(key=lambda row: (
             row["monotonic_seconds"] is None,
             float(row["monotonic_seconds"] or 0),
@@ -538,7 +733,7 @@ def activity_rollup(conn, day: date, *, now: Optional[datetime] = None,
                 continue
             segments.append({
                 "start": clipped_start, "end": clipped_end, "row": current,
-                "priority": 3 if source == NATIVE_SOURCE else 2,
+                "priority": 3 if source in {NATIVE_SOURCE, WINDOWS_SOURCE} else 2,
             })
     legacy_rows = conn.execute(
         """
@@ -549,7 +744,7 @@ def activity_rollup(conn, day: date, *, now: Optional[datetime] = None,
         """,
         (scan_lower.isoformat(), scan_upper.isoformat()),
     ).fetchall()
-    for row in legacy_rows:
+    for row in legacy_rows if machine_id in {None, local_machine_id} else []:
         start = _local_naive(row["started_at"])
         # Old checkpoints counted the first sample interval even when
         # ended_at equaled started_at. Preserve that evidence during migration.
@@ -561,6 +756,7 @@ def activity_rollup(conn, day: date, *, now: Optional[datetime] = None,
         segments.append({
             "start": clipped_start, "end": clipped_end,
             "row": {
+                "machine_id": local_machine_id,
                 "app": row["app"], "idle_seconds": 0,
                 "doc_path": row["doc_path"],
                 "project_path": None,
@@ -569,20 +765,50 @@ def activity_rollup(conn, day: date, *, now: Optional[datetime] = None,
         })
     boundaries = sorted({point for segment in segments
                          for point in (segment["start"], segment["end"])})
+    # Walk the interval boundaries with a small active set.  The previous
+    # implementation rescanned every segment at every boundary, which made a
+    # normal high-frequency day quadratic (and turned 10k samples into a
+    # multi-second UI stall).  Boundaries contain every start/end point, so a
+    # segment that spans the next boundary pair is exactly one that has
+    # started and whose end is at least that pair's end.
+    ordered_segments = sorted(
+        segments, key=lambda segment: (segment["start"], segment["end"])
+    )
+    active_segments: list[dict] = []
+    next_segment = 0
     for start, end in zip(boundaries, boundaries[1:]):
-        candidates = [segment for segment in segments
-                      if segment["start"] <= start and segment["end"] >= end]
+        while (next_segment < len(ordered_segments)
+               and ordered_segments[next_segment]["start"] <= start):
+            active_segments.append(ordered_segments[next_segment])
+            next_segment += 1
+        active_segments = [
+            segment for segment in active_segments if segment["end"] >= end
+        ]
+        candidates = active_segments
         if not candidates:
             continue
-        chosen = max(candidates, key=lambda segment: segment["priority"])
-        current = chosen["row"]
+        # Deduplicate overlapping collectors on each computer, then union the
+        # computers for wall-clock totals. Per-app attribution deliberately
+        # keeps both sides when Mac and Windows are active at the same time.
+        selected_by_machine: dict[str, dict] = {}
+        for candidate in candidates:
+            candidate_machine = candidate["row"]["machine_id"]
+            selected = selected_by_machine.get(candidate_machine)
+            if selected is None or candidate["priority"] > selected["priority"]:
+                selected_by_machine[candidate_machine] = candidate
+        selected_rows = [candidate["row"] for candidate in selected_by_machine.values()]
         amount = (end - start).total_seconds()
         observed += amount
-        if current["app"]:
+        if any(current["app"] for current in selected_rows):
             focused += amount
-        idle = current["idle_seconds"]
-        if current["app"] and idle is not None and float(idle) < ENGAGED_IDLE_SECONDS:
+        engaged_rows = [
+            current for current in selected_rows
+            if current["app"] and current["idle_seconds"] is not None
+            and float(current["idle_seconds"]) < ENGAGED_IDLE_SECONDS
+        ]
+        if engaged_rows:
             engaged += amount
+        for current in engaged_rows:
             apps[current["app"]] = apps.get(current["app"], 0.0) + amount
             if current["doc_path"]:
                 files[current["doc_path"]] = files.get(current["doc_path"], 0.0) + amount
@@ -600,9 +826,15 @@ def activity_rollup(conn, day: date, *, now: Optional[datetime] = None,
                 default=max(lower, _local_naive(snapshots[0]["occurred_at"])))
     last = max(last_candidates,
                default=min(upper, _local_naive(snapshots[-1]["occurred_at"])))
-    heartbeats = conn.execute(
-        "SELECT * FROM activity_heartbeats ORDER BY datetime(observed_at) DESC"
-    ).fetchall()
+    heartbeat_sql = "SELECT * FROM activity_heartbeats"
+    heartbeat_parameters: tuple = ()
+    if machine_id:
+        heartbeat_sql += " WHERE machine_id=?"
+        heartbeat_parameters = (machine_id,)
+    heartbeat_sql += (
+        " ORDER BY CASE platform WHEN 'macos' THEN 0 ELSE 1 END, observed_at DESC"
+    )
+    heartbeats = conn.execute(heartbeat_sql, heartbeat_parameters).fetchall()
     heartbeat = heartbeats[0] if heartbeats else None
     permissions: dict = {}
     heartbeat_details: dict = {}
@@ -675,7 +907,7 @@ def activity_rollup(conn, day: date, *, now: Optional[datetime] = None,
     work_session = current_work_session(conn, now=now) if day == now.date() else {
         "started_at": None, "ended_at": None, "seconds": 0,
     }
-    return {
+    result = {
         "total_seconds": int(round(engaged)),
         "engaged_seconds": int(round(engaged)),
         "focused_seconds": int(round(focused)),
@@ -700,6 +932,69 @@ def activity_rollup(conn, day: date, *, now: Optional[datetime] = None,
         "work_session_seconds": work_session["seconds"],
         "apps": ranked(apps), "files": ranked(files), "projects": ranked(projects),
     }
+    return _attach_machine_rollups(
+        conn, result, day, now, machine_id=machine_id,
+        include_machines=include_machines,
+    )
+
+
+def _attach_machine_rollups(
+    conn, result: dict, day: date, now: datetime, *,
+    machine_id: Optional[str], include_machines: bool,
+) -> dict:
+    lower = _iso(datetime.combine(day, datetime.min.time()))
+    upper = _iso(datetime.combine(day, datetime.min.time()) + timedelta(days=1))
+    if machine_id:
+        identity = conn.execute(
+            """
+            SELECT machine_id, machine_name, platform
+            FROM activity_events WHERE machine_id=?
+            ORDER BY occurred_at DESC LIMIT 1
+            """,
+            (machine_id,),
+        ).fetchone() or conn.execute(
+            """
+            SELECT machine_id, machine_name, platform
+            FROM activity_heartbeats WHERE machine_id=?
+            ORDER BY observed_at DESC LIMIT 1
+            """,
+            (machine_id,),
+        ).fetchone()
+        result["machine_id"] = machine_id
+        result["machine_name"] = (
+            identity["machine_name"] if identity and identity["machine_name"] else machine_id
+        )
+        result["platform"] = (
+            identity["platform"] if identity and identity["platform"] else "unknown"
+        )
+        return result
+
+    if not include_machines:
+        return result
+    machine_rows = conn.execute(
+        """
+        SELECT machine_id FROM activity_events
+        WHERE occurred_at>=? AND occurred_at<?
+        UNION
+        SELECT machine_id FROM activity_heartbeats
+        WHERE observed_at>=? AND observed_at<?
+        """,
+        (lower, upper, lower, upper),
+    ).fetchall()
+    machines = [
+        activity_rollup(
+            conn, day, now=now, ingest=False, machine_id=row["machine_id"],
+            include_machines=False,
+        )
+        for row in machine_rows if row["machine_id"]
+    ]
+    machines.sort(key=lambda item: (
+        -int(item.get("observed_seconds") or 0),
+        str(item.get("machine_name") or item.get("machine_id") or "").lower(),
+    ))
+    result["machines"] = machines
+    result["machine_count"] = len(machines)
+    return result
 
 
 def current_work_session(conn, *, now: Optional[datetime] = None) -> dict:
@@ -710,15 +1005,15 @@ def current_work_session(conn, *, now: Optional[datetime] = None) -> dict:
     rows = conn.execute(
         """
         SELECT occurred_at, event_type FROM activity_events
-        WHERE datetime(occurred_at) >= datetime(?) AND datetime(occurred_at) <= datetime(?)
+        WHERE occurred_at >= ? AND occurred_at <= ?
           AND event_type IN (
             'snapshot','app_activated','input','command_start','command_end',
             'file_changed','screen_capture','inferred_activity','collector_started',
             'session_start','session_end'
           )
-        ORDER BY datetime(occurred_at)
+        ORDER BY occurred_at
         """,
-        (lower.isoformat(), now.isoformat()),
+        (_iso(lower), _iso(now)),
     ).fetchall()
     points.extend(_local_naive(row["occurred_at"]) for row in rows)
     sessions = conn.execute(
@@ -734,7 +1029,7 @@ def current_work_session(conn, *, now: Optional[datetime] = None) -> dict:
         points.append(max(_local_naive(row["ended_at"]),
                           start + timedelta(seconds=max(0, int(row["seconds"])))))
     heartbeat = conn.execute(
-        "SELECT observed_at FROM activity_heartbeats ORDER BY datetime(observed_at) DESC LIMIT 1"
+        "SELECT observed_at FROM activity_heartbeats ORDER BY observed_at DESC LIMIT 1"
     ).fetchone()
     if heartbeat:
         heartbeat_at = _local_naive(heartbeat["observed_at"])
@@ -747,10 +1042,10 @@ def current_work_session(conn, *, now: Optional[datetime] = None) -> dict:
         """
         SELECT event_type, occurred_at FROM activity_events
         WHERE event_type IN ('session_start','session_end')
-          AND datetime(occurred_at) <= datetime(?)
-        ORDER BY datetime(occurred_at) DESC LIMIT 1
+          AND occurred_at <= ?
+        ORDER BY occurred_at DESC LIMIT 1
         """,
-        (now.isoformat(),),
+        (_iso(now),),
     ).fetchone()
     manual_start = None
     if manual and manual["event_type"] == "session_start":
@@ -877,8 +1172,8 @@ def prune_activity(conn, *, retention_days: Optional[int] = None) -> int:
     days = int(retention_days or activity_settings().get("retention_days", 90))
     cutoff = datetime.now() - timedelta(days=max(1, days))
     cur = conn.execute(
-        "DELETE FROM activity_events WHERE datetime(occurred_at) < datetime(?)",
-        (cutoff.isoformat(),),
+        "DELETE FROM activity_events WHERE occurred_at < ?",
+        (_iso(cutoff),),
     )
     screen_dir = _resolve_base_dir() / "activity" / "screens"
     cutoff_timestamp = cutoff.timestamp()
@@ -978,7 +1273,7 @@ def activity_status(conn) -> dict:
     today = activity_rollup(conn, date.today(), ingest=False)
     heartbeats = []
     for row in conn.execute(
-        "SELECT * FROM activity_heartbeats ORDER BY datetime(observed_at) DESC"
+        "SELECT * FROM activity_heartbeats ORDER BY observed_at DESC"
     ).fetchall():
         item = dict(row)
         for key in ("permissions", "details"):
@@ -991,7 +1286,7 @@ def activity_status(conn) -> dict:
         """
         SELECT volume_path, event_type, occurred_at, payload
         FROM activity_events WHERE event_type IN ('volume_mounted','volume_unmounted')
-        ORDER BY datetime(occurred_at) DESC LIMIT 30
+        ORDER BY occurred_at DESC LIMIT 30
         """
     ).fetchall()]
     return {
@@ -1065,6 +1360,16 @@ def uninstall_bundled_collector() -> bool:
 
 
 def collector_launch_status() -> dict:
+    if os.environ.get("LIST_APP_STORE") == "1":
+        # The Store build registers its bundled agent through SMAppService.
+        # A sandboxed backend must not execute launchctl, and the live
+        # heartbeat/coverage fields remain the authoritative health signal.
+        return {
+            "label": "com.agewellepm.list.activity-collector",
+            "state": "managed_by_app",
+            "pid": None,
+            "plist": None,
+        }
     result = subprocess.run(
         ["launchctl", "print", f"{_launchctl_domain()}/{DEV_AGENT_LABEL}"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10,

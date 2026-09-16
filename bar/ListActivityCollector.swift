@@ -8,11 +8,51 @@ import ScreenCaptureKit
 private let collectorVersion = "1"
 private let sourceName = "list-native"
 private let sampleInterval: TimeInterval = 5
+private let listAppGroup = "group.com.agewellepm.list"
+private let authorizedFolderBookmarksKey = "list.store.authorized-folders.v1"
 
 private func iso8601(_ date: Date = Date()) -> String {
     let formatter = ISO8601DateFormatter()
     formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     return formatter.string(from: date)
+}
+
+private struct ActivityMachineIdentity {
+    let id: String
+    let name: String
+    let platform: String
+
+    static func load(from url: URL) -> ActivityMachineIdentity {
+        if let data = try? Data(contentsOf: url),
+           let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let id = raw["machine_id"] as? String, !id.isEmpty {
+            return ActivityMachineIdentity(
+                id: id,
+                name: (raw["machine_name"] as? String) ?? ProcessInfo.processInfo.hostName,
+                platform: (raw["platform"] as? String) ?? "macos"
+            )
+        }
+        let host = ProcessInfo.processInfo.hostName.replacingOccurrences(
+            of: ".local", with: "", options: [.anchored, .backwards]
+        )
+        let identity = ActivityMachineIdentity(
+            id: "macos-\(UUID().uuidString.lowercased())",
+            name: host.isEmpty ? "This Mac" : host,
+            platform: "macos"
+        )
+        let object: [String: String] = [
+            "machine_id": identity.id,
+            "machine_name": identity.name,
+            "platform": identity.platform,
+        ]
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        if let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) {
+            try? data.write(to: url, options: [.atomic])
+        }
+        return identity
+    }
 }
 
 private struct ActivityPolicy {
@@ -131,9 +171,11 @@ final class ActivityCollector {
     private let spoolURL: URL
     private let heartbeatURL: URL
     private let configURL: URL
+    private let machine: ActivityMachineIdentity
     private var policy: ActivityPolicy
     private var timer: Timer?
     private var inputMonitor: Any?
+    private var scopedFolderURLs: [URL] = []
     private var fileMonitors: [FileEventMonitor] = []
     private let fileMonitorLock = NSLock()
     private var droppedEvents = 0
@@ -149,19 +191,31 @@ final class ActivityCollector {
 
     init() {
         let explicit = ProcessInfo.processInfo.environment["FILE_MEMORY_BASE_DIR"]
+        let appStoreBuild = (Bundle.main.object(
+            forInfoDictionaryKey: "LISTAppStoreBuild"
+        ) as? Bool) == true
+        let groupedBase = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: listAppGroup
+        )?.appendingPathComponent("Library/Application Support/List", isDirectory: true)
         let basePath = explicit?.isEmpty == false
-            ? explicit! : NSString(string: "~/.file_memory").expandingTildeInPath
+            ? explicit!
+            : (appStoreBuild ? groupedBase?.path : nil)
+                ?? NSString(string: "~/.file_memory").expandingTildeInPath
         baseURL = URL(fileURLWithPath: basePath, isDirectory: true)
         activityURL = baseURL.appendingPathComponent("activity", isDirectory: true)
         spoolURL = activityURL.appendingPathComponent("activity-events.jsonl")
         heartbeatURL = activityURL.appendingPathComponent("collector-heartbeat.json")
         configURL = baseURL.appendingPathComponent("config.json")
+        machine = ActivityMachineIdentity.load(
+            from: activityURL.appendingPathComponent("machine-identity.json")
+        )
         policy = ActivityPolicy.load(from: configURL)
     }
 
     func start() {
         NSApplication.shared.setActivationPolicy(.prohibited)
         try? fileManager.createDirectory(at: activityURL, withIntermediateDirectories: true)
+        activateStoreFolderGrants()
         requestNeededPermissions()
         installWorkspaceObservers()
         installInputMonitor()
@@ -177,6 +231,25 @@ final class ActivityCollector {
             [weak self] _ in self?.sample()
         }
         RunLoop.main.run()
+    }
+
+    private func activateStoreFolderGrants() {
+        guard (Bundle.main.object(forInfoDictionaryKey: "LISTAppStoreBuild") as? Bool) == true,
+              let defaults = UserDefaults(suiteName: listAppGroup) else { return }
+        policy.watchExternalVolumes = false
+        policy.watchRoots = []
+        let bookmarks = defaults.array(forKey: authorizedFolderBookmarksKey) as? [Data] ?? []
+        for bookmark in bookmarks {
+            var stale = false
+            guard let url = try? URL(
+                resolvingBookmarkData: bookmark,
+                options: [.withSecurityScope],
+                relativeTo: nil,
+                bookmarkDataIsStale: &stale
+            ), url.startAccessingSecurityScopedResource() else { continue }
+            scopedFolderURLs.append(url)
+            policy.watchRoots.append(url.path)
+        }
     }
 
     private func requestNeededPermissions() {
@@ -350,6 +423,9 @@ final class ActivityCollector {
         fileMonitorLock.unlock()
         let object: [String: Any] = [
             "source": sourceName,
+            "machine_id": machine.id,
+            "machine_name": machine.name,
+            "platform": machine.platform,
             "instance_id": instanceID,
             "collector_version": collectorVersion,
             "started_at": iso8601(startedAt),
@@ -382,6 +458,9 @@ final class ActivityCollector {
         var object: [String: Any] = [
             "event_uuid": UUID().uuidString,
             "source": sourceName,
+            "machine_id": machine.id,
+            "machine_name": machine.name,
+            "platform": machine.platform,
             "instance_id": instanceID,
             "event_type": type,
             "occurred_at": iso8601(),
@@ -533,4 +612,9 @@ final class ActivityCollector {
     }
 }
 
-ActivityCollector().start()
+@main
+struct ListActivityCollectorMain {
+    static func main() {
+        ActivityCollector().start()
+    }
+}

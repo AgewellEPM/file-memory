@@ -731,6 +731,10 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_activity.add_argument(
         "action", choices=["status", "install", "uninstall", "pause", "resume",
                           "session-start", "session-end", "settings", "ingest", "prune",
+                          "remote-receive",
+                          "bridge-status", "bridge-prepare", "bridge-start", "bridge-stop",
+                          "bridge-install", "bridge-uninstall", "windows-bundle",
+                          "windows-serve-install",
                           "install-shell", "uninstall-shell", "command-start", "command-end",
                           "terminal-scan", "terminal-install", "terminal-uninstall"]
     )
@@ -752,6 +756,12 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
     p_activity.add_argument("--status", type=int)
     p_activity.add_argument("--pid", type=int)
     p_activity.add_argument("--tty", default="")
+    p_activity.add_argument("--machine-id", default="")
+    p_activity.add_argument("--machine-name", default="")
+    p_activity.add_argument("--platform", default="windows")
+    p_activity.add_argument("--port", type=int, default=49224)
+    p_activity.add_argument("--install-port", type=int, default=49323)
+    p_activity.add_argument("--timeout", type=int, default=120)
     p_activity.set_defaults(func=cmd_activity)
 
     p_hours = subparsers.add_parser("hours", help="Tracked time rollups: per project, app, file.")
@@ -878,6 +888,34 @@ def main() -> None:
     if not args.command:
         args.command = "repl"
         args.func = run_repl
+
+    if os.environ.get("LIST_APP_STORE") == "1":
+        blocked_commands = {
+            "agent", "bar", "launcher", "mcp", "repl", "track", "ui", "watch",
+        }
+        if args.command in blocked_commands:
+            raise SystemExit(
+                f"{args.command} is unavailable in the sandboxed App Store edition"
+            )
+        if args.command == "activity" and getattr(args, "action", "") in {
+            "install", "uninstall", "install-shell", "uninstall-shell",
+            "terminal-install", "terminal-uninstall", "terminal-scan",
+        }:
+            raise SystemExit(
+                "Background and shell installation is managed by the App Store application"
+            )
+        if args.command == "models" and getattr(args, "action", "") == "use" \
+                and getattr(args, "provider", None) != "local":
+            raise SystemExit(
+                "The App Store edition supports the on-device local provider only"
+            )
+        if args.command == "journal" and (
+            getattr(args, "install_daily", False)
+            or getattr(args, "uninstall_daily", False)
+        ):
+            raise SystemExit(
+                "Daily launch agents are unavailable in the sandboxed App Store edition"
+            )
 
     _configure_base_dir_if_missing(
         getattr(args, "base_dir", None),

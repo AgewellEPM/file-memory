@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import plistlib
+import sqlite3
 import sys
 import unittest
 from datetime import date as _date, datetime as _dt, timedelta as _td
@@ -16,12 +17,57 @@ sys.path.insert(0, str(PROJECT_DIR))
 
 from _helpers import BaseDirTestCase  # noqa: E402
 import file_memory_activity as activity  # noqa: E402
+import file_memory_activity_remote as activity_remote  # noqa: E402
 import file_memory_journal  # noqa: E402
 import file_memory_tracker as tracker  # noqa: E402
 from file_memory_storage import ensure_db, remember_file  # noqa: E402
 
 
 class TestActivityTracker(BaseDirTestCase):
+    def test_existing_activity_schema_migrates_without_losing_evidence(self) -> None:
+        database = self.tmp / "base" / "catalog.sqlite"
+        database.parent.mkdir(parents=True)
+        legacy = sqlite3.connect(database)
+        legacy.executescript(
+            """
+            CREATE TABLE activity_events(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,event_uuid TEXT UNIQUE,source TEXT,
+                instance_id TEXT,event_type TEXT,occurred_at TEXT,monotonic_seconds REAL,
+                app TEXT,bundle_id TEXT,process_id INTEGER,window_title TEXT,doc_path TEXT,
+                project_path TEXT,volume_path TEXT,idle_seconds REAL,confidence REAL,
+                inferred INTEGER,payload TEXT,created_at TEXT
+            );
+            CREATE TABLE activity_heartbeats(
+                source TEXT PRIMARY KEY,instance_id TEXT,collector_version TEXT,
+                started_at TEXT,observed_at TEXT,monotonic_seconds REAL,status TEXT,
+                permissions TEXT,details TEXT,dropped_events INTEGER
+            );
+            INSERT INTO activity_events(
+                event_uuid,source,event_type,occurred_at,confidence,inferred,payload,created_at
+            ) VALUES('legacy-event','list-native','snapshot','2026-08-10T10:00:00',1,0,'{}','2026-08-10T10:00:00');
+            INSERT INTO activity_heartbeats VALUES(
+                'list-native','old','1','2026-08-10T09:00:00','2026-08-10T10:00:00',1,
+                'running','{}','{}',0
+            );
+            """
+        )
+        legacy.commit()
+        legacy.close()
+        conn = ensure_db()
+        event = conn.execute(
+            "SELECT event_uuid,machine_id,platform FROM activity_events"
+        ).fetchone()
+        self.assertEqual(tuple(event), ("legacy-event", "legacy-local", "unknown"))
+        heartbeat = conn.execute(
+            "SELECT source,machine_id,platform FROM activity_heartbeats"
+        ).fetchone()
+        self.assertEqual(tuple(heartbeat), ("list-native", "legacy-local", "unknown"))
+        primary = {
+            row["name"] for row in conn.execute("PRAGMA table_info(activity_heartbeats)")
+            if row["pk"]
+        }
+        self.assertEqual(primary, {"machine_id", "source"})
+
     def test_coalescer_builds_sessions_and_respects_idle(self) -> None:
         c = tracker.Coalescer(interval=15, idle_limit=150)
         t0 = _dt(2026, 8, 4, 10, 0, 0)
@@ -150,6 +196,40 @@ class TestActivityTracker(BaseDirTestCase):
         self.assertEqual(rollup["observed_seconds"], 10)
         self.assertEqual(rollup["engaged_seconds"], 10)
 
+    def test_overlapping_machines_are_preserved_without_double_counting_the_day(self) -> None:
+        conn = ensure_db()
+        t0 = _dt(2026, 8, 10, 12, 0, 0)
+        machines = (
+            ("mac-one", "Luke's Mac", "macos", activity.NATIVE_SOURCE, "Xcode"),
+            ("win11-one", "Windows 11", "windows", activity.WINDOWS_SOURCE, "PowerShell"),
+        )
+        for machine_id, machine_name, platform, source, app in machines:
+            for seconds in (0, 5, 10):
+                activity.record_event(
+                    conn, "snapshot", source=source, instance_id=source,
+                    machine_id=machine_id, machine_name=machine_name, platform=platform,
+                    occurred_at=t0 + _td(seconds=seconds), app=app, idle_seconds=0,
+                )
+            activity.record_heartbeat(
+                conn, source=source, instance_id=source, machine_id=machine_id,
+                machine_name=machine_name, platform=platform, started_at=t0,
+                observed_at=t0 + _td(seconds=10), status="running",
+            )
+
+        rollup = activity.activity_rollup(
+            conn, t0.date(), now=t0 + _td(seconds=10), ingest=False
+        )
+        self.assertEqual(rollup["observed_seconds"], 10)
+        self.assertEqual(rollup["engaged_seconds"], 10)
+        self.assertEqual(dict(rollup["apps"]), {"Xcode": 10, "PowerShell": 10})
+        self.assertEqual(rollup["machine_count"], 2)
+        by_machine = {item["machine_id"]: item for item in rollup["machines"]}
+        self.assertEqual(by_machine["mac-one"]["engaged_seconds"], 10)
+        self.assertEqual(by_machine["win11-one"]["engaged_seconds"], 10)
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM activity_heartbeats").fetchone()[0], 2
+        )
+
     def test_monotonic_time_survives_wall_clock_change(self) -> None:
         conn = ensure_db()
         day = _date(2026, 8, 10)
@@ -213,6 +293,65 @@ class TestActivityTracker(BaseDirTestCase):
             handle.write("\n")
         self.assertEqual(activity.ingest_spool(conn)["imported"], 1)
         self.assertEqual(activity.ingest_spool(conn)["imported"], 0)
+
+    def test_remote_spool_uses_host_attested_machine_identity(self) -> None:
+        conn = ensure_db()
+        machine_dir = (
+            self.tmp / "base" / activity.REMOTE_SPOOL_RELATIVE_DIR / "legacy.win11"
+        )
+        machine_dir.mkdir(parents=True)
+        (machine_dir / "identity.json").write_text(json.dumps({
+            "machine_name": "Windows 11", "platform": "windows",
+        }), encoding="utf-8")
+        (machine_dir / "events.jsonl").write_text(json.dumps({
+            "event_uuid": "remote-fixed", "event_type": "snapshot",
+            "machine_id": "spoofed", "machine_name": "Spoofed",
+            "platform": "plan9", "source": activity.WINDOWS_SOURCE,
+            "occurred_at": "2026-08-10T10:00:00", "app": "Notepad",
+            "idle_seconds": 0,
+        }) + "\n", encoding="utf-8")
+        result = activity.ingest_spool(conn)
+        self.assertEqual(result["imported"], 1)
+        row = conn.execute(
+            "SELECT machine_id,machine_name,platform FROM activity_events "
+            "WHERE event_uuid='remote-fixed'"
+        ).fetchone()
+        self.assertEqual(tuple(row), ("legacy.win11", "Windows 11", "windows"))
+
+    def test_remote_receiver_validates_and_persists_a_bounded_batch(self) -> None:
+        batch = {
+            "schema": activity_remote.BATCH_SCHEMA,
+            "events": [{
+                "event_uuid": "win-event-1", "event_type": "snapshot",
+                "occurred_at": "2026-08-10T10:00:00.1234567-04:00",
+                "instance_id": "collector-one", "app": "Notepad",
+                "window_title": "notes.txt - Notepad", "idle_seconds": 2,
+            }],
+            "heartbeat": {
+                "instance_id": "collector-one", "started_at": "2026-08-10T09:00:00-04:00",
+                "observed_at": "2026-08-10T10:00:00-04:00", "status": "running",
+            },
+        }
+        receipt = activity_remote.receive_remote_batch(
+            "legacy.win11", "Windows 11", "windows",
+            json.dumps(batch).encode(), base_dir=self.tmp / "base",
+        )
+        self.assertEqual(receipt["accepted_events"], 1)
+        conn = ensure_db()
+        self.assertEqual(activity.ingest_spool(conn)["imported"], 1)
+        row = conn.execute(
+            "SELECT machine_id,machine_name,platform,source,app FROM activity_events "
+            "WHERE event_uuid='win-event-1'"
+        ).fetchone()
+        self.assertEqual(
+            tuple(row), ("legacy.win11", "Windows 11", "windows", "list-windows", "Notepad")
+        )
+        batch["events"][0]["event_type"] = "run_arbitrary_program"
+        with self.assertRaises(activity_remote.RemoteActivityError):
+            activity_remote.receive_remote_batch(
+                "legacy.win11", "Windows 11", "windows",
+                json.dumps(batch).encode(), base_dir=self.tmp / "base",
+            )
 
     def test_shell_integration_is_installable_and_removable(self) -> None:
         rc = self.tmp / ".zshrc"

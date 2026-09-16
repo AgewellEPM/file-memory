@@ -71,6 +71,50 @@ def cmd_activity(args: argparse.Namespace) -> None:
     if action == "ingest":
         print(_json.dumps(ingest_spool(conn), ensure_ascii=False))
         return
+    if action == "remote-receive":
+        from file_memory_activity_remote import receive_from_stream
+
+        receipt = receive_from_stream(
+            args.machine_id, args.machine_name or args.machine_id, args.platform
+        )
+        print(_json.dumps(receipt, ensure_ascii=False, sort_keys=True))
+        return
+    if action == "windows-serve-install":
+        from file_memory_activity_install import serve_windows_install
+
+        payload = serve_windows_install(
+            args.machine_id, args.machine_name or args.machine_id,
+            port=args.install_port, timeout=args.timeout,
+        )
+        print(_json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        return
+    if action.startswith("bridge-") or action == "windows-bundle":
+        from file_memory_activity_bridge import (
+            bridge_status, build_windows_bundle, install_bridge_agent,
+            prepare_bridge_machine, start_bridge, stop_bridge, uninstall_bridge_agent,
+        )
+
+        keywords = {"port": args.port}
+        if action == "bridge-status":
+            payload = bridge_status(**keywords)
+        elif action == "bridge-prepare":
+            payload = prepare_bridge_machine(
+                args.machine_id, args.machine_name or args.machine_id, **keywords
+            )
+        elif action == "bridge-start":
+            payload = start_bridge(**keywords)
+        elif action == "bridge-stop":
+            payload = stop_bridge(**keywords)
+        elif action == "bridge-install":
+            payload = {"launch_agent": str(install_bridge_agent(**keywords))}
+        elif action == "bridge-uninstall":
+            payload = {"removed": uninstall_bridge_agent(**keywords)}
+        else:
+            payload = {"bundle": str(build_windows_bundle(
+                args.machine_id, args.machine_name or args.machine_id, **keywords
+            ))}
+        print(_json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        return
     if action == "terminal-scan":
         from file_memory_terminal import scan_recent
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -178,6 +179,8 @@ def _build_ask_prompt(query: str, entries: list[sqlite3.Row]) -> str:
 
 
 def _pick_ollama_model(explicit: Optional[str]) -> Optional[str]:
+    if os.environ.get("LIST_APP_STORE") == "1":
+        return explicit or DEFAULT_OLLAMA_MODEL
     if not shutil.which("ollama"):
         return None
     if explicit:
@@ -205,6 +208,10 @@ def _pick_ollama_model(explicit: Optional[str]) -> Optional[str]:
 
 
 def _ollama_summarize(query: str, entries: list[sqlite3.Row], model: Optional[str] = None) -> Optional[str]:
+    if os.environ.get("LIST_APP_STORE") == "1":
+        # The universal provider layer talks to local Ollama over HTTP. This
+        # older CLI fallback is intentionally unavailable in the sandbox.
+        return None
     model_name = _pick_ollama_model(model)
     if not model_name:
         model_name = DEFAULT_OLLAMA_MODEL

@@ -7,8 +7,10 @@ Extracted from file_memory_storage.py. Leaf module: imports only stdlib +
 file_memory_config; file_memory_storage re-exports these names."""
 
 from pathlib import Path
+import ctypes
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from typing import Optional
@@ -42,6 +44,10 @@ def preview_cache_path(path: Path) -> Path:
 
 def ensure_preview_cache(path: Path) -> Optional[Path]:
     """Create a bounded PNG preview without changing the original file."""
+    if os.environ.get("LIST_APP_STORE") == "1":
+        # Store builds render authorized image URLs directly. They must not
+        # launch /usr/bin/sips from inside the sandbox.
+        return None
     if path.suffix.lower() not in PREVIEW_IMAGE_EXTS or not path.is_file():
         return None
     target = preview_cache_path(path)
@@ -73,22 +79,66 @@ def ensure_preview_cache(path: Path) -> Optional[Path]:
 FINDER_TAGS_XATTR = "com.apple.metadata:_kMDItemUserTags"
 
 
+def _get_xattr(path: Path, attr: str) -> bytes:
+    if hasattr(os, "getxattr"):
+        return os.getxattr(path, attr)
+    if sys.platform != "darwin":
+        raise OSError("extended attributes are unavailable")
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    getxattr = libc.getxattr
+    getxattr.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p,
+        ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int,
+    ]
+    getxattr.restype = ctypes.c_ssize_t
+    encoded_path = os.fsencode(path)
+    encoded_attr = attr.encode("utf-8")
+    size = getxattr(encoded_path, encoded_attr, None, 0, 0, 0)
+    if size < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(path))
+    if size == 0:
+        return b""
+    buffer = ctypes.create_string_buffer(size)
+    actual = getxattr(encoded_path, encoded_attr, buffer, size, 0, 0)
+    if actual < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(path))
+    return buffer.raw[:actual]
+
+
+def _set_xattr(path: Path, attr: str, value: bytes) -> None:
+    if hasattr(os, "setxattr"):
+        os.setxattr(path, attr, value)
+        return
+    if sys.platform != "darwin":
+        raise OSError("extended attributes are unavailable")
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    setxattr = libc.setxattr
+    setxattr.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p,
+        ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int,
+    ]
+    setxattr.restype = ctypes.c_int
+    buffer = ctypes.create_string_buffer(value)
+    result = setxattr(
+        os.fsencode(path), attr.encode("utf-8"), buffer, len(value), 0, 0
+    )
+    if result != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(path))
+
+
 def _read_finder_tags(path: Path) -> list[str]:
     try:
-        out = subprocess.run(
-            ["xattr", "-px", FINDER_TAGS_XATTR, str(path)],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=5,
-        ).stdout
         import plistlib
 
-        data = bytes.fromhex("".join(out.split()))
+        data = _get_xattr(path, FINDER_TAGS_XATTR)
         tags = plistlib.loads(data)
         return [str(t) for t in tags] if isinstance(tags, list) else []
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError, ValueError):
+    except (OSError, ValueError, plistlib.InvalidFileException):
         return []
 
 
@@ -114,30 +164,18 @@ def publish_finder_tags(path: Path, tags_csv: str) -> bool:
         import plistlib
 
         blob = plistlib.dumps(merged, fmt=plistlib.FMT_BINARY)
-        subprocess.run(
-            ["xattr", "-wx", FINDER_TAGS_XATTR, blob.hex(), str(path)],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            timeout=5,
-        )
+        _set_xattr(path, FINDER_TAGS_XATTR, blob)
         return True
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
+    except OSError as exc:
         print(f"[file_memory] WARNING: could not write Finder tags on {path}: {exc}", file=sys.stderr)
         return False
 
 
 def xattr_get(path: Path, attr: str) -> Optional[str]:
     try:
-        out = subprocess.run(
-            ["xattr", "-p", attr, str(path)],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        ).stdout.strip()
+        out = _get_xattr(path, attr).decode("utf-8", errors="replace").strip()
         return out if out else None
-    except (subprocess.CalledProcessError, FileNotFoundError):
+    except OSError:
         return None
 
 

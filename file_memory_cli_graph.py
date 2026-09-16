@@ -94,7 +94,8 @@ def cmd_stats(args: argparse.Namespace) -> None:
     from file_memory_git import discover_active_projects
 
     payload["active_projects"] = [
-        {"name": p["name"], "count": p["commits"]} for p in discover_active_projects()
+        {"name": p["name"], "count": p["commits"], "path": p["path"]}
+        for p in discover_active_projects()
     ]
     if getattr(args, "json", False):
         print(_json.dumps(payload, ensure_ascii=False, default=str))

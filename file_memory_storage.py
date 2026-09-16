@@ -42,6 +42,97 @@ def ensure_entries_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE entries ADD COLUMN origin TEXT")
 
 
+def ensure_activity_schema(conn: sqlite3.Connection) -> None:
+    """Migrate activity evidence to the machine-aware v2 layout in place.
+
+    Existing installs only identified the collector process. That made two
+    computers look like competing collectors, so overlapping Windows and Mac
+    evidence could be discarded by the day reducer. Preserve those rows as
+    legacy-local evidence and make machine identity part of every new fact.
+    """
+    event_columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(activity_events)").fetchall()
+    }
+    event_migrations = {
+        "machine_id": (
+            "ALTER TABLE activity_events ADD COLUMN machine_id TEXT "
+            "NOT NULL DEFAULT 'legacy-local'"
+        ),
+        "machine_name": "ALTER TABLE activity_events ADD COLUMN machine_name TEXT",
+        "platform": (
+            "ALTER TABLE activity_events ADD COLUMN platform TEXT "
+            "NOT NULL DEFAULT 'unknown'"
+        ),
+    }
+    for column, statement in event_migrations.items():
+        if column not in event_columns:
+            conn.execute(statement)
+
+    heartbeat_info = conn.execute("PRAGMA table_info(activity_heartbeats)").fetchall()
+    heartbeat_columns = {row["name"] for row in heartbeat_info}
+    heartbeat_primary_key = {
+        row["name"] for row in heartbeat_info if int(row["pk"] or 0) > 0
+    }
+    if heartbeat_columns and (
+        not {"machine_id", "machine_name", "platform"}.issubset(heartbeat_columns)
+        or heartbeat_primary_key != {"machine_id", "source"}
+    ):
+        machine_id = (
+            "COALESCE(NULLIF(machine_id,''),'legacy-local')"
+            if "machine_id" in heartbeat_columns else "'legacy-local'"
+        )
+        machine_name = "machine_name" if "machine_name" in heartbeat_columns else "NULL"
+        platform = (
+            "COALESCE(NULLIF(platform,''),'unknown')"
+            if "platform" in heartbeat_columns else "'unknown'"
+        )
+        conn.execute("DROP TABLE IF EXISTS activity_heartbeats_v2")
+        conn.execute(
+            """
+            CREATE TABLE activity_heartbeats_v2 (
+                machine_id TEXT NOT NULL,
+                machine_name TEXT,
+                platform TEXT NOT NULL DEFAULT 'unknown',
+                source TEXT NOT NULL,
+                instance_id TEXT,
+                collector_version TEXT,
+                started_at TEXT NOT NULL,
+                observed_at TEXT NOT NULL,
+                monotonic_seconds REAL,
+                status TEXT NOT NULL,
+                permissions TEXT,
+                details TEXT,
+                dropped_events INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(machine_id, source)
+            )
+            """
+        )
+        conn.execute(
+            f"""
+            INSERT INTO activity_heartbeats_v2(
+                machine_id, machine_name, platform, source, instance_id,
+                collector_version, started_at, observed_at, monotonic_seconds,
+                status, permissions, details, dropped_events
+            )
+            SELECT {machine_id}, {machine_name}, {platform}, source, instance_id,
+                   collector_version, started_at, observed_at, monotonic_seconds,
+                   status, permissions, details, dropped_events
+            FROM activity_heartbeats
+            """
+        )
+        conn.execute("DROP TABLE activity_heartbeats")
+        conn.execute("ALTER TABLE activity_heartbeats_v2 RENAME TO activity_heartbeats")
+
+    conn.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS idx_activity_events_machine_time
+            ON activity_events(machine_id, occurred_at);
+        CREATE INDEX IF NOT EXISTS idx_activity_heartbeats_observed
+            ON activity_heartbeats(observed_at);
+        """
+    )
+
+
 def _ensure_node_columns(conn: sqlite3.Connection) -> None:
     existing = {row["name"] for row in conn.execute("PRAGMA table_info(memory_nodes)").fetchall()}
     if not existing:
@@ -187,6 +278,9 @@ def ensure_db() -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS activity_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             event_uuid TEXT NOT NULL UNIQUE,
+            machine_id TEXT NOT NULL DEFAULT 'legacy-local',
+            machine_name TEXT,
+            platform TEXT NOT NULL DEFAULT 'unknown',
             source TEXT NOT NULL,
             instance_id TEXT,
             event_type TEXT NOT NULL,
@@ -215,7 +309,10 @@ def ensure_db() -> sqlite3.Connection:
             ON activity_events(source, occurred_at);
 
         CREATE TABLE IF NOT EXISTS activity_heartbeats (
-            source TEXT PRIMARY KEY,
+            machine_id TEXT NOT NULL,
+            machine_name TEXT,
+            platform TEXT NOT NULL DEFAULT 'unknown',
+            source TEXT NOT NULL,
             instance_id TEXT,
             collector_version TEXT,
             started_at TEXT NOT NULL,
@@ -224,7 +321,8 @@ def ensure_db() -> sqlite3.Connection:
             status TEXT NOT NULL,
             permissions TEXT,
             details TEXT,
-            dropped_events INTEGER NOT NULL DEFAULT 0
+            dropped_events INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(machine_id, source)
         );
 
         CREATE TABLE IF NOT EXISTS activity_ingest_state (
@@ -255,6 +353,7 @@ def ensure_db() -> sqlite3.Connection:
         """
     )
     ensure_entries_schema(conn)
+    ensure_activity_schema(conn)
     ensure_graph_schema(conn)
     conn.commit()
     return conn

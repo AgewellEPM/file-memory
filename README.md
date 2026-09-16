@@ -7,6 +7,10 @@
 > product or brand. See [docs/LIST_BUILD.md](docs/LIST_BUILD.md) for the current
 > architecture, safety boundary, and honest platform status.
 
+The sandboxed, self-contained Mac App Store build and its account-side launch
+checklist are documented in
+[docs/APP_STORE_SUBMISSION.md](docs/APP_STORE_SUBMISSION.md).
+
 `file_memory` is a lightweight macOS-friendly script that does two things:
 
 1) indexes files and keeps a local catalog, and

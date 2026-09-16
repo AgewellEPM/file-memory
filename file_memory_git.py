@@ -12,6 +12,7 @@ made real from actual git history.
 
 import subprocess
 import sys
+import os
 import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -21,6 +22,8 @@ from file_memory_config import load_config, save_config_value
 
 
 def _git(repo: Path, *args: str) -> str:
+    if os.environ.get("LIST_APP_STORE") == "1":
+        return ""
     try:
         proc = subprocess.run(
             ["git", "-C", str(repo), *args],

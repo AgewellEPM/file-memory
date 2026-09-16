@@ -559,7 +559,37 @@ pub struct DayTimelineEventV1 {
     pub app: Option<String>,
     pub location: Option<String>,
     pub project: Option<String>,
+    #[serde(default)]
+    pub machine_id: Option<String>,
+    #[serde(default)]
+    pub machine_name: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
     pub inferred: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DayMachineSummaryV1 {
+    pub machine_id: String,
+    pub machine_name: String,
+    pub platform: String,
+    pub events_examined: u64,
+    pub observed_seconds: u64,
+    pub engaged_seconds: u64,
+    pub focused_seconds: u64,
+    pub runtime_seconds: u64,
+    pub session_seconds: u64,
+    pub unknown_seconds: u64,
+    pub coverage_percent: f64,
+    pub tracking_since: Option<String>,
+    pub last_observed_at: Option<String>,
+    pub collector_status: String,
+    pub collector_message: String,
+    #[serde(default)]
+    pub apps: Vec<DayRankedMetricV1>,
+    #[serde(default)]
+    pub projects: Vec<DayRankedMetricV1>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -611,6 +641,8 @@ pub struct DaySummaryV1 {
     pub entries: Vec<DayEntryV1>,
     #[serde(default)]
     pub activity_timeline: Vec<DayTimelineEventV1>,
+    #[serde(default)]
+    pub machines: Vec<DayMachineSummaryV1>,
     pub receipt: DayEvidenceReceiptV1,
 }
 
@@ -633,6 +665,26 @@ impl DaySummaryV1 {
         }
         if !(0.0..=100.0).contains(&self.receipt.coverage_percent) {
             return Err(ContractError::InvalidDayMetric("coverage outside 0..100"));
+        }
+        for machine in &self.machines {
+            require_text(&machine.machine_id, "machines.machineId")?;
+            require_text(&machine.machine_name, "machines.machineName")?;
+            require_text(&machine.platform, "machines.platform")?;
+            if machine.engaged_seconds > machine.observed_seconds {
+                return Err(ContractError::InvalidDayMetric(
+                    "machine engaged exceeds observed",
+                ));
+            }
+            if machine.observed_seconds > machine.session_seconds {
+                return Err(ContractError::InvalidDayMetric(
+                    "machine observed exceeds session",
+                ));
+            }
+            if !(0.0..=100.0).contains(&machine.coverage_percent) {
+                return Err(ContractError::InvalidDayMetric(
+                    "machine coverage outside 0..100",
+                ));
+            }
         }
         Ok(())
     }

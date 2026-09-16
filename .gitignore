@@ -1,6 +1,8 @@
 __pycache__/
 *.pyc
 .DS_Store
+.build-tools/
+bar/build/
 bar/FileMemoryBar.app/
 bar/List.app/
 target/
