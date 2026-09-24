@@ -42,6 +42,13 @@ retention window; the client shows that before the first question.
 - Per-request caps only. **No per-installation quota yet** — a stateless
   Vercel function cannot count; add Upstash/KV before public GA and set a
   spend cap in the Anthropic console meanwhile.
+- **No rate limit yet on `/session` or `/ask`** (access-code guessing, or a
+  looping client running up the provider bill). Before any public code is
+  handed out, add a Vercel WAF rate-limit rule on `/api/list/v1/*` (Project →
+  Firewall, or `vercel firewall`), which needs the project owner.
+- The session token carries the installation id for logs and future quotas;
+  it is not verified against later requests. Revoking one installation
+  without revoking its access code needs the same KV store.
 - Refusals (`stop_reason: refusal`) return `refused` with no partial text.
 
 ## Model and cost
@@ -64,7 +71,11 @@ vercel env add LIST_AI_ACCESS_CODES production   # comma-separated beta codes
 npm run check && vercel deploy --prod            # same gate as deploy.sh
 ```
 
-Preview deployments use the same variables scoped to `preview`.
+Preview deployments use the same variables scoped to `preview`. On
+2026-09-24 the `preview` scope was given test-only values
+(`LIST_AI_SESSION_SECRET` random, `LIST_AI_ACCESS_CODES=preview-beta-code-2026`,
+`LIST_AI_FAKE_UPSTREAM=1`) so previews never call the provider; remove or
+replace them with `vercel env rm … preview` when a real preview is wanted.
 
 ## Verification
 

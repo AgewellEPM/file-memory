@@ -51,10 +51,18 @@ and any capability beyond `core:default`. The webview CSP is
 `List.mas.entitlements` (submission, adds the team/application identifiers):
 `app-sandbox`, `network.client`, `files.user-selected.read-only`. Nothing else.
 
-Known limitation: macOS grants a picked folder only for the running process.
-After relaunch the stored catalog still works, but **Rescan** requires picking
-the folder again (surfaced as `folder-access-expired`). Persisting access needs
-security-scoped bookmarks — a follow-up before GA.
+Known limitations (tracked, not hidden):
+
+- macOS grants a picked folder only for the running process. After relaunch
+  the stored catalog still works, but **Rescan** requires picking the folder
+  again (surfaced as `folder-access-expired`). Persisting access needs
+  security-scoped bookmarks — a follow-up before GA.
+- The beta access code and session token live in the container's SQLite file,
+  not the Keychain. Acceptable for a beta code; move to the Keychain before
+  real user credentials replace it.
+- Chat history is kept in memory and rebuilt on every render; "New
+  conversation" clears it. Replayed turns are cut to the contract's 4,000
+  characters so a long answer never blocks the next question.
 
 ## Verification
 
@@ -75,6 +83,18 @@ apps/list-store/scripts/verify-sandbox.sh
 End to end against a local Perslis (`~/kist-site` worktree, see
 `docs/PERSLIS_AI.md`): run the endpoint on loopback, set the endpoint in
 Settings → Developer, connect with a beta access code, add a folder, ask.
+
+Run on 2026-09-24 (isolated test display, ad-hoc signature with the sandbox
+entitlements, loopback lane with the fake upstream): macOS created the app
+container and the catalog database inside it; Settings → Developer accepted
+`http://127.0.0.1:8799` and rejected other hosts; Connect returned a session
+showing the model and the data policy; Add Folder opened the system panel and
+a folder chosen through it was cataloged (4 visible files; `.hidden/` and
+`node_modules/` skipped); Ask rendered the question, the answer, the model
+label, and two referenced paths, with the conversation replayed on the second
+question. The review fixes after that run (chat replay window, folder
+truncation, request cap) are covered by unit tests; the GUI run was not
+repeated on the rebuilt bundle.
 
 ## Apple-side prerequisites (owner)
 
