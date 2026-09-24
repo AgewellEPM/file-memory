@@ -15,7 +15,7 @@ from pathlib import Path
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_DIR))
 
-from _helpers import BaseDirTestCase  # noqa: E402
+from _helpers import BaseDirTestCase, native_ui_source  # noqa: E402
 import file_memory_chat  # noqa: E402
 from file_memory_storage import ensure_db, remember_file  # noqa: E402
 
@@ -494,7 +494,7 @@ class TestChat(BaseDirTestCase):
             )
 
     def test_global_swift_search_routes_questions_to_file_results(self) -> None:
-        source = (PROJECT_DIR / "bar" / "FileMemoryBar.swift").read_text()
+        source = native_ui_source()
         self.assertIn("runResearch(retrievalQuery)", source)
         self.assertIn('["research", query, "--json", "--limit", "40"]', source)
         self.assertIn('token.hasSuffix("find")', source)
