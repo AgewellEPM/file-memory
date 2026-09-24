@@ -12,6 +12,13 @@ sys.path.insert(0, str(PROJECT_DIR))
 
 from _helpers import BaseDirTestCase  # noqa: E402
 import file_memory_video as video  # noqa: E402
+# mock.patch targets must name the module whose globals resolve the patched
+# name at call time.  The facade only re-exports, so patching it would never
+# reach a caller that lives in one of the split modules.
+import file_memory_video_discovery as video_discovery  # noqa: E402
+import file_memory_video_processor as video_processor  # noqa: E402
+import file_memory_video_synthesis as video_synthesis  # noqa: E402
+import file_memory_video_vision as video_vision  # noqa: E402
 from file_memory_activity import record_event  # noqa: E402
 from file_memory_storage import ensure_db  # noqa: E402
 
@@ -75,7 +82,9 @@ class TestVideoArchive(BaseDirTestCase):
                 raise InterruptedError(4, "Interrupted system call")
             return real_candidates(root)
 
-        with mock.patch.object(video, "_manifest_candidates", side_effect=interrupted_once):
+        with mock.patch.object(
+            video_discovery, "_manifest_candidates", side_effect=interrupted_once
+        ):
             result = video.discover_archives(self.conn, self.root)
 
         self.assertTrue(result["ok"])
@@ -251,9 +260,9 @@ class TestVideoArchive(BaseDirTestCase):
         def fallback(minutes, activity, archive, _model):
             return video._fallback_analysis(minutes, activity, archive), False
 
-        with mock.patch.object(video, "analyze_minute", side_effect=fake_minute), \
-                mock.patch.object(video, "synthesize_analysis", side_effect=fallback), \
-                mock.patch.object(video, "ingest_spool", return_value={}):
+        with mock.patch.object(video_processor, "analyze_minute", side_effect=fake_minute), \
+                mock.patch.object(video_processor, "synthesize_analysis", side_effect=fallback), \
+                mock.patch.object(video_processor, "ingest_spool", return_value={}):
             result = video.process_archive(
                 self.conn, self.video_id, model="test-local-vision"
             )
@@ -320,9 +329,11 @@ class TestVideoArchive(BaseDirTestCase):
             }],
             "open_loops": ["Confirm the next run"], "uncertainties": [],
         }
-        with mock.patch.object(video, "analyze_minute", side_effect=fake_minute), \
-             mock.patch.object(video, "synthesize_analysis", return_value=(analysis, True)), \
-             mock.patch.object(video, "ingest_spool", return_value={}):
+        with mock.patch.object(video_processor, "analyze_minute", side_effect=fake_minute), \
+             mock.patch.object(
+                 video_processor, "synthesize_analysis", return_value=(analysis, True)
+             ), \
+             mock.patch.object(video_processor, "ingest_spool", return_value={}):
             result = video.process_archive(self.conn, self.video_id, model="test-local-vision")
 
         self.assertTrue(result["ok"])
@@ -366,11 +377,12 @@ class TestVideoArchive(BaseDirTestCase):
         # A retry/re-enrichment reuses all five already-valid visual minutes;
         # it must not spend another five vision calls on unchanged evidence.
         replacement_analysis = dict(analysis, apps=["Finder"])
-        with mock.patch.object(video, "analyze_minute") as analyze_again, \
+        with mock.patch.object(video_processor, "analyze_minute") as analyze_again, \
              mock.patch.object(
-                 video, "synthesize_analysis", return_value=(replacement_analysis, True)
+                 video_processor, "synthesize_analysis",
+                 return_value=(replacement_analysis, True),
              ), \
-             mock.patch.object(video, "ingest_spool", return_value={}):
+             mock.patch.object(video_processor, "ingest_spool", return_value={}):
             retried = video.process_archive(self.conn, self.video_id, model="test-local-vision")
         self.assertTrue(retried["ok"])
         analyze_again.assert_not_called()
@@ -504,9 +516,11 @@ class TestVideoArchive(BaseDirTestCase):
         })
         second_manifest.write_text(json.dumps(second_payload))
         video.discover_archives(self.conn, self.root)
-        with mock.patch.object(video, "analyze_minute", side_effect=fake_minute), \
-             mock.patch.object(video, "synthesize_analysis", return_value=(analysis, True)), \
-             mock.patch.object(video, "ingest_spool", return_value={}):
+        with mock.patch.object(video_processor, "analyze_minute", side_effect=fake_minute), \
+             mock.patch.object(
+                 video_processor, "synthesize_analysis", return_value=(analysis, True)
+             ), \
+             mock.patch.object(video_processor, "ingest_spool", return_value={}):
             second_result = video.process_archive(
                 self.conn, second_id, model="test-local-vision"
             )
@@ -691,8 +705,8 @@ class TestVideoArchive(BaseDirTestCase):
             "ok": False, "available": False, "archive_root": str(self.root),
             "discovered": 0, "known": 0, "errors": ["drive unavailable"],
         }
-        with mock.patch.object(video, "discover_archives", return_value=unavailable), \
-             mock.patch.object(video, "process_archive") as process:
+        with mock.patch.object(video_processor, "discover_archives", return_value=unavailable), \
+             mock.patch.object(video_processor, "process_archive") as process:
             result = video.run_processor(
                 self.conn, self.root, supervisor="app_timer",
             )
@@ -707,7 +721,7 @@ class TestVideoArchive(BaseDirTestCase):
     def test_local_model_outage_pauses_without_consuming_retries(self) -> None:
         video.discover_archives(self.conn, self.root)
         with mock.patch.object(
-            video, "_vision_model",
+            video_processor, "_vision_model",
             side_effect=video.LocalVisionUnavailable("local model is restarting"),
         ):
             result = video.run_processor(
@@ -723,10 +737,14 @@ class TestVideoArchive(BaseDirTestCase):
 
     def test_mid_analysis_model_outage_pauses_without_consuming_retries(self) -> None:
         video.discover_archives(self.conn, self.root)
-        with mock.patch.object(video, "_vision_model", return_value="local-vision"), \
-             mock.patch.object(video, "_extract_minute_sheet") as extract, \
-             mock.patch.object(video, "_call_ollama_generate", return_value=None), \
-             mock.patch.object(video, "_ollama_list_models", return_value=[]):
+        # process_archive resolves _vision_model; analyze_minute resolves the
+        # sheet/Ollama helpers.  The monolith patch also covered the synthesis
+        # caller of _call_ollama_generate, so keep that reach explicit.
+        with mock.patch.object(video_processor, "_vision_model", return_value="local-vision"), \
+             mock.patch.object(video_vision, "_extract_minute_sheet") as extract, \
+             mock.patch.object(video_vision, "_call_ollama_generate", return_value=None), \
+             mock.patch.object(video_synthesis, "_call_ollama_generate", return_value=None), \
+             mock.patch.object(video_vision, "_ollama_list_models", return_value=[]):
             sheet = self.tmp / "minute.png"
             sheet.write_bytes(b"image")
             extract.return_value = sheet
