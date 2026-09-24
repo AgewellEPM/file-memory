@@ -95,7 +95,7 @@ class TestJournal(BaseDirTestCase):
     def test_bar_cleanup_actions_are_top_level_only(self) -> None:
         # Approving "clean my desktop" must never flatten files out of
         # subfolders: plan and execute both pin --no-recursive.
-        source = (PROJECT_DIR / "bar" / "FileMemoryBar.swift").read_text()
+        source = (PROJECT_DIR / "bar" / "MainViewController+Chat.swift").read_text()
         self.assertEqual(
             source.count('"--no-recursive"'), 2,
             "both the plan call and the execute call must be top-level only",

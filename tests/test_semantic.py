@@ -14,7 +14,7 @@ from pathlib import Path
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_DIR))
 
-from _helpers import BaseDirTestCase  # noqa: E402
+from _helpers import BaseDirTestCase, native_ui_source  # noqa: E402
 import file_memory_chat  # noqa: E402
 from file_memory_storage import ensure_db, remember_file  # noqa: E402
 
@@ -217,7 +217,7 @@ class TestSemanticFilesystemLayer(BaseDirTestCase):
         self.assertNotIn("Ada", people)
 
     def test_native_ui_exposes_semantic_and_safe_file_actions(self) -> None:
-        source = (PROJECT_DIR / "bar" / "FileMemoryBar.swift").read_text()
+        source = native_ui_source()
         for marker in [
             "Why Is This Here?", "Quick Look", "Rename…", "Move To…",
             "Duplicate", "New Folder…", "Move to Trash…",
@@ -228,7 +228,7 @@ class TestSemanticFilesystemLayer(BaseDirTestCase):
                 self.assertIn(marker, source)
 
     def test_native_ui_uses_the_native_perslis_physical_bridge(self) -> None:
-        source = (PROJECT_DIR / "bar" / "FileMemoryBar.swift").read_text()
+        source = native_ui_source()
         build = (PROJECT_DIR / "bar" / "build-filememory-bar.sh").read_text()
         for marker in [
             "View Screen", "Check Link", "COBOL Terminal", "PerslisBridgeViewer",
@@ -244,7 +244,7 @@ class TestSemanticFilesystemLayer(BaseDirTestCase):
         self.assertNotIn("NSAllowsArbitraryLoadsInWebContent", build)
 
     def test_native_ui_journal_refresh_is_manual_and_model_free(self) -> None:
-        source = (PROJECT_DIR / "bar" / "FileMemoryBar.swift").read_text()
+        source = native_ui_source()
         build = (PROJECT_DIR / "bar" / "build-filememory-bar.sh").read_text()
         for marker in [
             'journalFetchButton.title = "Fetch Journal"',
@@ -268,14 +268,14 @@ class TestSemanticFilesystemLayer(BaseDirTestCase):
         self.assertIn("KeepAlive", build)
 
     def test_native_calendar_day_reaches_every_temporal_surface(self) -> None:
-        source = (PROJECT_DIR / "bar" / "FileMemoryBar.swift").read_text()
+        source = native_ui_source()
         notes = (PROJECT_DIR / "bar" / "NotesView.swift").read_text()
         ai_history = (PROJECT_DIR / "bar" / "AIHistoryView.swift").read_text()
         projects = (PROJECT_DIR / "bar" / "ProjectWorkspaceView.swift").read_text()
 
         calendar_path = source[
-            source.index("private func openDay(_ iso: String)"):
-            source.index("private func setStatus", source.index("private func openDay(_ iso: String)"))
+            source.index("func openDay(_ iso: String)"):
+            source.index("func setStatus", source.index("func openDay(_ iso: String)"))
         ]
         for marker in [
             "selectedDayISO = iso",
@@ -319,14 +319,14 @@ class TestSemanticFilesystemLayer(BaseDirTestCase):
         ]
         self.assertIn('args += ["--date", day]', related_path)
         research_path = source[
-            source.index("private func runResearch"):
-            source.index("private func researchLine", source.index("private func runResearch"))
+            source.index("func runResearch"):
+            source.index("private func researchLine", source.index("func runResearch"))
         ]
         self.assertIn('args += ["--date", requestedDay]', research_path)
         self.assertIn("response.date == requestedDay", research_path)
 
     def test_native_ui_has_fail_closed_perslis_network_control_plane(self) -> None:
-        source = (PROJECT_DIR / "bar" / "FileMemoryBar.swift").read_text()
+        source = native_ui_source()
         for marker in [
             'navItem("Network", symbol: "network", target: .network)',
             "Perslis Physical Legacy Lab",

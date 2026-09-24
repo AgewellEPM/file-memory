@@ -41,6 +41,31 @@ _NO_PROVIDER_ENV = {
 }
 
 
+# The native window front-end used to be one bar/FileMemoryBar.swift monolith.
+# It is now split across responsibility files (see tests/test_swift_module_sizes.py
+# for the per-file pins). Source assertions that used to read the monolith read
+# the concatenation instead, so a symbol may move between modules without the
+# test caring which module holds it.
+_NATIVE_UI_SOURCES = (
+    "BackendModels.swift",
+    "FileMemoryBar.swift",
+    "MainViewController.swift",
+    "SettingsView.swift",
+    "UIPrimitives.swift",
+)
+
+
+def native_ui_source() -> str:
+    """Concatenate every bar/ native-UI module, sorted by file name."""
+    bar = PROJECT_DIR / "bar"
+    names = set(_NATIVE_UI_SOURCES)
+    names.update(p.name for p in bar.glob("MainViewController+*.swift"))
+    missing = sorted(n for n in _NATIVE_UI_SOURCES if not (bar / n).is_file())
+    if missing:
+        raise AssertionError(f"native UI modules missing from bar/: {missing}")
+    return "\n".join((bar / name).read_text() for name in sorted(names))
+
+
 class BaseDirTestCase(unittest.TestCase):
     """Isolate every test in a throwaway metadata base dir."""
 

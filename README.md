@@ -422,7 +422,7 @@ python3 file_memory.py explain ~/Documents/example.pdf --json
 
 ```bash
 python3 file_memory.py bar            # builds if needed (swiftc), then launches
-python3 file_memory.py bar --rebuild  # force rebuild after editing bar/FileMemoryBar.swift
+python3 file_memory.py bar --rebuild  # force rebuild after editing bar/*.swift
 ```
 
 The app is a thin shell: every query goes through `ask`/`search --json`, so
