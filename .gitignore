@@ -3,6 +3,9 @@ __pycache__/
 .DS_Store
 bar/FileMemoryBar.app/
 bar/List.app/
+# macOS release outputs (scripts/release-macos-dmg.sh) — never commit builds
+dist/
+*.dmg
 target/
 apps/list-desktop/node_modules/
 apps/list-desktop/dist/

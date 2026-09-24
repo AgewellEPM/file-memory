@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  Hardened-runtime entitlements for the login item
+  Contents/Library/LoginItems/ListActivityCollector.app (com.list.memory.activitycollector).
+
+  Intentionally empty. The collector uses AXIsProcessTrusted / CGEventSource
+  idle time / ScreenCaptureKit window metadata — all governed by TCC prompts
+  (Accessibility, Screen Recording), none by hardened-runtime entitlements.
+  It spawns no osascript and loads no third-party code.
+-->
+<dict/>
+</plist>

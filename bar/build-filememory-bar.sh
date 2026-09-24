@@ -1,9 +1,25 @@
 #!/usr/bin/env bash
-# Build List.app from the single Swift source (no Xcode project).
+# Build List.app from the Swift sources (no Xcode project).
+#
+# Release knobs — every one optional; unset means today's development build:
+#   LIST_MACOS_DEPLOYMENT_TARGET=13.0  compile for that macOS and advertise it as
+#       LSMinimumSystemVersion. Bare swiftc otherwise targets the host OS, so a
+#       build made on macOS 26 refuses to launch on anything older.
+#   LIST_BUNDLE_BRAIN=1  copy the Python brain into Contents/Resources/brain so
+#       an installed app no longer needs this checkout (Backend.swift prefers it).
+#   LIST_SKIP_ADHOC_SIGN=1  leave the bundle unsigned; scripts/release-macos-dmg.sh
+#       signs it with Developer ID + hardened runtime instead.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 APP="List.app"
+REPO_ROOT="$(cd .. && pwd)"
+DEPLOYMENT_TARGET="${LIST_MACOS_DEPLOYMENT_TARGET:-}"
+MIN_SYSTEM_VERSION="${DEPLOYMENT_TARGET:-12.0}"
+SWIFT_TARGET_FLAGS=()
+if [[ -n "$DEPLOYMENT_TARGET" ]]; then
+    SWIFT_TARGET_FLAGS=(-target "$(uname -m)-apple-macos${DEPLOYMENT_TARGET}")
+fi
 LEGACY_APP="FileMemoryBar.app"
 rm -rf "$APP" "$LEGACY_APP"
 mkdir -p "$APP/Contents/MacOS"
@@ -12,7 +28,8 @@ cp assets/applications/retro-memory.png "$APP/Contents/Resources/retro-memory.pn
 mkdir -p "$APP/Contents/Library/LaunchAgents"
 mkdir -p "$APP/Contents/Library/LoginItems/ListActivityCollector.app/Contents/MacOS"
 
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+# Unquoted heredoc on purpose: only ${MIN_SYSTEM_VERSION} expands (no other $ inside).
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -23,7 +40,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleExecutable</key><string>List</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.6.1</string>
-    <key>LSMinimumSystemVersion</key><string>12.0</string>
+    <key>LSMinimumSystemVersion</key><string>${MIN_SYSTEM_VERSION}</string>
     <key>LSUIElement</key><true/>
     <key>NSAppTransportSecurity</key>
     <dict>
@@ -37,6 +54,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <string>List indexes files you choose to remember and connects them to your local work history.</string>
     <key>NSRemovableVolumesUsageDescription</key>
     <string>List reads finalized TinkyStream archives and stores their private transcripts on your PRO-G40 drive.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>List asks System Events for the name of the front window so your activity timeline can say which app you were using.</string>
 </dict>
 </plist>
 PLIST
@@ -72,8 +91,8 @@ cat > "$APP/Contents/Library/LaunchAgents/com.list.activity-collector.plist" <<'
 </plist>
 PLIST
 
-swiftc -O -o "$APP/Contents/Library/LoginItems/ListActivityCollector.app/Contents/MacOS/ListActivityCollector" ListActivityCollector.swift
-swiftc -O -o "$APP/Contents/MacOS/List" BackendProcessOutput.swift DayDigestStore.swift ListCoreClient.swift NotesView.swift ApplicationsView.swift ApplicationEvidenceView.swift ApplicationControlView.swift AIHistoryView.swift VideoArchiveView.swift HoursView.swift ProjectWorkspaceView.swift DesktopCleanupButton.swift AutopilotButton.swift FileMemoryBar.swift
+swiftc -O ${SWIFT_TARGET_FLAGS[@]+"${SWIFT_TARGET_FLAGS[@]}"} -o "$APP/Contents/Library/LoginItems/ListActivityCollector.app/Contents/MacOS/ListActivityCollector" ListActivityCollector.swift
+swiftc -O ${SWIFT_TARGET_FLAGS[@]+"${SWIFT_TARGET_FLAGS[@]}"} -o "$APP/Contents/MacOS/List" BackendProcessOutput.swift Backend.swift DayDigestStore.swift ListCoreClient.swift NotesView.swift ApplicationsView.swift ApplicationEvidenceView.swift ApplicationControlView.swift AIHistoryView.swift VideoArchiveView.swift HoursView.swift ProjectWorkspaceView.swift DesktopCleanupButton.swift AutopilotButton.swift FileMemoryBar.swift
 PERSLIS_VIEWER="${PERSLIS_VIEWER_BINARY:-$HOME/perslis-vanilla-wt/.build/release/perslis-bridge-viewer}"
 if [[ -x "$PERSLIS_VIEWER" ]]; then
     cp "$PERSLIS_VIEWER" "$APP/Contents/MacOS/PerslisBridgeViewer"
@@ -90,6 +109,27 @@ PERSLIS_TERMINAL="${PERSLIS_TERMINAL_BINARY:-$HOME/perslis-vanilla-wt/.build/rel
 if [[ -x "$PERSLIS_TERMINAL" ]]; then
     cp "$PERSLIS_TERMINAL" "$APP/Contents/MacOS/PerslisTerminal"
 fi
-codesign -f -s - "$APP/Contents/Library/LoginItems/ListActivityCollector.app" >/dev/null 2>&1
-codesign -f -s - "$APP" >/dev/null 2>&1
+if [[ "${LIST_BUNDLE_BRAIN:-0}" == "1" ]]; then
+    # Ship the Python brain inside the bundle. The family is file_memory.py +
+    # every top-level file_memory_*.py (they import each other lazily) + the
+    # two MCP bridges the CLI spawns by sibling path. tests/, docs/ (except the
+    # privacy statement the app opens), apps/, services/ and __pycache__ never
+    # ship. A missing file fails the build instead of shipping a hollow brain.
+    BRAIN_DIR="$APP/Contents/Resources/brain"
+    mkdir -p "$BRAIN_DIR/docs" "$BRAIN_DIR/bar/assets"
+    cp "$REPO_ROOT/file_memory.py" "$BRAIN_DIR/"
+    cp "$REPO_ROOT"/file_memory_*.py "$BRAIN_DIR/"
+    cp "$REPO_ROOT/list_kist_mcp.py" "$REPO_ROOT/list_outreach_mcp.py" "$BRAIN_DIR/"
+    # Repo-relative files the app resolves through Backend.projectDir.
+    cp "$REPO_ROOT/docs/PRIVACY.md" "$BRAIN_DIR/docs/PRIVACY.md"
+    cp assets/menubar-icon.png "$BRAIN_DIR/bar/assets/menubar-icon.png"
+    echo "Bundled brain: $(find "$BRAIN_DIR" -name '*.py' | wc -l | tr -d ' ') python files in $BRAIN_DIR"
+fi
+
+if [[ "${LIST_SKIP_ADHOC_SIGN:-0}" == "1" ]]; then
+    echo "Skipped ad-hoc codesign (LIST_SKIP_ADHOC_SIGN=1); scripts/release-macos-dmg.sh signs the bundle."
+else
+    codesign -f -s - "$APP/Contents/Library/LoginItems/ListActivityCollector.app" >/dev/null 2>&1
+    codesign -f -s - "$APP" >/dev/null 2>&1
+fi
 echo "Built $APP"
