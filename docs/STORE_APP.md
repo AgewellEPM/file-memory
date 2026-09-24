@@ -6,7 +6,7 @@ prerequisites are listed at the bottom.
 
 ## Why a second build exists
 
-The full LIST (`bar/List.app`, the "Desktop Agent") is exactly what the Mac
+The full LIST (`bar/List.app`, the "LIST Desktop") is exactly what the Mac
 App Store sandbox forbids: a background service, an activity collector, VM
 control over loopback sockets, and desktop observation. Apple does not let a
 store binary "unlock" those with an in-app purchase either (guideline 2.5.2;
@@ -14,8 +14,8 @@ the sandbox has no entitlement for them). So the product ships as two builds:
 
 | Build | Channel | Contains |
 |---|---|---|
-| **Store app** (this) | Mac App Store, sandboxed | Folder catalog viewer + Perslis-hosted AI + "Get the Desktop Agent" |
-| **Desktop Agent** | Notarized DMG from perslis.com (free) | Everything: daemon, collector, Days, video memory, projects, bridges |
+| **Store app** (this) | Mac App Store, sandboxed | Folder catalog viewer + Perslis-hosted AI + "Get LIST Desktop" |
+| **LIST Desktop** | Notarized DMG from perslis.com (free) | Everything: daemon, collector, Days, video memory, projects, bridges |
 
 The store app is useful on its own (catalog + questions) and shows the full
 feature set with a link to the free download. It never downloads or executes
@@ -34,9 +34,9 @@ anything itself.
   (≤400 items, relative paths). The session response carries the model and a
   data policy the UI shows before the first question; a policy claiming
   storage or training use fails validation and is never shown as safe.
-- **Desktop Agent.** Feature list, a read-only loopback probe of
-  `127.0.0.1:47321/v1/health` to say whether the agent is installed, and a
-  button that opens `https://perslis.com/list/desktop-agent` in the browser.
+- **LIST Desktop.** Feature list, a read-only loopback probe of
+  `127.0.0.1:47321/v1/health` to say whether LIST Desktop is installed, and a
+  button that opens `https://perslis.com/list/desktop` in the browser.
 - **Settings.** Access code (beta gate), privacy statement, and a developer
   endpoint override restricted to `https://perslis.com` or loopback.
 
@@ -49,20 +49,31 @@ and any capability beyond `core:default`. The webview CSP is
 
 `packaging/macos/store/List.entitlements` (local verification) and
 `List.mas.entitlements` (submission, adds the team/application identifiers):
-`app-sandbox`, `network.client`, `files.user-selected.read-only`. Nothing else.
+`app-sandbox`, `network.client`, `files.user-selected.read-only`, and
+`files.bookmarks.app-scope`. Nothing else.
+
+Folder access across launches: when a folder is picked, the app mints a
+security-scoped bookmark (`src-tauri/src/bookmarks.rs`) and stores it with the
+folder; Rescan resolves it on a blocking thread, opens scoped access for the
+scan, closes it afterwards, and re-mints a stale bookmark. If minting fails
+the folder still works for the current launch and the Library row says
+"re-add after relaunch to rescan".
+
+Secrets: the beta access code and the Perslis session live in the user's
+Keychain under the service `com.list.memory.store`
+(`src-tauri/src/secrets.rs`); the catalog database never holds them, and a
+pre-Keychain database is migrated once on startup. Ad-hoc dev builds change
+identity on every rebuild, so macOS may prompt to allow the new build to read
+an item the previous build created; the team-signed store build does not.
 
 Known limitations (tracked, not hidden):
 
-- macOS grants a picked folder only for the running process. After relaunch
-  the stored catalog still works, but **Rescan** requires picking the folder
-  again (surfaced as `folder-access-expired`). Persisting access needs
-  security-scoped bookmarks — a follow-up before GA.
-- The beta access code and session token live in the container's SQLite file,
-  not the Keychain. Acceptable for a beta code; move to the Keychain before
-  real user credentials replace it.
 - Chat history is kept in memory and rebuilt on every render; "New
   conversation" clears it. Replayed turns are cut to the contract's 4,000
   characters so a long answer never blocks the next question.
+- Bookmark persistence was verified with unit tests outside the sandbox
+  (bookmark round-trip) and with the ad-hoc signed bundle's entitlement; the
+  relaunch-and-rescan path inside the sandbox still needs a GUI run.
 
 ## Verification
 

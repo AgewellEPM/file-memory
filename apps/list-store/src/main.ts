@@ -154,13 +154,13 @@ function renderSidebar(): HTMLElement {
   const entries: [View, string][] = [
     ["library", "Library"],
     ["ask", "Ask"],
-    ["agent", "Desktop Agent"],
+    ["agent", "LIST Desktop"],
     ["settings", "Settings"],
   ];
   for (const [view, label] of entries) {
     const item = button(label, () => {
       model.view = view;
-      if (view === "agent") void run("Checking Desktop Agent", loadAgent);
+      if (view === "agent") void run("Checking LIST Desktop", loadAgent);
       else if (view === "settings" || view === "ask") void run("Checking Perslis", loadSession);
       else render();
     }, { class: `nav-item${model.view === view ? " active" : ""}` });
@@ -261,6 +261,10 @@ function renderFolderRow(folder: FolderRecord): HTMLElement {
   const meta = el("div", { class: "folder-meta" });
   meta.append(el("span", { class: "muted", text: folder.path, title: folder.path }));
   if (folder.truncated) meta.append(el("span", { class: "warn", text: `bounded: ${folder.totalSeen} files seen` }));
+  meta.append(el("span", {
+    class: folder.hasBookmark ? "muted" : "warn",
+    text: folder.hasBookmark ? "access kept across launches" : "re-add after relaunch to rescan",
+  }));
   const actions = el("div", { class: "folder-actions" });
   actions.append(button("Rescan", () => {
     void run("Rescanning", async () => {
@@ -376,12 +380,12 @@ async function askQuestion(question: string) {
 function renderAgent(): HTMLElement {
   const pane = el("section", { class: "pane" });
   const header = el("header", { class: "pane-header" });
-  header.append(el("h1", { text: "Desktop Agent" }));
+  header.append(el("h1", { text: "LIST Desktop" }));
   pane.append(header);
   const agent = model.agent;
   const card = el("div", { class: "card" });
   card.append(el("h2", { text: "The full LIST" }));
-  card.append(el("p", { text: "This App Store build catalogs folders you choose and answers questions through Perslis. The Desktop Agent is the full product, a separate free download from perslis.com:" }));
+  card.append(el("p", { text: "This App Store build catalogs folders you choose and answers questions through Perslis. LIST Desktop is the full product, a separate free download from perslis.com:" }));
   const list = el("ul", { class: "features" });
   for (const feature of [
     "Always-on memory of what you were doing, on your Mac, with your permission",
@@ -392,15 +396,15 @@ function renderAgent(): HTMLElement {
   ]) list.append(el("li", { text: feature }));
   card.append(list);
   const statusLine = el("p", { class: agent?.reachable ? "ok" : "muted" });
-  statusLine.textContent = agent ? agent.detail : "Checking whether the Desktop Agent is running on this Mac…";
+  statusLine.textContent = agent ? agent.detail : "Checking whether LIST Desktop is running on this Mac…";
   card.append(statusLine);
   const actions = el("div", { class: "row" });
-  actions.append(button("Get the Desktop Agent", () => {
+  actions.append(button("Get LIST Desktop", () => {
     void run("Opening perslis.com", api.openDesktopAgentPage);
   }, { class: "btn primary" }));
-  actions.append(button("Check again", () => { void run("Checking Desktop Agent", loadAgent); }));
+  actions.append(button("Check again", () => { void run("Checking LIST Desktop", loadAgent); }));
   card.append(actions);
-  card.append(el("p", { class: "muted", text: `Opens ${agent?.downloadUrl ?? "https://perslis.com/list/desktop-agent"} in your browser. Nothing is downloaded or installed by this app.` }));
+  card.append(el("p", { class: "muted", text: `Opens ${agent?.downloadUrl ?? "https://perslis.com/list/desktop"} in your browser. Nothing is downloaded or installed by this app.` }));
   pane.append(card);
   return pane;
 }

@@ -2273,8 +2273,11 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "list-contracts",
+ "objc2",
+ "objc2-foundation",
  "reqwest 0.12.28",
  "rusqlite",
+ "security-framework",
  "serde",
  "serde_json",
  "tauri",

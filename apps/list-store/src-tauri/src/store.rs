@@ -40,9 +40,12 @@ CREATE TABLE IF NOT EXISTS items (
 CREATE INDEX IF NOT EXISTS items_modified ON items(modified_at DESC);
 ";
 
+/// Columns added after the first release; applied idempotently on open.
+const MIGRATIONS: &[(&str, &str, &str)] = &[
+    ("folders", "bookmark", "ALTER TABLE folders ADD COLUMN bookmark BLOB"),
+];
+
 pub const SETTING_INSTALLATION_ID: &str = "installation_id";
-pub const SETTING_ACCESS_CODE: &str = "access_code";
-pub const SETTING_SESSION: &str = "session_json";
 pub const SETTING_ENDPOINT: &str = "endpoint_base_url";
 
 pub struct Store {
@@ -60,6 +63,8 @@ pub struct FolderRecord {
     pub total_seen: u64,
     pub truncated: bool,
     pub scanned_at: DateTime<Utc>,
+    /// True when a security-scoped bookmark keeps access across launches.
+    pub has_bookmark: bool,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -92,6 +97,16 @@ impl Store {
     fn prepare(conn: Connection) -> rusqlite::Result<Self> {
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
         conn.execute_batch(SCHEMA)?;
+        for (table, column, statement) in MIGRATIONS {
+            let present: bool = conn
+                .prepare(&format!("PRAGMA table_info({table})"))?
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .any(|name| name == *column);
+            if !present {
+                conn.execute_batch(statement)?;
+            }
+        }
         Ok(Self { conn })
     }
 
@@ -130,7 +145,8 @@ impl Store {
 
     pub fn folders(&self) -> rusqlite::Result<Vec<FolderRecord>> {
         let mut statement = self.conn.prepare(
-            "SELECT id, name, path, item_count, total_seen, truncated, scanned_at
+            "SELECT id, name, path, item_count, total_seen, truncated, scanned_at,
+                    bookmark IS NOT NULL
              FROM folders ORDER BY name COLLATE NOCASE, id",
         )?;
         let rows = statement.query_map([], |row| {
@@ -142,9 +158,22 @@ impl Store {
                 total_seen: row.get::<_, i64>(4)? as u64,
                 truncated: row.get::<_, i64>(5)? != 0,
                 scanned_at: parse_instant(&row.get::<_, String>(6)?),
+                has_bookmark: row.get::<_, i64>(7)? != 0,
             })
         })?;
         rows.collect()
+    }
+
+    /// The security-scoped bookmark stored for a folder, if any.
+    pub fn folder_bookmark(&self, id: &str) -> rusqlite::Result<Option<Vec<u8>>> {
+        self.conn
+            .query_row(
+                "SELECT bookmark FROM folders WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()
+            .map(Option::flatten)
     }
 
     pub fn folder(&self, id: &str) -> rusqlite::Result<Option<FolderRecord>> {
@@ -152,21 +181,24 @@ impl Store {
     }
 
     /// Replace a folder's catalog with a fresh scan inside one transaction.
+    /// A `None` bookmark keeps whatever bookmark the folder already has.
     pub fn replace_folder_scan(
         &mut self,
         id: &str,
         name: &str,
         path: &str,
         scan: &Scan,
+        bookmark: Option<&[u8]>,
     ) -> rusqlite::Result<FolderRecord> {
         let scanned_at = Utc::now();
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT INTO folders(id, name, path, item_count, total_seen, truncated, scanned_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO folders(id, name, path, item_count, total_seen, truncated, scanned_at, bookmark)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, path = excluded.path,
                  item_count = excluded.item_count, total_seen = excluded.total_seen,
-                 truncated = excluded.truncated, scanned_at = excluded.scanned_at",
+                 truncated = excluded.truncated, scanned_at = excluded.scanned_at,
+                 bookmark = COALESCE(excluded.bookmark, folders.bookmark)",
             params![
                 id,
                 name,
@@ -175,7 +207,13 @@ impl Store {
                 scan.total_seen as i64,
                 scan.truncated as i64,
                 scanned_at.to_rfc3339(),
+                bookmark,
             ],
+        )?;
+        let has_bookmark: bool = tx.query_row(
+            "SELECT bookmark IS NOT NULL FROM folders WHERE id = ?1",
+            params![id],
+            |row| row.get::<_, i64>(0).map(|flag| flag != 0),
         )?;
         tx.execute("DELETE FROM items WHERE folder = ?1", params![id])?;
         {
@@ -202,6 +240,7 @@ impl Store {
             total_seen: scan.total_seen,
             truncated: scan.truncated,
             scanned_at,
+            has_bookmark,
         })
     }
 
@@ -353,10 +392,10 @@ mod tests {
     fn folder_scan_replaces_items_atomically_and_projects_relative_paths_only() {
         let mut store = Store::open_in_memory().unwrap();
         store
-            .replace_folder_scan("f-1", "Documents", "/private/tmp/docs", &scan(&["a.pdf", "b/c.md"]))
+            .replace_folder_scan("f-1", "Documents", "/private/tmp/docs", &scan(&["a.pdf", "b/c.md"]), None)
             .unwrap();
         store
-            .replace_folder_scan("f-1", "Documents", "/private/tmp/docs", &scan(&["only.txt"]))
+            .replace_folder_scan("f-1", "Documents", "/private/tmp/docs", &scan(&["only.txt"]), None)
             .unwrap();
         let items = store.items(Some("f-1"), None, 50, 0).unwrap();
         assert_eq!(items.len(), 1);
@@ -386,7 +425,7 @@ mod tests {
             .collect();
         big.total_seen = big.items.len() as u64;
         store
-            .replace_folder_scan("f-big", "Big", "/private/tmp/big", &big)
+            .replace_folder_scan("f-big", "Big", "/private/tmp/big", &big, None)
             .unwrap();
         let projection = store.catalog_projection().unwrap();
         assert_eq!(projection.items.len(), PERSLIS_AI_MAX_CATALOG_ITEMS);
@@ -405,6 +444,7 @@ mod tests {
                     &format!("Folder {index:03}"),
                     &format!("/private/tmp/folder-{index}"),
                     &scan(&["one.txt"]),
+                    None,
                 )
                 .unwrap();
         }
@@ -419,7 +459,7 @@ mod tests {
     fn item_search_escapes_like_wildcards() {
         let mut store = Store::open_in_memory().unwrap();
         store
-            .replace_folder_scan("f-1", "Docs", "/private/tmp/docs", &scan(&["100%.txt", "plain.txt"]))
+            .replace_folder_scan("f-1", "Docs", "/private/tmp/docs", &scan(&["100%.txt", "plain.txt"]), None)
             .unwrap();
         assert_eq!(store.item_count(Some("f-1"), Some("100%")).unwrap(), 1);
         assert_eq!(store.item_count(Some("f-1"), Some("%")).unwrap(), 1);
@@ -430,11 +470,32 @@ mod tests {
     }
 
     #[test]
+    fn bookmark_is_kept_when_a_rescan_passes_none() {
+        let mut store = Store::open_in_memory().unwrap();
+        let first = store
+            .replace_folder_scan("f-1", "Docs", "/private/tmp/docs", &scan(&["a.pdf"]), Some(b"bookmark-bytes"))
+            .unwrap();
+        assert!(first.has_bookmark);
+        let rescanned = store
+            .replace_folder_scan("f-1", "Docs", "/private/tmp/docs", &scan(&["a.pdf", "b.pdf"]), None)
+            .unwrap();
+        assert!(rescanned.has_bookmark, "a rescan without a new bookmark keeps the old one");
+        assert_eq!(store.folder_bookmark("f-1").unwrap().as_deref(), Some(&b"bookmark-bytes"[..]));
+        let refreshed = store
+            .replace_folder_scan("f-1", "Docs", "/private/tmp/docs", &scan(&["a.pdf"]), Some(b"fresh"))
+            .unwrap();
+        assert!(refreshed.has_bookmark);
+        assert_eq!(store.folder_bookmark("f-1").unwrap().as_deref(), Some(&b"fresh"[..]));
+        assert_eq!(store.folder_bookmark("missing").unwrap(), None);
+        assert!(!store.folders().unwrap().is_empty());
+    }
+
+    #[test]
     fn settings_round_trip_and_delete() {
         let store = Store::open_in_memory().unwrap();
-        store.set_setting(SETTING_ACCESS_CODE, Some("beta-code-1234")).unwrap();
-        assert_eq!(store.setting(SETTING_ACCESS_CODE).unwrap().as_deref(), Some("beta-code-1234"));
-        store.set_setting(SETTING_ACCESS_CODE, None).unwrap();
-        assert_eq!(store.setting(SETTING_ACCESS_CODE).unwrap(), None);
+        store.set_setting(SETTING_ENDPOINT, Some("http://127.0.0.1:8799")).unwrap();
+        assert_eq!(store.setting(SETTING_ENDPOINT).unwrap().as_deref(), Some("http://127.0.0.1:8799"));
+        store.set_setting(SETTING_ENDPOINT, None).unwrap();
+        assert_eq!(store.setting(SETTING_ENDPOINT).unwrap(), None);
     }
 }

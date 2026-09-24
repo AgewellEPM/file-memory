@@ -15,6 +15,8 @@ export interface FolderRecord {
   totalSeen: number;
   truncated: boolean;
   scannedAt: string;
+  /** A security-scoped bookmark keeps access to this folder across launches. */
+  hasBookmark: boolean;
 }
 
 export interface ItemRecord {

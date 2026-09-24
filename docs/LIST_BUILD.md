@@ -84,7 +84,7 @@ cd bar && ./build-filememory-bar.sh && codesign --verify --deep --strict List.ap
 ```
 
 Ship channels are documented in `docs/STORE_APP.md` (Mac App Store build),
-`docs/RELEASE_MACOS_DMG.md` (notarized Desktop Agent DMG), and
+`docs/RELEASE_MACOS_DMG.md` (notarized LIST Desktop DMG), and
 `docs/PERSLIS_AI.md` (the Perslis-hosted AI lane the store build uses).
 
 CI tests Core on macOS, Windows, and Linux. It builds the native Mac adapter on

@@ -2,45 +2,51 @@
 //!
 //! What this binary deliberately does NOT contain: the `list-core` daemon,
 //! the activity collector, VM/QMP/VNC control, desktop observation, shell
-//! execution, or a self-updater. Those live in the full Desktop Agent, which
+//! execution, or a self-updater. Those live in the full LIST Desktop, which
 //! ships as a notarized download from perslis.com. This app catalogs folders
 //! the user picks, answers questions through the Perslis-hosted AI lane, and
-//! points at the Desktop Agent for everything else.
+//! points at LIST Desktop for everything else.
 
+mod bookmarks;
 mod catalog;
 mod perslis;
+mod secrets;
 mod store;
 
 use chrono::{DateTime, Utc};
 use list_contracts::{
     PERSLIS_AI_ASK_REQUEST_SCHEMA_V1, PERSLIS_AI_MAX_QUESTION_CHARACTERS,
-    PERSLIS_AI_SESSION_REQUEST_SCHEMA_V1,
-    PERSLIS_AI_STORE_CLIENT_APP, PerslisAiAskRequestV1, PerslisAiClientPlatform,
-    PerslisAiClientV1, PerslisAiDataPolicyV1, PerslisAiErrorCode, PerslisAiLimitsV1,
-    PerslisAiReferenceV1, PerslisAiSessionRequestV1, PerslisAiSessionV1, PerslisAiTurnV1,
-    PerslisAiUsageV1,
+    PERSLIS_AI_SESSION_REQUEST_SCHEMA_V1, PERSLIS_AI_STORE_CLIENT_APP, PerslisAiAskRequestV1,
+    PerslisAiClientPlatform, PerslisAiClientV1, PerslisAiDataPolicyV1, PerslisAiErrorCode,
+    PerslisAiLimitsV1, PerslisAiReferenceV1, PerslisAiSessionRequestV1, PerslisAiSessionV1,
+    PerslisAiTurnV1, PerslisAiUsageV1,
 };
 use perslis::{PerslisClient, PerslisError};
+use secrets::{KEY_ACCESS_CODE, KEY_SESSION, SecretStore};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use store::{
-    FolderRecord, ItemRecord, SETTING_ACCESS_CODE, SETTING_ENDPOINT, SETTING_SESSION, Store,
-};
+use store::{FolderRecord, ItemRecord, SETTING_ENDPOINT, Store};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
-/// Where the full Desktop Agent lives. The store app only ever opens this
+/// Where the full LIST Desktop lives. The store app only ever opens this
 /// exact page; it never downloads or executes anything itself.
-pub const DESKTOP_AGENT_URL: &str = "https://perslis.com/list/desktop-agent";
-/// The Desktop Agent's local service, probed read-only to show whether it is
+pub const DESKTOP_AGENT_URL: &str = "https://perslis.com/list/desktop";
+/// LIST Desktop's local service, probed read-only to show whether it is
 /// installed. Loopback client connections are permitted inside the sandbox.
 const DESKTOP_AGENT_HEALTH_URL: &str = "http://127.0.0.1:47321/v1/health";
+
+/// Pre-Keychain builds kept these in the catalog database; they are moved to
+/// the secret store once on startup and never written there again.
+const LEGACY_SETTING_ACCESS_CODE: &str = "access_code";
+const LEGACY_SETTING_SESSION: &str = "session_json";
 
 pub struct AppState {
     store: Mutex<Store>,
     perslis: Mutex<PerslisClient>,
+    secrets: Box<dyn SecretStore>,
     data_dir: PathBuf,
 }
 
@@ -82,6 +88,10 @@ impl<T> From<std::sync::PoisonError<T>> for CommandError {
     fn from(_: std::sync::PoisonError<T>) -> Self {
         Self::new("storage", "local catalog lock was poisoned; restart LIST")
     }
+}
+
+fn secret_error(message: String) -> CommandError {
+    CommandError::new("secrets", message)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -132,24 +142,28 @@ pub struct DesktopAgentStatus {
     pub download_url: String,
 }
 
-fn stored_session(store: &Store) -> Result<Option<PerslisAiSessionV1>, CommandError> {
-    let Some(raw) = store.setting(SETTING_SESSION)? else {
+fn stored_session(secrets: &dyn SecretStore) -> Result<Option<PerslisAiSessionV1>, CommandError> {
+    let Some(raw) = secrets.get(KEY_SESSION).map_err(secret_error)? else {
         return Ok(None);
     };
     match serde_json::from_str::<PerslisAiSessionV1>(&raw) {
         Ok(session) if session.validate().is_ok() => Ok(Some(session)),
         _ => {
-            store.set_setting(SETTING_SESSION, None)?;
+            secrets.delete(KEY_SESSION).map_err(secret_error)?;
             Ok(None)
         }
     }
 }
 
-fn session_status(store: &Store, endpoint: &str) -> Result<SessionStatus, CommandError> {
-    let session = stored_session(store)?.filter(|session| session.is_live_at(Utc::now()));
+fn session_status(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    endpoint: &str,
+) -> Result<SessionStatus, CommandError> {
+    let session = stored_session(secrets)?.filter(|session| session.is_live_at(Utc::now()));
     Ok(SessionStatus {
         connected: session.is_some(),
-        has_access_code: store.setting(SETTING_ACCESS_CODE)?.is_some(),
+        has_access_code: secrets.get(KEY_ACCESS_CODE).map_err(secret_error)?.is_some(),
         endpoint: endpoint.to_owned(),
         installation_id: store.installation_id()?,
         model: session.as_ref().map(|session| session.model.clone()),
@@ -186,18 +200,17 @@ fn session_request(installation_id: String, access_code: String) -> PerslisAiSes
 async fn renew_session(state: &AppState) -> Result<PerslisAiSessionV1, CommandError> {
     let (client, request) = {
         let store = state.store.lock()?;
-        let access_code = store
-            .setting(SETTING_ACCESS_CODE)?
+        let access_code = state
+            .secrets
+            .get(KEY_ACCESS_CODE)
+            .map_err(secret_error)?
             .ok_or_else(|| CommandError::new("access-code-required", "Enter your Perslis access code in Settings first."))?;
         let request = session_request(store.installation_id()?, access_code);
         (state.perslis.lock()?.clone(), request)
     };
     let session = client.open_session(&request).await?;
-    let store = state.store.lock()?;
-    store.set_setting(
-        SETTING_SESSION,
-        Some(&serde_json::to_string(&session).map_err(|error| CommandError::new("storage", error.to_string()))?),
-    )?;
+    let encoded = serde_json::to_string(&session).map_err(|error| CommandError::new("storage", error.to_string()))?;
+    state.secrets.set(KEY_SESSION, &encoded).map_err(secret_error)?;
     Ok(session)
 }
 
@@ -250,6 +263,34 @@ fn scan_error(error: std::io::Error) -> CommandError {
     }
 }
 
+/// Scan a folder on a blocking thread. When a bookmark is given, the scoped
+/// access it grants is opened and closed on that same thread; a stale
+/// bookmark is re-minted and returned so the caller can store it.
+async fn scan_with_bookmark(
+    path: PathBuf,
+    bookmark: Option<Vec<u8>>,
+) -> Result<(catalog::Scan, Option<Vec<u8>>), CommandError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let access = bookmark.as_deref().and_then(|bytes| match bookmarks::resolve(bytes) {
+            Ok(access) => Some(access),
+            Err(error) => {
+                eprintln!("LIST: bookmark did not resolve, falling back to the stored path: {error}");
+                None
+            }
+        });
+        let scan_path = access.as_ref().map(|access| access.path.clone()).unwrap_or(path);
+        let scan = catalog::scan_folder(&scan_path).map_err(scan_error)?;
+        let refreshed = match access.as_ref() {
+            Some(access) if access.stale => bookmarks::create(&scan_path).ok(),
+            _ => None,
+        };
+        drop(access);
+        Ok((scan, refreshed))
+    })
+    .await
+    .map_err(|error| CommandError::new("scan-failed", error.to_string()))?
+}
+
 #[tauri::command]
 async fn add_folder(
     app: AppHandle,
@@ -268,11 +309,15 @@ async fn add_folder(
     // Canonical form so an alias, symlink, or case variant of a folder that
     // is already in the library updates that entry instead of duplicating it.
     let path = picked_path.canonicalize().unwrap_or(picked_path);
-    let scan_path = path.clone();
-    let scan = tauri::async_runtime::spawn_blocking(move || catalog::scan_folder(&scan_path))
+    let bookmark_path = path.clone();
+    // Mint the bookmark while the open-panel grant is fresh; failure only
+    // means access lasts for this launch.
+    let bookmark = tauri::async_runtime::spawn_blocking(move || bookmarks::create(&bookmark_path))
         .await
         .map_err(|error| CommandError::new("scan-failed", error.to_string()))?
-        .map_err(scan_error)?;
+        .map_err(|error| eprintln!("LIST: could not keep access to the folder across launches: {error}"))
+        .ok();
+    let (scan, _) = scan_with_bookmark(path.clone(), None).await?;
     let mut store = state.store.lock()?;
     let existing = store
         .folders()?
@@ -286,6 +331,7 @@ async fn add_folder(
         &folder_name(&path),
         &path.display().to_string(),
         &scan,
+        bookmark.as_deref(),
     )?;
     Ok(Some(record))
 }
@@ -295,20 +341,22 @@ async fn rescan_folder(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<FolderRecord, CommandError> {
-    let folder = {
+    let (folder, bookmark) = {
         let store = state.store.lock()?;
-        store
+        let folder = store
             .folder(&id)?
-            .ok_or_else(|| CommandError::new("folder-missing", "This folder is not in your library."))?
+            .ok_or_else(|| CommandError::new("folder-missing", "This folder is not in your library."))?;
+        (folder.clone(), store.folder_bookmark(&folder.id)?)
     };
-    let path = PathBuf::from(&folder.path);
-    let scan_path = path.clone();
-    let scan = tauri::async_runtime::spawn_blocking(move || catalog::scan_folder(&scan_path))
-        .await
-        .map_err(|error| CommandError::new("scan-failed", error.to_string()))?
-        .map_err(scan_error)?;
+    let (scan, refreshed) = scan_with_bookmark(PathBuf::from(&folder.path), bookmark).await?;
     let mut store = state.store.lock()?;
-    Ok(store.replace_folder_scan(&folder.id, &folder.name, &folder.path, &scan)?)
+    Ok(store.replace_folder_scan(
+        &folder.id,
+        &folder.name,
+        &folder.path,
+        &scan,
+        refreshed.as_deref(),
+    )?)
 }
 
 #[tauri::command]
@@ -321,7 +369,7 @@ fn remove_folder(state: State<'_, AppState>, id: String) -> Result<bool, Command
 fn perslis_status(state: State<'_, AppState>) -> Result<SessionStatus, CommandError> {
     let store = state.store.lock()?;
     let endpoint = state.perslis.lock()?.base_url().to_owned();
-    session_status(&store, &endpoint)
+    session_status(&store, state.secrets.as_ref(), &endpoint)
 }
 
 #[tauri::command]
@@ -336,30 +384,26 @@ async fn connect(
             "That access code is too short.",
         ));
     }
-    {
-        let store = state.store.lock()?;
-        store.set_setting(SETTING_ACCESS_CODE, Some(&access_code))?;
-        store.set_setting(SETTING_SESSION, None)?;
-    }
+    state.secrets.set(KEY_ACCESS_CODE, &access_code).map_err(secret_error)?;
+    state.secrets.delete(KEY_SESSION).map_err(secret_error)?;
     if let Err(error) = renew_session(&state).await {
-        let store = state.store.lock()?;
         if error.code == "access-code-required" || error.code == "unauthorized" {
-            store.set_setting(SETTING_ACCESS_CODE, None)?;
+            state.secrets.delete(KEY_ACCESS_CODE).map_err(secret_error)?;
         }
         return Err(error);
     }
     let store = state.store.lock()?;
     let endpoint = state.perslis.lock()?.base_url().to_owned();
-    session_status(&store, &endpoint)
+    session_status(&store, state.secrets.as_ref(), &endpoint)
 }
 
 #[tauri::command]
 fn disconnect(state: State<'_, AppState>) -> Result<SessionStatus, CommandError> {
+    state.secrets.delete(KEY_ACCESS_CODE).map_err(secret_error)?;
+    state.secrets.delete(KEY_SESSION).map_err(secret_error)?;
     let store = state.store.lock()?;
-    store.set_setting(SETTING_ACCESS_CODE, None)?;
-    store.set_setting(SETTING_SESSION, None)?;
     let endpoint = state.perslis.lock()?.base_url().to_owned();
-    session_status(&store, &endpoint)
+    session_status(&store, state.secrets.as_ref(), &endpoint)
 }
 
 /// Point the client at a loopback endpoint for local end-to-end runs. The
@@ -370,9 +414,9 @@ fn set_endpoint(state: State<'_, AppState>, base_url: String) -> Result<SessionS
     let client = PerslisClient::new(&base_url)?;
     let store = state.store.lock()?;
     store.set_setting(SETTING_ENDPOINT, Some(&base_url))?;
-    store.set_setting(SETTING_SESSION, None)?;
+    state.secrets.delete(KEY_SESSION).map_err(secret_error)?;
     *state.perslis.lock()? = client;
-    session_status(&store, &base_url)
+    session_status(&store, state.secrets.as_ref(), &base_url)
 }
 
 #[tauri::command]
@@ -394,13 +438,9 @@ async fn ask(
     // Last 12 turns, each cut to the contract's turn length, so a long earlier
     // answer can never make the next question invalid.
     let trimmed_conversation = list_contracts::conversation_window(conversation);
-    let (client, catalog, token) = {
+    let (client, catalog) = {
         let store = state.store.lock()?;
-        let catalog = store.catalog_projection()?;
-        let token = stored_session(&store)?
-            .filter(|session| session.is_live_at(Utc::now()))
-            .map(|session| session.token);
-        (state.perslis.lock()?.clone(), catalog, token)
+        (state.perslis.lock()?.clone(), store.catalog_projection()?)
     };
     if catalog.folders.is_empty() {
         return Err(CommandError::new(
@@ -408,8 +448,10 @@ async fn ask(
             "Add a folder to your library before asking about it.",
         ));
     }
-    let token = match token {
-        Some(token) => token,
+    let token = match stored_session(state.secrets.as_ref())?
+        .filter(|session| session.is_live_at(Utc::now()))
+    {
+        Some(session) => session.token,
         None => renew_session(&state).await?.token,
     };
     let request = PerslisAiAskRequestV1 {
@@ -449,9 +491,9 @@ async fn desktop_agent_status() -> Result<DesktopAgentStatus, CommandError> {
     Ok(DesktopAgentStatus {
         reachable,
         detail: if reachable {
-            "The LIST Desktop Agent is running on this Mac.".to_owned()
+            "LIST Desktop is running on this Mac.".to_owned()
         } else {
-            "The Desktop Agent is not running here. It is a separate, free download.".to_owned()
+            "LIST Desktop is not running here. It is a separate, free download.".to_owned()
         },
         download_url: DESKTOP_AGENT_URL.to_owned(),
     })
@@ -464,9 +506,30 @@ fn open_desktop_agent_page(app: AppHandle) -> Result<(), CommandError> {
         .map_err(|error| CommandError::new("opener", error.to_string()))
 }
 
-fn build_state(data_dir: PathBuf) -> Result<AppState, Box<dyn std::error::Error>> {
+/// Move secrets a pre-Keychain build left in the catalog database into the
+/// secret store, then erase them there. Best effort and idempotent.
+fn migrate_legacy_secrets(store: &Store, secrets: &dyn SecretStore) -> Result<(), Box<dyn std::error::Error>> {
+    for (legacy, key) in [
+        (LEGACY_SETTING_ACCESS_CODE, KEY_ACCESS_CODE),
+        (LEGACY_SETTING_SESSION, KEY_SESSION),
+    ] {
+        if let Some(value) = store.setting(legacy)? {
+            if secrets.get(key)?.is_none() {
+                secrets.set(key, &value)?;
+            }
+            store.set_setting(legacy, None)?;
+        }
+    }
+    Ok(())
+}
+
+fn build_state(
+    data_dir: PathBuf,
+    secrets: Box<dyn SecretStore>,
+) -> Result<AppState, Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&data_dir)?;
     let store = Store::open(&data_dir.join("list-store.sqlite"))?;
+    migrate_legacy_secrets(&store, secrets.as_ref())?;
     let endpoint = store
         .setting(SETTING_ENDPOINT)?
         .filter(|endpoint| perslis::endpoint_is_allowed(endpoint))
@@ -475,8 +538,20 @@ fn build_state(data_dir: PathBuf) -> Result<AppState, Box<dyn std::error::Error>
     Ok(AppState {
         store: Mutex::new(store),
         perslis: Mutex::new(client),
+        secrets,
         data_dir,
     })
+}
+
+fn platform_secret_store() -> Box<dyn SecretStore> {
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(secrets::KeychainStore::new(secrets::SERVICE))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Box::new(secrets::MemoryStore::default())
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -486,7 +561,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
-            let state = build_state(data_dir)?;
+            let state = build_state(data_dir, platform_secret_store())?;
             app.manage(state);
             if let Some(window) = app.get_webview_window("main") {
                 window.show()?;
@@ -515,11 +590,16 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use secrets::MemoryStore;
+
+    fn scratch() -> PathBuf {
+        std::env::temp_dir().join(format!("list-store-state-{}", uuid::Uuid::new_v4()))
+    }
 
     #[test]
     fn state_defaults_to_the_production_endpoint_and_ignores_disallowed_overrides() {
-        let dir = std::env::temp_dir().join(format!("list-store-state-{}", uuid::Uuid::new_v4()));
-        let state = build_state(dir.clone()).expect("state");
+        let dir = scratch();
+        let state = build_state(dir.clone(), Box::new(MemoryStore::default())).expect("state");
         assert_eq!(state.perslis.lock().unwrap().base_url(), perslis::PRODUCTION_BASE_URL);
         state
             .store
@@ -528,7 +608,7 @@ mod tests {
             .set_setting(SETTING_ENDPOINT, Some("https://evil.example"))
             .unwrap();
         drop(state);
-        let reopened = build_state(dir.clone()).expect("state");
+        let reopened = build_state(dir.clone(), Box::new(MemoryStore::default())).expect("state");
         assert_eq!(reopened.perslis.lock().unwrap().base_url(), perslis::PRODUCTION_BASE_URL);
         std::fs::remove_dir_all(dir).ok();
     }
@@ -536,11 +616,33 @@ mod tests {
     #[test]
     fn session_status_is_disconnected_without_a_stored_session() {
         let store = Store::open_in_memory().unwrap();
-        let status = session_status(&store, perslis::PRODUCTION_BASE_URL).unwrap();
+        let secrets = MemoryStore::default();
+        let status = session_status(&store, &secrets, perslis::PRODUCTION_BASE_URL).unwrap();
         assert!(!status.connected);
         assert!(!status.has_access_code);
         assert_eq!(status.installation_id.len(), 36);
         assert_eq!(status.endpoint, "https://perslis.com");
+    }
+
+    #[test]
+    fn legacy_database_secrets_move_to_the_secret_store_once() {
+        let dir = scratch();
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let store = Store::open(&dir.join("list-store.sqlite")).unwrap();
+            store.set_setting(LEGACY_SETTING_ACCESS_CODE, Some("beta-code-1234")).unwrap();
+            store.set_setting(LEGACY_SETTING_SESSION, Some("{\"not\":\"a session\"}")).unwrap();
+        }
+        let state = build_state(dir.clone(), Box::new(MemoryStore::default())).expect("state");
+        assert_eq!(state.secrets.get(KEY_ACCESS_CODE).unwrap().as_deref(), Some("beta-code-1234"));
+        let store = state.store.lock().unwrap();
+        assert_eq!(store.setting(LEGACY_SETTING_ACCESS_CODE).unwrap(), None, "plaintext code is erased from the database");
+        assert_eq!(store.setting(LEGACY_SETTING_SESSION).unwrap(), None);
+        // An invalid legacy session is dropped rather than trusted.
+        assert!(stored_session(state.secrets.as_ref()).unwrap().is_none());
+        drop(store);
+        drop(state);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

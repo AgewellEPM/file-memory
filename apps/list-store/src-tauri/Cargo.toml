@@ -25,5 +25,10 @@ tauri-plugin-opener = "2"
 thiserror.workspace = true
 uuid.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSObject", "NSString", "NSURL"] }
+security-framework = "3"
+
 [dev-dependencies]
 tokio.workspace = true

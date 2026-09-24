@@ -1,4 +1,4 @@
-# LIST Desktop Agent — macOS DMG release runbook
+# LIST Desktop — macOS DMG release runbook
 
 **Label — honest, per the global deliverable rules:**
 
