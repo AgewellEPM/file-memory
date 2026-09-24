@@ -15,6 +15,11 @@ sys.path.insert(0, str(PROJECT_DIR))
 
 from _helpers import BaseDirTestCase  # noqa: E402
 import file_memory_ai_history as h  # noqa: E402
+# The adapters and the reconstruction layer are separate modules behind the
+# ``h`` facade; each resolves these helpers in its own globals, so patch them
+# per module rather than only on the facade.
+import file_memory_ai_history_reconstruct as h_reconstruct  # noqa: E402
+import file_memory_ai_history_sources as h_sources  # noqa: E402
 from file_memory_storage import ensure_db  # noqa: E402
 
 
@@ -34,9 +39,10 @@ class TestAIHistory(BaseDirTestCase):
         self.kist_undo = self.fake / "kist" / "stack.jsonl"
         self.perslis_idx = self.fake / "perslis" / "index.jsonl"
         self._patches = [
-            mock.patch.object(h, "_claude_projects_dir", return_value=self.fake / "claude"),
-            mock.patch.object(h, "_kist_undo_path", return_value=self.kist_undo),
-            mock.patch.object(h, "_perslis_receipts_index", return_value=self.perslis_idx),
+            mock.patch.object(h_sources, "_claude_projects_dir", return_value=self.fake / "claude"),
+            mock.patch.object(h_reconstruct, "_claude_projects_dir", return_value=self.fake / "claude"),
+            mock.patch.object(h_sources, "_kist_undo_path", return_value=self.kist_undo),
+            mock.patch.object(h_sources, "_perslis_receipts_index", return_value=self.perslis_idx),
         ]
         for p in self._patches:
             p.start()

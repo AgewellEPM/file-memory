@@ -73,6 +73,23 @@ class TestNoLibrarySystemExit(BaseDirTestCase):
             "file_memory_video_behavior_render.py",
             "file_memory_video_service.py",
             "file_memory_video_processor.py",
+            # file_memory_storage.py was split into these library leaves.
+            "file_memory_storage_schema.py",
+            "file_memory_storage_graph.py",
+            # file_memory_journal.py was split into these library leaves; the
+            # facade keeps the writers and the journal/scribe CLI edges.
+            "file_memory_journal_compose.py",
+            "file_memory_journal_summary.py",
+            # file_memory_ai_history.py was split into these library leaves;
+            # the facade keeps the cmd_ai_history CLI edge.
+            "file_memory_ai_history_sources.py",
+            "file_memory_ai_history_reconstruct.py",
+            # file_memory_activity.py was split into these library leaves.
+            "file_memory_activity_events.py",
+            "file_memory_activity_rollup.py",
+            # NOTE: file_memory_cli_commands.py and file_memory_cli_parser.py
+            # are deliberately absent — they are CLI edges, and converting a
+            # library error into SystemExit is exactly their job.
         ]
         import re
 

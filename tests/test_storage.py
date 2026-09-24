@@ -55,7 +55,7 @@ class TestStorageCorrectness(BaseDirTestCase):
         # Multi-site pin: every 'until' consumer must route through
         # parse_datetime_end, named per file.
         sites = {
-            "file_memory_cli.py": 1,   # cmd_search
+            "file_memory_cli_commands.py": 1,  # cmd_search
             "file_memory_mcp.py": 2,   # _mcp_search + _mcp_ask
         }
         for name, expected in sites.items():
@@ -150,7 +150,7 @@ class TestMigrateOnMove(BaseDirTestCase):
 
     def test_organize_calls_migration_after_move(self) -> None:
         # Source pin: the organize command must migrate memory after shutil.move.
-        source = (PROJECT_DIR / "file_memory_cli.py").read_text()
+        source = (PROJECT_DIR / "file_memory_cli_commands.py").read_text()
         move_idx = source.find("shutil.move(str(source_path), str(target_path))")
         migrate_idx = source.find("migrate_file_path(conn, source_path, target_path)")
         self.assertGreater(move_idx, 0)
