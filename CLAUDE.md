@@ -6,8 +6,24 @@
 - Edges: `file_memory_cli.py` (CLI/REPL), `file_memory_mcp.py` (MCP stdio
   server), `file_memory_ui.py` (Tkinter). `file_memory.py` is a compat shim —
   never add logic there.
-- `file_memory_storage.py` is ~1,300 lines (RED zone): split it before adding
-  features (graph layer vs. entries/files CRUD is the natural seam).
+- Five former RED-zone modules are now split into leaf modules behind a
+  facade of the original name (mechanical, no behavior change). Add new code
+  to the right leaf, never back into a facade; `tests/test_python_module_sizes.py`
+  pins the layout, the ≤1,000-line budget, and the re-export identity map.
+  - `file_memory_storage.py` → `_schema` (DDL, `ensure_db`, `open_readonly_db`),
+    `_graph` (nodes + typed relations), facade (entries/files CRUD + search).
+    The graph leaf never commits; `remember_file`/`migrate_file_path` own the
+    transaction.
+  - `file_memory_cli.py` → `_commands` (organize/search/ask/ui/mcp/autopilot/
+    terminal-observation), `_parser` (`build_parser` + REPL), facade (`main`
+    only, ≤250 lines).
+  - `file_memory_journal.py` → `_compose` (paths, collectors, composers),
+    `_summary` (`build_day_summary` + AI narrative), facade (writers + CLI).
+  - `file_memory_ai_history.py` → `_sources` (constants, normalization,
+    adapters), `_reconstruct` (point-in-time restore), facade (schema,
+    ingest/scan, queries, CLI).
+  - `file_memory_activity.py` → `_events` (constants, settings, evidence
+    writes), `_rollup` (reducers), facade (shell/launchd integration edge).
 
 ## Hard invariants (pinned by tests — do not break)
 - Library modules never `raise SystemExit`; they raise

@@ -5,6 +5,10 @@ import unittest
 from unittest.mock import patch
 
 import file_memory_cli
+# ``ensure_db`` moved with the handlers into the commands leaf when
+# file_memory_cli was split; the facade still re-exports it, but patching the
+# name the handler actually resolves means patching it here.
+import file_memory_cli_commands
 
 
 class AutopilotCLIContractTests(unittest.TestCase):
@@ -14,7 +18,7 @@ class AutopilotCLIContractTests(unittest.TestCase):
         with patch("sys.argv", ["file_memory.py", "autopilot", "status", "--project", "/test/project", "--json"]), \
                 patch("file_memory_autopilot.autopilot_status", return_value=snapshot) as status, \
                 patch.object(file_memory_cli, "_configure_base_dir_if_missing") as configure, \
-                patch.object(file_memory_cli, "ensure_db") as database, \
+                patch.object(file_memory_cli_commands, "ensure_db") as database, \
                 contextlib.redirect_stdout(output):
             file_memory_cli.main()
         status.assert_called_once_with("/test/project")
@@ -41,7 +45,7 @@ class AutopilotCLIContractTests(unittest.TestCase):
                 patch("file_memory_worker_observation.worker_observation_status", return_value=snapshot) as status, \
                 patch("file_memory_autopilot.autopilot_status", side_effect=AssertionError("No project request")), \
                 patch.object(file_memory_cli, "_configure_base_dir_if_missing") as configure, \
-                patch.object(file_memory_cli, "ensure_db") as database, contextlib.redirect_stdout(output):
+                patch.object(file_memory_cli_commands, "ensure_db") as database, contextlib.redirect_stdout(output):
             file_memory_cli.main()
         status.assert_called_once_with()
         configure.assert_not_called()

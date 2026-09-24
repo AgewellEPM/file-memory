@@ -7,6 +7,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 import file_memory_cli as cli
+# ``ensure_db`` moved with the handlers into the commands leaf when
+# file_memory_cli was split; patch the name the handler actually resolves.
+import file_memory_cli_commands
 
 
 class TerminalActivityCLITests(unittest.TestCase):
@@ -28,7 +31,7 @@ class TerminalActivityCLITests(unittest.TestCase):
                                        "--enrollment-id", self.enrollment, "--json"]), \
                     patch.object(cli.sys, "stdin", stdin), \
                     patch.object(cli, "_configure_base_dir_if_missing") as configure, \
-                    patch.object(cli, "ensure_db") as database, contextlib.redirect_stdout(output):
+                    patch.object(file_memory_cli_commands, "ensure_db") as database, contextlib.redirect_stdout(output):
                 try:
                     cli.main()
                 finally:
@@ -88,7 +91,7 @@ class TerminalActivityCLITests(unittest.TestCase):
         with patch.dict("sys.modules", {"file_memory_terminal_runner": runner}), \
                 patch("sys.argv", ["file_memory.py", "terminal-observation"] + arguments), \
                 patch.object(cli, "_configure_base_dir_if_missing") as configure, \
-                patch.object(cli, "ensure_db") as database, \
+                patch.object(file_memory_cli_commands, "ensure_db") as database, \
                 contextlib.redirect_stdout(io.StringIO()) as stdout, \
                 contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as result:
             cli.main()
