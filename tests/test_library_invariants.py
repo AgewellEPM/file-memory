@@ -60,6 +60,19 @@ class TestNoLibrarySystemExit(BaseDirTestCase):
             "file_memory_search.py",
             "file_memory_ai.py",
             "file_memory_ops.py",
+            # file_memory_video.py was split into these sibling library
+            # modules; the facade keeps only the cmd_videos CLI edge.
+            "file_memory_video_schema.py",
+            "file_memory_video_redact.py",
+            "file_memory_video_discovery.py",
+            "file_memory_video_vision.py",
+            "file_memory_video_synthesis.py",
+            "file_memory_video_persist.py",
+            "file_memory_video_sidecars.py",
+            "file_memory_video_behavior.py",
+            "file_memory_video_behavior_render.py",
+            "file_memory_video_service.py",
+            "file_memory_video_processor.py",
         ]
         import re
 
