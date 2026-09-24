@@ -68,8 +68,17 @@ cd ~/kist-site   # or the feat/list-ai-endpoint worktree
 vercel env add ANTHROPIC_API_KEY production      # provider key
 vercel env add LIST_AI_SESSION_SECRET production # openssl rand -hex 32
 vercel env add LIST_AI_ACCESS_CODES production   # comma-separated beta codes
-npm run check && vercel deploy --prod            # same gate as deploy.sh
+npm run check && vercel deploy --prod --force    # same gate as deploy.sh; --force on the first deploy
 ```
+
+**Use `--force` on the first deployment that adds these functions.** On
+2026-09-24 the first remote build restored another deployment's build cache
+(a Python lockfile without this lane's dependency) and the nested
+`/api/list/v1/*` routes came back 404 while a `--prebuilt` deploy of the
+identical local build output worked. A cache-free rebuild (`vercel deploy
+--force`) routed correctly: session 400 on an empty body, ask 401 without a
+token, and the full session → ask flow answered with the preview's fake
+upstream. Python 3.12 and the SDK install were confirmed in that build log.
 
 Preview deployments use the same variables scoped to `preview`. On
 2026-09-24 the `preview` scope was given test-only values
