@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://list.enterprise/contracts/perslis-ai/v1/session.schema.json",
+  "title": "Perslis AI session v1",
+  "description": "A bearer token bound to one installation, the exact request bounds the server enforces, the model that will answer, and the data policy the client shows the user before the first question leaves the machine.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "token", "issuedAt", "expiresAt", "limits", "model", "dataPolicy"],
+  "properties": {
+    "schemaVersion": { "const": "list.perslis-ai-session.v1" },
+    "token": { "type": "string", "minLength": 16, "maxLength": 4096 },
+    "issuedAt": { "type": "string", "format": "date-time" },
+    "expiresAt": { "type": "string", "format": "date-time" },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["maxQuestionCharacters", "maxCatalogItems", "maxConversationTurns", "maxAnswerTokens"],
+      "properties": {
+        "maxQuestionCharacters": { "const": 2000 },
+        "maxCatalogItems": { "const": 400 },
+        "maxConversationTurns": { "const": 12 },
+        "maxAnswerTokens": { "type": "integer", "minimum": 256, "maximum": 8192 }
+      }
+    },
+    "model": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "dataPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "storedByPerslis", "usedForTraining", "providerRetentionDays"],
+      "properties": {
+        "provider": { "const": "anthropic" },
+        "storedByPerslis": { "const": false },
+        "usedForTraining": { "const": false },
+        "providerRetentionDays": { "type": "integer", "minimum": 0, "maximum": 365 }
+      }
+    }
+  }
+}

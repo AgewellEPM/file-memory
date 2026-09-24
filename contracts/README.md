@@ -18,6 +18,19 @@ deterministic journal, captured items, activity timeline, and the exact
 observed/engaged/session/unknown-time evidence receipt without turning gaps
 into idle time.
 
+`perslis-ai/v1/*.schema.json` is the boundary between the sandboxed Mac App
+Store build of LIST (`apps/list-store`) and the AI lane hosted on perslis.com.
+The store client ships zero local models. `session-request` → `session` opens
+a bearer session for one installation behind a beta access code and returns
+the exact bounds, the answering model, and a data policy that must state
+`storedByPerslis: false` and `usedForTraining: false`. `ask-request` carries
+one question (≤2,000 characters), at most 12 prior turns, and a bounded
+catalog projection (≤400 items, relative paths only, never file contents);
+`answer` returns the text, provider token usage, and only references whose
+path appears verbatim in the answer. `error` fixes retryability by code so a
+client can never be talked into retrying a refusal. Endpoints:
+`POST /api/list/v1/session` and `POST /api/list/v1/ask`.
+
 Rules:
 
 - Existing versions are immutable after release.

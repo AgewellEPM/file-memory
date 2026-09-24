@@ -1,0 +1,8 @@
+{
+  "schemaVersion": "list.perslis-ai-error.v1",
+  "code": "rate-limited",
+  "message": "This installation has used its hourly question allowance.",
+  "retryable": true,
+  "retryAfterSeconds": 900,
+  "requestId": "0b7f9e2d-6c4a-4f1b-8e3d-5a6b7c8d9e0f"
+}

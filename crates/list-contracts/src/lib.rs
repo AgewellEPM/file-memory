@@ -10,6 +10,10 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use thiserror::Error;
 
+/// Perslis-hosted AI lane for the sandboxed store client (`contracts/perslis-ai/v1`).
+pub mod perslis_ai;
+pub use perslis_ai::*;
+
 pub const EVENT_SCHEMA_V1: &str = "list.event.v1";
 pub const EVIDENCE_SCHEMA_V1: &str = "list.evidence.v1";
 pub const CLAIM_SCHEMA_V1: &str = "list.claim.v1";
@@ -50,6 +54,12 @@ pub enum ContractError {
     DayReportedWrite,
     #[error("day metric relationship is invalid: {0}")]
     InvalidDayMetric(&'static str),
+    #[error("perslis ai payload exceeds its declared bound: {0}")]
+    PerslisAiBound(&'static str),
+    #[error("perslis ai payload is invalid: {0}")]
+    PerslisAiInvalid(&'static str),
+    #[error("perslis ai data policy must keep prompts unstored and untrained")]
+    PerslisAiUnsafeDataPolicy,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

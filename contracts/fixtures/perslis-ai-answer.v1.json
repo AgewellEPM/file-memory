@@ -1,0 +1,19 @@
+{
+  "schemaVersion": "list.perslis-ai-answer.v1",
+  "requestId": "0b7f9e2d-6c4a-4f1b-8e3d-5a6b7c8d9e0f",
+  "answer": "Two files look like tax documents: Taxes/2025/W-2.pdf (saved 2 Mar 2026) and Taxes/2025/1099-INT.pdf (saved 4 Mar 2026). Photos/spring-hike.jpg is a photo, not a tax document.",
+  "model": "claude-opus-5",
+  "usage": {
+    "inputTokens": 812,
+    "outputTokens": 64,
+    "cacheReadInputTokens": 640,
+    "cacheCreationInputTokens": 0
+  },
+  "references": [
+    { "folder": "f-1", "path": "Taxes/2025/W-2.pdf" },
+    { "folder": "f-1", "path": "Taxes/2025/1099-INT.pdf" },
+    { "folder": "f-1", "path": "Photos/spring-hike.jpg" }
+  ],
+  "answeredAt": "2026-09-23T04:05:12Z",
+  "warnings": []
+}

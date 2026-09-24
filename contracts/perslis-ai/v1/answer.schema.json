@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://list.enterprise/contracts/perslis-ai/v1/answer.schema.json",
+  "title": "Perslis AI answer v1",
+  "description": "The answer to one ask request. References are catalog items whose relative path appears verbatim in the answer; the server never invents paths. Usage is the provider's own token accounting so the client can show cost honestly.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "requestId", "answer", "model", "usage", "references", "answeredAt", "warnings"],
+  "properties": {
+    "schemaVersion": { "const": "list.perslis-ai-answer.v1" },
+    "requestId": { "type": "string", "format": "uuid" },
+    "answer": { "type": "string", "minLength": 1, "maxLength": 20000 },
+    "model": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"],
+      "properties": {
+        "inputTokens": { "type": "integer", "minimum": 0 },
+        "outputTokens": { "type": "integer", "minimum": 0 },
+        "cacheReadInputTokens": { "type": "integer", "minimum": 0 },
+        "cacheCreationInputTokens": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "references": {
+      "type": "array",
+      "maxItems": 400,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["folder", "path"],
+        "properties": {
+          "folder": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "path": { "type": "string", "minLength": 1, "maxLength": 1024 }
+        }
+      }
+    },
+    "answeredAt": { "type": "string", "format": "date-time" },
+    "warnings": { "type": "array", "items": { "type": "string" } }
+  }
+}
