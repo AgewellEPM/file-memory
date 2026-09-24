@@ -78,8 +78,14 @@ Run locally:
 cargo test --workspace
 python3 -m unittest discover -s tests
 cd apps/list-desktop && npm ci && npm run build
+cd apps/list-store && npm ci && npm run build          # sandboxed Mac App Store build (docs/STORE_APP.md)
+apps/list-store/scripts/verify-sandbox.sh              # proves the store build runs inside the App Sandbox
 cd bar && ./build-filememory-bar.sh && codesign --verify --deep --strict List.app
 ```
+
+Ship channels are documented in `docs/STORE_APP.md` (Mac App Store build),
+`docs/RELEASE_MACOS_DMG.md` (notarized Desktop Agent DMG), and
+`docs/PERSLIS_AI.md` (the Perslis-hosted AI lane the store build uses).
 
 CI tests Core on macOS, Windows, and Linux. It builds the native Mac adapter on
 macOS and the shared LIST desktop only on Windows and Linux. A build on one

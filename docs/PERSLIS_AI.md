@@ -1,0 +1,92 @@
+# Perslis AI lane (store client ↔ perslis.com)
+
+**Label: PILOT-READY once deployed with real credentials and the loopback
+end-to-end run below passes; PROTOTYPE until then.** Enterprise-blocked on:
+per-installation quotas (needs a KV store), real accounts instead of beta
+access codes, and alerting on spend/abuse.
+
+## What it is
+
+The Mac App Store build of LIST (`apps/list-store`) ships zero local models.
+Every question is answered by two Vercel Python functions on perslis.com:
+
+| Endpoint | Contract | Purpose |
+|---|---|---|
+| `POST /api/list/v1/session` | `contracts/perslis-ai/v1/session-request` → `session` | Beta access code → 24 h bearer token bound to the installation |
+| `POST /api/list/v1/ask` | `ask-request` → `answer` / `error` | One question + bounded catalog projection → answer with verbatim references |
+
+Server code lives in the perslis.com repo (`kist-site`, branch
+`feat/list-ai-endpoint`): `api/list/v1/{session,ask}.py` and
+`api/_lib/list_ai/` (`tokens`, `contract`, `answer`, `http`, `devserver`).
+The contract JSON is vendored there; **this repo's `contracts/perslis-ai/v1`
+is the source of truth** — copy on change and rerun both test suites.
+
+## What leaves the user's Mac
+
+Only when the user asks: the question (≤2,000 chars), up to 12 prior turns,
+and a catalog projection — folder names plus, per file, a **relative** path,
+kind, size, and modification time; at most 400 items, most recent first, with
+an honest `totalItems`/`truncated`. Never file contents, never absolute paths
+(both client and server reject them). The session response states
+`storedByPerslis: false`, `usedForTraining: false`, and the provider's
+retention window; the client shows that before the first question.
+
+## Auth and abuse posture (beta)
+
+- Access codes: `LIST_AI_ACCESS_CODES` (comma-separated plain codes or sha256
+  hex digests). A code is the App Store review demo credential too.
+- Session token: `v1.<claims>.<hmac-sha256>` signed with
+  `LIST_AI_SESSION_SECRET` (≥32 chars), TTL `LIST_AI_SESSION_TTL_SECONDS`
+  (default 86,400). Claims bind the installation id and a fingerprint of the
+  access code, so removing a code revokes its sessions.
+- Per-request caps only. **No per-installation quota yet** — a stateless
+  Vercel function cannot count; add Upstash/KV before public GA and set a
+  spend cap in the Anthropic console meanwhile.
+- Refusals (`stop_reason: refusal`) return `refused` with no partial text.
+
+## Model and cost
+
+`LIST_AI_MODEL` defaults to `claude-opus-5` (via the official Anthropic SDK,
+adaptive thinking, `output_config.effort` = `LIST_AI_EFFORT`, default `low`,
+`max_tokens` = `LIST_AI_MAX_ANSWER_TOKENS`, default 1,500; system prompt cached
+with `cache_control`; `fallbacks: "default"` under the
+`server-side-fallback-2026-07-01` beta so a category refusal is re-run on
+Anthropic's recommended fallback). Sonnet 5 is the 2.5× cheaper lever
+(`LIST_AI_MODEL=claude-sonnet-5`) if volume warrants it.
+
+## Deploy (owner)
+
+```bash
+cd ~/kist-site   # or the feat/list-ai-endpoint worktree
+vercel env add ANTHROPIC_API_KEY production      # provider key
+vercel env add LIST_AI_SESSION_SECRET production # openssl rand -hex 32
+vercel env add LIST_AI_ACCESS_CODES production   # comma-separated beta codes
+npm run check && vercel deploy --prod            # same gate as deploy.sh
+```
+
+Preview deployments use the same variables scoped to `preview`.
+
+## Verification
+
+Hermetic (both interpreters):
+
+```bash
+cd api/_lib && /usr/bin/python3 -m unittest list_ai.tests.test_list_ai
+~/.venvs/list-ai/bin/python -m unittest list_ai.tests.test_list_ai list_ai.tests.test_sdk_integration
+```
+
+The SDK integration test runs a fake Messages API on loopback and pins the
+exact request the SDK sends (model, effort, cached system prompt, fallback
+beta, catalog in the last user turn) with no network or spend.
+
+Loopback end to end with the store app:
+
+```bash
+cd api/_lib && LIST_AI_SESSION_SECRET=$(openssl rand -hex 32) \
+  LIST_AI_ACCESS_CODES=beta-code-1234 LIST_AI_FAKE_UPSTREAM=1 \
+  python3 -m list_ai.devserver --port 8799
+# store app → Settings → Developer → http://127.0.0.1:8799 → Connect with beta-code-1234
+```
+
+Drop `LIST_AI_FAKE_UPSTREAM` and export `ANTHROPIC_API_KEY` to exercise the
+real provider from the dev server.

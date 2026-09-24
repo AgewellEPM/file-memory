@@ -5,6 +5,7 @@ members = [
     "services/list-core",
     "services/perslis-bridge",
     "apps/list-desktop/src-tauri",
+    "apps/list-store/src-tauri",
 ]
 
 [workspace.package]

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Same sandbox as List.entitlements plus the identity entitlements a Mac App
+         Store submission must carry. They must match the provisioning profile
+         (Team VN5845CUT7, bundle com.list.memory.store). -->
+    <key>com.apple.security.app-sandbox</key>
+    <true/>
+    <key>com.apple.security.network.client</key>
+    <true/>
+    <key>com.apple.security.files.user-selected.read-only</key>
+    <true/>
+    <key>com.apple.application-identifier</key>
+    <string>VN5845CUT7.com.list.memory.store</string>
+    <key>com.apple.developer.team-identifier</key>
+    <string>VN5845CUT7</string>
+</dict>
+</plist>

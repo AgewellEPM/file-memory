@@ -1,0 +1,88 @@
+# LIST for the Mac App Store (`apps/list-store`)
+
+**Label: PROTOTYPE → PILOT-READY once the end-to-end run in "Verification"
+passes against a deployed Perslis endpoint.** Not submitted; Apple-side
+prerequisites are listed at the bottom.
+
+## Why a second build exists
+
+The full LIST (`bar/List.app`, the "Desktop Agent") is exactly what the Mac
+App Store sandbox forbids: a background service, an activity collector, VM
+control over loopback sockets, and desktop observation. Apple does not let a
+store binary "unlock" those with an in-app purchase either (guideline 2.5.2;
+the sandbox has no entitlement for them). So the product ships as two builds:
+
+| Build | Channel | Contains |
+|---|---|---|
+| **Store app** (this) | Mac App Store, sandboxed | Folder catalog viewer + Perslis-hosted AI + "Get the Desktop Agent" |
+| **Desktop Agent** | Notarized DMG from perslis.com (free) | Everything: daemon, collector, Days, video memory, projects, bridges |
+
+The store app is useful on its own (catalog + questions) and shows the full
+feature set with a link to the free download. It never downloads or executes
+anything itself.
+
+## What the store app does
+
+- **Library.** The user picks a folder in the system open panel (the only way a
+  sandboxed app gains access). LIST walks it within hard bounds (20,000 files,
+  depth 12; hidden entries, symlinks, `node_modules`/`target`/`Library`
+  skipped) and records **names, kinds, sizes, and dates only**. Contents are
+  never opened. The catalog lives in the app container
+  (`~/Library/Containers/com.list.memory.store`). Absolute paths stay local.
+- **Ask.** Questions go to the Perslis AI lane (`contracts/perslis-ai/v1`):
+  the question, up to 12 prior turns, and a bounded projection of the catalog
+  (≤400 items, relative paths). The session response carries the model and a
+  data policy the UI shows before the first question; a policy claiming
+  storage or training use fails validation and is never shown as safe.
+- **Desktop Agent.** Feature list, a read-only loopback probe of
+  `127.0.0.1:47321/v1/health` to say whether the agent is installed, and a
+  button that opens `https://perslis.com/list/desktop-agent` in the browser.
+- **Settings.** Access code (beta gate), privacy statement, and a developer
+  endpoint override restricted to `https://perslis.com` or loopback.
+
+Deliberately absent: the `list-core` sidecar, `tauri-plugin-shell`, the
+updater (App Store apps must not self-update), arbitrary `open` of paths,
+and any capability beyond `core:default`. The webview CSP is
+`default-src 'self'`; all HTTP happens in Rust.
+
+## Entitlements
+
+`packaging/macos/store/List.entitlements` (local verification) and
+`List.mas.entitlements` (submission, adds the team/application identifiers):
+`app-sandbox`, `network.client`, `files.user-selected.read-only`. Nothing else.
+
+Known limitation: macOS grants a picked folder only for the running process.
+After relaunch the stored catalog still works, but **Rescan** requires picking
+the folder again (surfaced as `folder-access-expired`). Persisting access needs
+security-scoped bookmarks — a follow-up before GA.
+
+## Verification
+
+Hermetic (no network, no certificates):
+
+```bash
+cargo test -p list-contracts -p list-store      # contract + catalog + store + fake-Perslis client tests
+cd apps/list-store && npm ci && npm run build   # TypeScript strict build
+```
+
+Sandbox proof (ad-hoc signature carrying the sandbox entitlement; macOS must
+create the container on launch):
+
+```bash
+apps/list-store/scripts/verify-sandbox.sh
+```
+
+End to end against a local Perslis (`~/kist-site` worktree, see
+`docs/PERSLIS_AI.md`): run the endpoint on loopback, set the endpoint in
+Settings → Developer, connect with a beta access code, add a folder, ask.
+
+## Apple-side prerequisites (owner)
+
+1. App Store Connect app record for `com.list.memory.store` (name, category
+   Productivity, age rating, privacy nutrition labels: "Data not collected"
+   except the question text sent to Perslis when the user asks).
+2. Certificates: *3rd Party Mac Developer Application* and *Installer*.
+3. Mac App Store provisioning profile for the bundle id, saved locally.
+4. `LIST_MAS_PROFILE=… apps/list-store/scripts/build-mas.sh` → `dist-mas/LIST.pkg`.
+5. Upload with Transporter, add screenshots, submit. First review is typically
+   1–3 days; provide a beta access code as the review demo credential.
