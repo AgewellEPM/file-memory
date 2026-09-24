@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  Hardened-runtime entitlements for List.app (the main executable).
+  Applied by scripts/release-macos-dmg.sh; rationale in docs/RELEASE_MACOS_DMG.md.
+
+  com.apple.security.automation.apple-events
+    The bundled Python brain (file_memory_tracker.py) and the optional Perslis
+    helper tools in Contents/MacOS run /usr/bin/osascript against System Events
+    to read the front window title. Those children are attributed to List.app
+    as the TCC "responsible process", so the Apple Events permission (and the
+    consent prompt, worded by NSAppleEventsUsageDescription in Info.plist)
+    belongs to the app.
+
+  Deliberately absent — no code path needs them and each weakens the runtime:
+    com.apple.security.cs.disable-library-validation   (loads no third-party code)
+    com.apple.security.cs.allow-unsigned-executable-memory
+    com.apple.security.cs.allow-jit                    (no JIT, no JavaScriptCore)
+    com.apple.security.cs.allow-dyld-environment-variables
+  Accessibility, Screen Recording, Files & Folders and Input Monitoring are
+  TCC permissions, not entitlements; the usage strings live in Info.plist.
+-->
+<dict>
+    <key>com.apple.security.automation.apple-events</key>
+    <true/>
+</dict>
+</plist>
