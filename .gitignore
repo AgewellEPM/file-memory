@@ -13,3 +13,6 @@ apps/list-desktop/src-tauri/binaries/
 
 # internal autopilot mission handoff log — never ship
 docs/APPLICATIONS_HANDOFF.md
+
+# Claude Code agent worktrees (local only)
+.claude/
