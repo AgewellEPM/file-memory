@@ -10,6 +10,8 @@ use std::sync::Mutex;
 pub const SERVICE: &str = "com.list.memory.store";
 pub const KEY_ACCESS_CODE: &str = "access-code";
 pub const KEY_SESSION: &str = "perslis-session";
+/// Long-lived refresh token from a Google sign-in; renews sessions silently.
+pub const KEY_REFRESH: &str = "perslis-refresh";
 
 pub trait SecretStore: Send + Sync {
     fn get(&self, key: &str) -> Result<Option<String>, String>;

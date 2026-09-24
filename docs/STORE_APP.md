@@ -37,8 +37,12 @@ anything itself.
 - **LIST Desktop.** Feature list, a read-only loopback probe of
   `127.0.0.1:47321/v1/health` to say whether LIST Desktop is installed, and a
   button that opens `https://perslis.com/list/desktop` in the browser.
-- **Settings.** Access code (beta gate), privacy statement, and a developer
-  endpoint override restricted to `https://perslis.com` or loopback.
+- **Settings.** Sign in with Google (opens perslis.com in the browser; the
+  grant comes back through the app's URL scheme `com.list.memory.store://`
+  and is exchanged for a session plus a refresh token, so signing in happens
+  once), a beta access code as the fallback, the privacy statement, and a
+  developer endpoint override restricted to `https://perslis.com` or loopback.
+  The flow is described in `docs/PERSLIS_AI.md`.
 
 Deliberately absent: the `list-core` sidecar, `tauri-plugin-shell`, the
 updater (App Store apps must not self-update), arbitrary `open` of paths,

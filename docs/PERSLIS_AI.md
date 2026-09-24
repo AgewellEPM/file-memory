@@ -31,10 +31,50 @@ an honest `totalItems`/`truncated`. Never file contents, never absolute paths
 `storedByPerslis: false`, `usedForTraining: false`, and the provider's
 retention window; the client shows that before the first question.
 
+## Sign in with Google (the normal path)
+
+The store app has no loopback server (sandbox) and never sees a Google
+password. The whole OAuth round trip runs on perslis.com:
+
+1. Settings → **Sign in with Google**: the app remembers a nonce and opens
+   `GET /api/list/v1/google/start?iid=<installation>&nonce=<nonce>` in the
+   browser. The server signs an `oauth-state` token from those values and
+   redirects to Google (`scope=openid email`, `prompt=select_account`).
+2. Google redirects to `GET /api/list/v1/google/callback?code=…&state=…`. The
+   server exchanges the code server-side, validates the ID token with
+   Google's tokeninfo endpoint (`aud`, `iss`, `email_verified`, `exp`),
+   applies `LIST_AI_ALLOWED_EMAILS` (comma-separated e-mails or `@domain`;
+   empty admits any Google account), mints a two-minute `grant` bound to the
+   installation and nonce, and renders a page that opens
+   `com.list.memory.store://connect?grant=…&nonce=…`.
+3. macOS hands that URL to the app (the bundle registers the scheme). The app
+   checks the nonce, exchanges the grant at `POST /api/list/v1/session`, and
+   receives a session plus a **refresh token** (30 days by default,
+   `LIST_AI_REFRESH_TTL_SECONDS`). Both live in the Keychain; sessions renew
+   silently, and the refresh token is rotated on every renewal. Removing an
+   address from the allow-list ends its sign-in at the next renewal.
+
+Owner setup (Google Cloud Console → APIs & Services → Credentials):
+- OAuth client of type **Web application**; authorized redirect URIs
+  `https://perslis.com/api/list/v1/google/callback` and, for local runs,
+  `http://127.0.0.1:8799/api/list/v1/google/callback`.
+- Vercel env: `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`,
+  optional `LIST_AI_ALLOWED_EMAILS`, optional `LIST_AI_PUBLIC_BASE_URL`
+  (defaults to `https://perslis.com`; the redirect URI is derived from it).
+- Until those are set the two Google functions answer with a plain
+  "not configured" page and the access-code path keeps working.
+
+The loopback dev server has a fake Google (`LIST_AI_FAKE_GOOGLE=1`): the
+start route lands on a local page that asks which e-mail to sign in as, so the
+whole flow — including the URL-scheme hand-off — runs without Google
+credentials. It refuses to exist on Vercel.
+
 ## Auth and abuse posture (beta)
 
 - Access codes: `LIST_AI_ACCESS_CODES` (comma-separated plain codes or sha256
-  hex digests). A code is the App Store review demo credential too.
+  hex digests). A code is the App Store review demo credential too. A session
+  request carries exactly one credential: `accessCode`, `grant`, or
+  `refreshToken`.
 - Session token: `v1.<claims>.<hmac-sha256>` signed with
   `LIST_AI_SESSION_SECRET` (≥32 chars), TTL `LIST_AI_SESSION_TTL_SECONDS`
   (default 86,400). Claims bind the installation id and a fingerprint of the

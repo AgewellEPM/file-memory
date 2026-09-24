@@ -21,9 +21,12 @@ into idle time.
 `perslis-ai/v1/*.schema.json` is the boundary between the sandboxed Mac App
 Store build of LIST (`apps/list-store`) and the AI lane hosted on perslis.com.
 The store client ships zero local models. `session-request` → `session` opens
-a bearer session for one installation behind a beta access code and returns
-the exact bounds, the answering model, and a data policy that must state
-`storedByPerslis: false` and `usedForTraining: false`. `ask-request` carries
+a bearer session for one installation with exactly one credential — a beta
+access code, the short-lived grant the perslis.com Google sign-in hands back
+through the app's URL scheme, or a refresh token from an earlier sign-in — and
+returns the exact bounds, the answering model, the account the session belongs
+to, and a data policy that must state `storedByPerslis: false` and
+`usedForTraining: false`. Sign-in sessions also carry a refresh token. `ask-request` carries
 one question (≤2,000 characters), at most 12 prior turns, and a bounded
 catalog projection (≤400 items, relative paths only, never file contents);
 `answer` returns the text, provider token usage, and only references whose

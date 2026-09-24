@@ -22,14 +22,22 @@ use list_contracts::{
     PerslisAiTurnV1, PerslisAiUsageV1,
 };
 use perslis::{PerslisClient, PerslisError};
-use secrets::{KEY_ACCESS_CODE, KEY_SESSION, SecretStore};
+use secrets::{KEY_ACCESS_CODE, KEY_REFRESH, KEY_SESSION, SecretStore};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use store::{FolderRecord, ItemRecord, SETTING_ENDPOINT, Store};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, Url};
+use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
+
+/// URL scheme registered by the bundle; perslis.com hands sign-in grants back
+/// through `com.list.memory.store://connect?grant=…&nonce=…`.
+pub const APP_URL_SCHEME: &str = "com.list.memory.store";
+/// Event names the frontend listens for after a browser sign-in completes.
+pub const EVENT_SESSION: &str = "perslis-session";
+pub const EVENT_SESSION_ERROR: &str = "perslis-session-error";
 
 /// Where the full LIST Desktop lives. The store app only ever opens this
 /// exact page; it never downloads or executes anything itself.
@@ -48,6 +56,8 @@ pub struct AppState {
     perslis: Mutex<PerslisClient>,
     secrets: Box<dyn SecretStore>,
     data_dir: PathBuf,
+    /// Nonce of the browser sign-in in progress; a returning grant must match it.
+    pending_login: Mutex<Option<String>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -116,12 +126,23 @@ pub struct ItemPage {
 pub struct SessionStatus {
     pub connected: bool,
     pub has_access_code: bool,
+    /// A Google sign-in is on file (refresh token), so sessions renew silently.
+    pub signed_in: bool,
     pub endpoint: String,
     pub installation_id: String,
     pub model: Option<String>,
     pub expires_at: Option<DateTime<Utc>>,
     pub limits: Option<PerslisAiLimitsV1>,
     pub data_policy: Option<PerslisAiDataPolicyV1>,
+    pub account_provider: Option<String>,
+    pub account_email: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginStart {
+    pub url: String,
+    pub nonce: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -161,16 +182,61 @@ fn session_status(
     endpoint: &str,
 ) -> Result<SessionStatus, CommandError> {
     let session = stored_session(secrets)?.filter(|session| session.is_live_at(Utc::now()));
+    let account = session.as_ref().and_then(|session| session.account.clone());
     Ok(SessionStatus {
         connected: session.is_some(),
         has_access_code: secrets.get(KEY_ACCESS_CODE).map_err(secret_error)?.is_some(),
+        signed_in: secrets.get(KEY_REFRESH).map_err(secret_error)?.is_some(),
         endpoint: endpoint.to_owned(),
         installation_id: store.installation_id()?,
         model: session.as_ref().map(|session| session.model.clone()),
         expires_at: session.as_ref().map(|session| session.expires_at),
         limits: session.as_ref().map(|session| session.limits),
         data_policy: session.as_ref().map(|session| session.data_policy.clone()),
+        account_provider: account.as_ref().map(|account| match account.provider {
+            list_contracts::PerslisAiAccountProvider::Google => "google".to_owned(),
+            list_contracts::PerslisAiAccountProvider::AccessCode => "access-code".to_owned(),
+        }),
+        account_email: account.and_then(|account| account.email),
     })
+}
+
+/// The one credential a session request carries.
+#[derive(Clone, Debug)]
+enum Credential {
+    AccessCode(String),
+    Grant(String),
+    Refresh(String),
+}
+
+/// Persist a session and, for sign-in sessions, its refresh token.
+fn store_session(state: &AppState, session: &PerslisAiSessionV1) -> Result<(), CommandError> {
+    let encoded = serde_json::to_string(session).map_err(|error| CommandError::new("storage", error.to_string()))?;
+    state.secrets.set(KEY_SESSION, &encoded).map_err(secret_error)?;
+    if let Some(refresh) = &session.refresh_token {
+        state.secrets.set(KEY_REFRESH, refresh).map_err(secret_error)?;
+    }
+    Ok(())
+}
+
+/// Parse `com.list.memory.store://connect?grant=…&nonce=…` into its two parts.
+pub fn parse_connect_url(url: &Url) -> Option<(String, String)> {
+    if url.scheme() != APP_URL_SCHEME || url.host_str() != Some("connect") {
+        return None;
+    }
+    let mut grant = None;
+    let mut nonce = None;
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "grant" => grant = Some(value.into_owned()),
+            "nonce" => nonce = Some(value.into_owned()),
+            _ => {}
+        }
+    }
+    match (grant, nonce) {
+        (Some(grant), Some(nonce)) if !grant.is_empty() && !nonce.is_empty() => Some((grant, nonce)),
+        _ => None,
+    }
 }
 
 fn platform() -> PerslisAiClientPlatform {
@@ -183,11 +249,18 @@ fn platform() -> PerslisAiClientPlatform {
     }
 }
 
-fn session_request(installation_id: String, access_code: String) -> PerslisAiSessionRequestV1 {
+fn session_request(installation_id: String, credential: Credential) -> PerslisAiSessionRequestV1 {
+    let (access_code, grant, refresh_token) = match credential {
+        Credential::AccessCode(code) => (Some(code), None, None),
+        Credential::Grant(grant) => (None, Some(grant), None),
+        Credential::Refresh(refresh) => (None, None, Some(refresh)),
+    };
     PerslisAiSessionRequestV1 {
         schema_version: PERSLIS_AI_SESSION_REQUEST_SCHEMA_V1.to_owned(),
         installation_id,
         access_code,
+        grant,
+        refresh_token,
         client: PerslisAiClientV1 {
             app: PERSLIS_AI_STORE_CLIENT_APP.to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -196,22 +269,93 @@ fn session_request(installation_id: String, access_code: String) -> PerslisAiSes
     }
 }
 
-/// Open (or renew) a session with the stored access code and persist it.
+/// Open (or renew) a session and persist it. A Google sign-in (refresh token)
+/// wins over an access code; a refresh token the server no longer honors is
+/// forgotten and the user is asked to sign in again rather than silently
+/// falling back.
 async fn renew_session(state: &AppState) -> Result<PerslisAiSessionV1, CommandError> {
-    let (client, request) = {
+    let (client, installation_id) = {
         let store = state.store.lock()?;
-        let access_code = state
-            .secrets
-            .get(KEY_ACCESS_CODE)
-            .map_err(secret_error)?
-            .ok_or_else(|| CommandError::new("access-code-required", "Enter your Perslis access code in Settings first."))?;
-        let request = session_request(store.installation_id()?, access_code);
-        (state.perslis.lock()?.clone(), request)
+        (state.perslis.lock()?.clone(), store.installation_id()?)
     };
-    let session = client.open_session(&request).await?;
-    let encoded = serde_json::to_string(&session).map_err(|error| CommandError::new("storage", error.to_string()))?;
-    state.secrets.set(KEY_SESSION, &encoded).map_err(secret_error)?;
-    Ok(session)
+    let refresh = state.secrets.get(KEY_REFRESH).map_err(secret_error)?;
+    let access_code = state.secrets.get(KEY_ACCESS_CODE).map_err(secret_error)?;
+    let credential = match (refresh, access_code) {
+        (Some(refresh), _) => Credential::Refresh(refresh),
+        (None, Some(code)) => Credential::AccessCode(code),
+        (None, None) => {
+            return Err(CommandError::new(
+                "sign-in-required",
+                "Sign in with Google or enter a beta access code in Settings first.",
+            ));
+        }
+    };
+    let renewing = matches!(credential, Credential::Refresh(_));
+    let request = session_request(installation_id, credential);
+    match client.open_session(&request).await {
+        Ok(session) => {
+            store_session(state, &session)?;
+            Ok(session)
+        }
+        Err(PerslisError::Api(error))
+            if renewing
+                && matches!(
+                    error.code,
+                    PerslisAiErrorCode::Unauthorized | PerslisAiErrorCode::SessionExpired
+                ) =>
+        {
+            state.secrets.delete(KEY_REFRESH).map_err(secret_error)?;
+            state.secrets.delete(KEY_SESSION).map_err(secret_error)?;
+            Err(CommandError::new(
+                "sign-in-required",
+                "Your Perslis sign-in has ended. Sign in with Google again.",
+            ))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Exchange a sign-in grant that came back through the URL scheme.
+async fn complete_login(state: &AppState, grant: String, nonce: String) -> Result<SessionStatus, CommandError> {
+    let expected = state.pending_login.lock()?.clone();
+    if expected.as_deref() != Some(nonce.as_str()) {
+        return Err(CommandError::new(
+            "sign-in-mismatch",
+            "That sign-in did not start from this LIST window. Start again from Settings.",
+        ));
+    }
+    let (client, installation_id) = {
+        let store = state.store.lock()?;
+        (state.perslis.lock()?.clone(), store.installation_id()?)
+    };
+    let session = client
+        .open_session(&session_request(installation_id, Credential::Grant(grant)))
+        .await?;
+    // A Google sign-in replaces any access code so renewals use the refresh token.
+    state.secrets.delete(KEY_ACCESS_CODE).map_err(secret_error)?;
+    store_session(state, &session)?;
+    *state.pending_login.lock()? = None;
+    let store = state.store.lock()?;
+    let endpoint = state.perslis.lock()?.base_url().to_owned();
+    session_status(&store, state.secrets.as_ref(), &endpoint)
+}
+
+/// Handle a URL delivered to the app; sign-in results are emitted to the window.
+fn dispatch_connect_url(handle: AppHandle, url: Url) {
+    let Some((grant, nonce)) = parse_connect_url(&url) else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        let state = handle.state::<AppState>();
+        match complete_login(state.inner(), grant, nonce).await {
+            Ok(status) => {
+                let _ = handle.emit(EVENT_SESSION, status);
+            }
+            Err(error) => {
+                let _ = handle.emit(EVENT_SESSION_ERROR, error);
+            }
+        }
+    });
 }
 
 #[tauri::command]
@@ -384,7 +528,9 @@ async fn connect(
             "That access code is too short.",
         ));
     }
+    // An access code replaces any Google sign-in on file.
     state.secrets.set(KEY_ACCESS_CODE, &access_code).map_err(secret_error)?;
+    state.secrets.delete(KEY_REFRESH).map_err(secret_error)?;
     state.secrets.delete(KEY_SESSION).map_err(secret_error)?;
     if let Err(error) = renew_session(&state).await {
         if error.code == "access-code-required" || error.code == "unauthorized" {
@@ -397,10 +543,54 @@ async fn connect(
     session_status(&store, state.secrets.as_ref(), &endpoint)
 }
 
+/// Start Sign in with Google: remember a nonce, open perslis.com in the
+/// browser, and wait for the grant to come back through the URL scheme.
+#[tauri::command]
+fn begin_google_login(app: AppHandle, state: State<'_, AppState>) -> Result<LoginStart, CommandError> {
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let (base_url, installation_id) = {
+        let store = state.store.lock()?;
+        (state.perslis.lock()?.base_url().to_owned(), store.installation_id()?)
+    };
+    *state.pending_login.lock()? = Some(nonce.clone());
+    let url = format!(
+        "{base_url}/api/list/v1/google/start?iid={}&nonce={}",
+        urlencoded(&installation_id),
+        urlencoded(&nonce)
+    );
+    app.opener()
+        .open_url(&url, None::<&str>)
+        .map_err(|error| CommandError::new("opener", error.to_string()))?;
+    Ok(LoginStart { url, nonce })
+}
+
+/// Finish a sign-in by hand (the deep link path calls the same exchange).
+#[tauri::command]
+async fn complete_google_login(
+    state: State<'_, AppState>,
+    grant: String,
+    nonce: String,
+) -> Result<SessionStatus, CommandError> {
+    complete_login(state.inner(), grant, nonce).await
+}
+
+fn urlencoded(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => encoded.push(byte as char),
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
 #[tauri::command]
 fn disconnect(state: State<'_, AppState>) -> Result<SessionStatus, CommandError> {
     state.secrets.delete(KEY_ACCESS_CODE).map_err(secret_error)?;
+    state.secrets.delete(KEY_REFRESH).map_err(secret_error)?;
     state.secrets.delete(KEY_SESSION).map_err(secret_error)?;
+    *state.pending_login.lock()? = None;
     let store = state.store.lock()?;
     let endpoint = state.perslis.lock()?.base_url().to_owned();
     session_status(&store, state.secrets.as_ref(), &endpoint)
@@ -414,7 +604,10 @@ fn set_endpoint(state: State<'_, AppState>, base_url: String) -> Result<SessionS
     let client = PerslisClient::new(&base_url)?;
     let store = state.store.lock()?;
     store.set_setting(SETTING_ENDPOINT, Some(&base_url))?;
+    // Sessions and sign-ins are per endpoint: a different server issued them.
     state.secrets.delete(KEY_SESSION).map_err(secret_error)?;
+    state.secrets.delete(KEY_REFRESH).map_err(secret_error)?;
+    *state.pending_login.lock()? = None;
     *state.perslis.lock()? = client;
     session_status(&store, state.secrets.as_ref(), &base_url)
 }
@@ -540,6 +733,7 @@ fn build_state(
         perslis: Mutex::new(client),
         secrets,
         data_dir,
+        pending_login: Mutex::new(None),
     })
 }
 
@@ -557,12 +751,26 @@ fn platform_secret_store() -> Box<dyn SecretStore> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let state = build_state(data_dir, platform_secret_store())?;
             app.manage(state);
+            // Sign-in grants arrive through the URL scheme: while running, via
+            // on_open_url; when the URL launched the app, via get_current.
+            let handle = app.handle().clone();
+            app.deep_link().on_open_url(move |event| {
+                for url in event.urls() {
+                    dispatch_connect_url(handle.clone(), url);
+                }
+            });
+            if let Ok(Some(urls)) = app.deep_link().get_current() {
+                for url in urls {
+                    dispatch_connect_url(app.handle().clone(), url);
+                }
+            }
             if let Some(window) = app.get_webview_window("main") {
                 window.show()?;
                 window.set_focus()?;
@@ -577,6 +785,8 @@ pub fn run() {
             remove_folder,
             perslis_status,
             connect,
+            begin_google_login,
+            complete_google_login,
             disconnect,
             set_endpoint,
             ask,
@@ -646,9 +856,48 @@ mod tests {
     }
 
     #[test]
-    fn session_request_identifies_the_store_client() {
-        let request = session_request("6f1c2a4e-3b7d-4c8e-9a1f-2b3c4d5e6f70".into(), "beta-code-1234".into());
-        request.validate().expect("request validates");
-        assert_eq!(request.client.app, "list-store");
+    fn session_request_identifies_the_store_client_and_carries_one_credential() {
+        let installation = "6f1c2a4e-3b7d-4c8e-9a1f-2b3c4d5e6f70".to_owned();
+        let code = session_request(installation.clone(), Credential::AccessCode("beta-code-1234".into()));
+        code.validate().expect("access-code request validates");
+        assert_eq!(code.client.app, "list-store");
+        let grant = session_request(installation.clone(), Credential::Grant("v1.grant.signature-long-enough".into()));
+        grant.validate().expect("grant request validates");
+        assert!(grant.access_code.is_none() && grant.refresh_token.is_none());
+        let refresh = session_request(installation, Credential::Refresh("v1.refresh.signature-long-enough".into()));
+        refresh.validate().expect("refresh request validates");
+        let encoded = serde_json::to_string(&refresh).unwrap();
+        assert!(encoded.contains("refreshToken") && !encoded.contains("accessCode") && !encoded.contains("\"grant\""));
+    }
+
+    #[test]
+    fn connect_urls_are_parsed_strictly() {
+        let good = Url::parse("com.list.memory.store://connect?grant=v1.abc.def&nonce=3d9cd90e").unwrap();
+        assert_eq!(parse_connect_url(&good), Some(("v1.abc.def".into(), "3d9cd90e".into())));
+        for bad in [
+            "https://perslis.com/connect?grant=x&nonce=y",
+            "com.list.memory.store://other?grant=x&nonce=y",
+            "com.list.memory.store://connect?grant=x",
+            "com.list.memory.store://connect?nonce=y&grant=",
+        ] {
+            assert_eq!(parse_connect_url(&Url::parse(bad).unwrap()), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn url_encoding_covers_reserved_characters() {
+        assert_eq!(urlencoded("6f1c2a4e-3b7d"), "6f1c2a4e-3b7d");
+        assert_eq!(urlencoded("a b&c=d/é"), "a%20b%26c%3Dd%2F%C3%A9");
+    }
+
+    #[tokio::test]
+    async fn a_grant_that_did_not_start_here_is_refused() {
+        let dir = scratch();
+        let state = build_state(dir.clone(), Box::new(MemoryStore::default())).expect("state");
+        let error = complete_login(&state, "v1.grant.signature-long-enough".into(), "not-pending".into())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "sign-in-mismatch");
+        std::fs::remove_dir_all(dir).ok();
     }
 }

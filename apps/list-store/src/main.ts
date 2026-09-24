@@ -5,11 +5,15 @@
 // model says can become markup. State lives in one object; each view
 // re-renders from it.
 import "./style.css";
+import { listen } from "@tauri-apps/api/event";
 import {
+  EVENT_SESSION,
+  EVENT_SESSION_ERROR,
   api,
   describeError,
   isCommandError,
   type AskResult,
+  type CommandError,
   type DesktopAgentStatus,
   type FolderRecord,
   type ItemRecord,
@@ -172,7 +176,9 @@ function renderSidebar(): HTMLElement {
     class: `dot ${session?.connected ? "on" : "off"}`,
     title: session?.connected ? "Connected to Perslis" : "Not connected to Perslis",
   }));
-  status.append(el("span", { text: session?.connected ? `Perslis · ${session.model ?? ""}` : "Perslis: not connected" }));
+  status.append(el("span", {
+    text: session?.connected ? `Perslis · ${session.accountEmail ?? session.model ?? ""}` : "Perslis: not connected",
+  }));
   nav.append(status);
   return nav;
 }
@@ -420,20 +426,38 @@ function renderSettings(): HTMLElement {
   card.append(el("h2", { text: "Perslis AI" }));
   card.append(el("p", { class: "muted", text: `Endpoint: ${session?.endpoint ?? "…"} · Installation ${session?.installationId ?? "…"}` }));
   if (session?.connected) {
-    card.append(el("p", { class: "ok", text: `Connected. Model ${session.model ?? "?"} · session renews automatically; expires ${session.expiresAt ? formatDate(session.expiresAt) : "?"}.` }));
-    card.append(button("Disconnect and forget access code", () => {
-      void run("Disconnecting", async () => {
+    const who = session.accountProvider === "google"
+      ? `Signed in with Google as ${session.accountEmail ?? "?"}.`
+      : "Connected with a beta access code.";
+    card.append(el("p", { class: "ok", text: `${who} Model ${session.model ?? "?"} · ${session.signedIn ? "stays signed in" : "session renews while the code is active"}; current session expires ${session.expiresAt ? formatDate(session.expiresAt) : "?"}.` }));
+    card.append(button(session.signedIn ? "Sign out" : "Disconnect and forget access code", () => {
+      void run("Signing out", async () => {
         model.session = await api.disconnect();
         model.chat = [];
       });
     }, { class: "btn danger" }));
   } else {
+    const google = el("div", { class: "row" });
+    google.append(button("Sign in with Google", () => {
+      void run("Opening your browser", async () => {
+        await api.beginGoogleLogin();
+        model.notice = {
+          text: "Finish signing in with Google in your browser. LIST connects by itself when you come back.",
+          error: false,
+        };
+      });
+    }, { class: "btn primary", disabled: model.busy !== null }));
+    card.append(google);
+    card.append(el("p", { class: "muted", text: "Google confirms who you are; LIST keeps a sign-in token in your Keychain and never sees your Google password." }));
+
+    const codeSection = el("details");
+    codeSection.append(el("summary", { text: "Have a beta access code instead?" }));
     const form = el("form", { class: "row" });
     const input = el("input", { class: "text" });
     input.type = "password";
     input.placeholder = "Perslis access code";
     input.autocomplete = "off";
-    const submit = button("Connect", () => form.requestSubmit(), { class: "btn primary", disabled: model.busy !== null });
+    const submit = button("Connect", () => form.requestSubmit(), { class: "btn", disabled: model.busy !== null });
     submit.type = "submit";
     form.addEventListener("submit", (event) => {
       event.preventDefault();
@@ -443,8 +467,9 @@ function renderSettings(): HTMLElement {
       });
     });
     form.append(input, submit);
-    card.append(form);
-    card.append(el("p", { class: "muted", text: "Beta access codes come from perslis.com. The code is kept only inside this app's container." }));
+    codeSection.append(form);
+    codeSection.append(el("p", { class: "muted", text: "Beta access codes come from perslis.com. The code is kept in your Keychain." }));
+    card.append(codeSection);
   }
   pane.append(card);
 
@@ -508,6 +533,19 @@ function render() {
 
 async function boot() {
   render();
+  // A browser sign-in finishes out of band: the Rust side exchanges the grant
+  // that came back through the URL scheme and tells the window.
+  await listen<SessionStatus>(EVENT_SESSION, (event) => {
+    model.session = event.payload;
+    model.busy = null;
+    model.notice = { text: `Signed in as ${event.payload.accountEmail ?? "your Google account"}.`, error: false };
+    render();
+  });
+  await listen<CommandError>(EVENT_SESSION_ERROR, (event) => {
+    model.busy = null;
+    model.notice = { text: event.payload.message, error: true };
+    render();
+  });
   await run("Loading library", async () => {
     await loadLibrary();
     await loadSession();

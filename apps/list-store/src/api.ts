@@ -57,13 +57,26 @@ export interface DataPolicy {
 export interface SessionStatus {
   connected: boolean;
   hasAccessCode: boolean;
+  /** A Google sign-in is on file; sessions renew without another sign-in. */
+  signedIn: boolean;
   endpoint: string;
   installationId: string;
   model: string | null;
   expiresAt: string | null;
   limits: Limits | null;
   dataPolicy: DataPolicy | null;
+  accountProvider: "google" | "access-code" | null;
+  accountEmail: string | null;
 }
+
+export interface LoginStart {
+  url: string;
+  nonce: string;
+}
+
+/** Event names emitted by the Rust side when a browser sign-in finishes. */
+export const EVENT_SESSION = "perslis-session";
+export const EVENT_SESSION_ERROR = "perslis-session-error";
 
 export interface Turn {
   role: "user" | "assistant";
@@ -123,6 +136,9 @@ export const api = {
   removeFolder: (id: string) => invoke<boolean>("remove_folder", { id }),
   perslisStatus: () => invoke<SessionStatus>("perslis_status"),
   connect: (accessCode: string) => invoke<SessionStatus>("connect", { accessCode }),
+  beginGoogleLogin: () => invoke<LoginStart>("begin_google_login"),
+  completeGoogleLogin: (grant: string, nonce: string) =>
+    invoke<SessionStatus>("complete_google_login", { grant, nonce }),
   disconnect: () => invoke<SessionStatus>("disconnect"),
   setEndpoint: (baseUrl: string) => invoke<SessionStatus>("set_endpoint", { baseUrl }),
   ask: (question: string, conversation: Turn[]) =>

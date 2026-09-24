@@ -33,6 +33,9 @@ pub const PERSLIS_AI_MIN_ANSWER_TOKENS: u32 = 256;
 pub const PERSLIS_AI_MAX_ANSWER_TOKENS: u32 = 8192;
 pub const PERSLIS_AI_MIN_ACCESS_CODE_CHARACTERS: usize = 8;
 pub const PERSLIS_AI_MAX_ACCESS_CODE_CHARACTERS: usize = 128;
+/// Sign-in grants and refresh tokens are opaque signed tokens minted by Perslis.
+pub const PERSLIS_AI_MIN_TOKEN_CHARACTERS: usize = 16;
+pub const PERSLIS_AI_MAX_TOKEN_CHARACTERS: usize = 4096;
 pub const PERSLIS_AI_MAX_ERROR_MESSAGE_CHARACTERS: usize = 1000;
 pub const PERSLIS_AI_MAX_RETRY_AFTER_SECONDS: u32 = 86_400;
 /// Transport ceiling for one serialized ask request. Larger than the sum of
@@ -96,25 +99,64 @@ pub struct PerslisAiClientV1 {
     pub platform: PerslisAiClientPlatform,
 }
 
+/// Exactly one of `access_code`, `grant`, or `refresh_token` opens a session:
+/// a beta access code, the short-lived grant the perslis.com Google sign-in
+/// hands back through the app's URL scheme, or the refresh token of an
+/// earlier sign-in session (so signing in happens once).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PerslisAiSessionRequestV1 {
     pub schema_version: String,
     pub installation_id: String,
-    pub access_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
     pub client: PerslisAiClientV1,
+}
+
+fn require_token_shape(value: &str, field: &'static str) -> Result<(), ContractError> {
+    require_text(value, field)?;
+    let length = value.chars().count();
+    if !(PERSLIS_AI_MIN_TOKEN_CHARACTERS..=PERSLIS_AI_MAX_TOKEN_CHARACTERS).contains(&length) {
+        return Err(ContractError::PerslisAiBound(field));
+    }
+    Ok(())
 }
 
 impl PerslisAiSessionRequestV1 {
     pub fn validate(&self) -> Result<(), ContractError> {
         require_schema(&self.schema_version, PERSLIS_AI_SESSION_REQUEST_SCHEMA_V1)?;
         require_text(&self.installation_id, "installationId")?;
-        require_text(&self.access_code, "accessCode")?;
-        let code_length = self.access_code.chars().count();
-        if !(PERSLIS_AI_MIN_ACCESS_CODE_CHARACTERS..=PERSLIS_AI_MAX_ACCESS_CODE_CHARACTERS)
-            .contains(&code_length)
-        {
-            return Err(ContractError::PerslisAiBound("accessCode"));
+        let credentials = [
+            self.access_code.is_some(),
+            self.grant.is_some(),
+            self.refresh_token.is_some(),
+        ]
+        .iter()
+        .filter(|present| **present)
+        .count();
+        if credentials != 1 {
+            return Err(ContractError::PerslisAiInvalid(
+                "exactly one of accessCode, grant, or refreshToken must be present",
+            ));
+        }
+        if let Some(access_code) = &self.access_code {
+            require_text(access_code, "accessCode")?;
+            let code_length = access_code.chars().count();
+            if !(PERSLIS_AI_MIN_ACCESS_CODE_CHARACTERS..=PERSLIS_AI_MAX_ACCESS_CODE_CHARACTERS)
+                .contains(&code_length)
+            {
+                return Err(ContractError::PerslisAiBound("accessCode"));
+            }
+        }
+        if let Some(grant) = &self.grant {
+            require_token_shape(grant, "grant")?;
+        }
+        if let Some(refresh_token) = &self.refresh_token {
+            require_token_shape(refresh_token, "refreshToken")?;
         }
         if self.client.app != PERSLIS_AI_STORE_CLIENT_APP {
             return Err(ContractError::PerslisAiInvalid(
@@ -176,6 +218,21 @@ impl PerslisAiDataPolicyV1 {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PerslisAiAccountProvider {
+    Google,
+    AccessCode,
+}
+
+/// Who a session belongs to, for display only ("Signed in as …").
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PerslisAiAccountV1 {
+    pub provider: PerslisAiAccountProvider,
+    pub email: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PerslisAiSessionV1 {
@@ -183,6 +240,11 @@ pub struct PerslisAiSessionV1 {
     pub token: String,
     pub issued_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+    /// Present for sign-in sessions; renews the session without another sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<PerslisAiAccountV1>,
     pub limits: PerslisAiLimitsV1,
     pub model: String,
     pub data_policy: PerslisAiDataPolicyV1,
@@ -193,6 +255,14 @@ impl PerslisAiSessionV1 {
         require_schema(&self.schema_version, PERSLIS_AI_SESSION_SCHEMA_V1)?;
         require_text(&self.token, "token")?;
         require_text(&self.model, "model")?;
+        if let Some(refresh_token) = &self.refresh_token {
+            require_token_shape(refresh_token, "refreshToken")?;
+        }
+        if let Some(account) = &self.account {
+            if let Some(email) = &account.email {
+                require_at_most_chars(email, 320, "account.email")?;
+            }
+        }
         if self.expires_at <= self.issued_at {
             return Err(ContractError::PerslisAiInvalid(
                 "session must expire after it is issued",
@@ -547,14 +617,56 @@ mod tests {
         );
     }
 
+    fn grant_request() -> PerslisAiSessionRequestV1 {
+        serde_json::from_str(include_str!(
+            "../../../contracts/fixtures/perslis-ai-session-request-grant.v1.json"
+        ))
+        .expect("grant request fixture deserializes")
+    }
+
     #[test]
     fn session_request_requires_the_store_client_and_a_bounded_code() {
         let mut request = session_request();
         request.client.app = "list-desktop".to_owned();
         assert!(matches!(request.validate(), Err(ContractError::PerslisAiInvalid(_))));
         let mut short = session_request();
-        short.access_code = "short".to_owned();
+        short.access_code = Some("short".to_owned());
         assert_eq!(short.validate(), Err(ContractError::PerslisAiBound("accessCode")));
+    }
+
+    #[test]
+    fn session_request_takes_exactly_one_credential() {
+        grant_request().validate().expect("grant fixture validates");
+        let mut none = session_request();
+        none.access_code = None;
+        assert!(matches!(none.validate(), Err(ContractError::PerslisAiInvalid(_))));
+        let mut two = session_request();
+        two.grant = Some("v1.grant.signature-long-enough".to_owned());
+        assert!(matches!(two.validate(), Err(ContractError::PerslisAiInvalid(_))));
+        let mut refresh = session_request();
+        refresh.access_code = None;
+        refresh.refresh_token = Some("v1.refresh.signature-long-enough".to_owned());
+        refresh.validate().expect("refresh token request validates");
+        let mut tiny = session_request();
+        tiny.access_code = None;
+        tiny.grant = Some("short".to_owned());
+        assert_eq!(tiny.validate(), Err(ContractError::PerslisAiBound("grant")));
+        let encoded = serde_json::to_string(&refresh).unwrap();
+        assert!(!encoded.contains("accessCode"), "absent credentials are omitted on the wire: {encoded}");
+    }
+
+    #[test]
+    fn session_carries_the_account_and_refresh_token_for_sign_in_sessions() {
+        let session = session();
+        assert_eq!(session.account.as_ref().map(|account| account.provider), Some(PerslisAiAccountProvider::Google));
+        assert_eq!(session.account.as_ref().and_then(|account| account.email.clone()).as_deref(), Some("someone@example.com"));
+        assert!(session.refresh_token.is_some());
+        let mut code_session = session;
+        code_session.refresh_token = None;
+        code_session.account = Some(PerslisAiAccountV1 { provider: PerslisAiAccountProvider::AccessCode, email: None });
+        code_session.validate().expect("access-code sessions carry no refresh token");
+        let encoded = serde_json::to_string(&code_session).unwrap();
+        assert!(!encoded.contains("refreshToken"));
     }
 
     #[test]

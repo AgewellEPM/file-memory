@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://list.enterprise/contracts/perslis-ai/v1/session.schema.json",
   "title": "Perslis AI session v1",
-  "description": "A bearer token bound to one installation, the exact request bounds the server enforces, the model that will answer, and the data policy the client shows the user before the first question leaves the machine.",
+  "description": "A bearer token bound to one installation, the exact request bounds the server enforces, the model that will answer, and the data policy the client shows the user before the first question leaves the machine. Sign-in sessions also carry the account they belong to and a refresh token that renews the session without another sign-in.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion", "token", "issuedAt", "expiresAt", "limits", "model", "dataPolicy"],
@@ -11,6 +11,16 @@
     "token": { "type": "string", "minLength": 16, "maxLength": 4096 },
     "issuedAt": { "type": "string", "format": "date-time" },
     "expiresAt": { "type": "string", "format": "date-time" },
+    "refreshToken": { "type": "string", "minLength": 16, "maxLength": 4096 },
+    "account": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "email"],
+      "properties": {
+        "provider": { "enum": ["google", "access-code"] },
+        "email": { "type": ["string", "null"], "maxLength": 320 }
+      }
+    },
     "limits": {
       "type": "object",
       "additionalProperties": false,
