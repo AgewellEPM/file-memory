@@ -28,7 +28,9 @@ one question (≤2,000 characters), at most 12 prior turns, and a bounded
 catalog projection (≤400 items, relative paths only, never file contents);
 `answer` returns the text, provider token usage, and only references whose
 path appears verbatim in the answer. `error` fixes retryability by code so a
-client can never be talked into retrying a refusal. Endpoints:
+client can never be talked into retrying a refusal. One serialized ask
+request is capped at 1 MiB on both sides (`PERSLIS_AI_MAX_REQUEST_BYTES`),
+above the sum of every per-field bound. Endpoints:
 `POST /api/list/v1/session` and `POST /api/list/v1/ask`.
 
 Rules:

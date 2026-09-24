@@ -281,8 +281,12 @@ impl Store {
     /// name, the most recently modified items up to the contract ceiling, and
     /// an honest total so the model knows what it cannot see.
     pub fn catalog_projection(&self) -> rusqlite::Result<PerslisAiCatalogV1> {
-        let folders: Vec<PerslisAiFolderV1> = self
-            .folders()?
+        let all_folders = self.folders()?;
+        // Every folder counts toward the honest total, even the ones past the
+        // contract's folder ceiling that cannot be listed.
+        let total_items: u64 = all_folders.iter().map(|folder| folder.total_seen).sum();
+        let folders_hidden = all_folders.len() > PERSLIS_AI_MAX_CATALOG_FOLDERS;
+        let folders: Vec<PerslisAiFolderV1> = all_folders
             .into_iter()
             .take(PERSLIS_AI_MAX_CATALOG_FOLDERS)
             .map(|folder| PerslisAiFolderV1 {
@@ -291,11 +295,6 @@ impl Store {
                 item_count: folder.item_count,
             })
             .collect();
-        let total_items: u64 = self
-            .folders()?
-            .iter()
-            .map(|folder| folder.total_seen)
-            .sum();
         let items: Vec<PerslisAiCatalogItemV1> = self
             .items(None, None, PERSLIS_AI_MAX_CATALOG_ITEMS, 0)?
             .into_iter()
@@ -308,7 +307,7 @@ impl Store {
                 modified_at: item.modified_at,
             })
             .collect();
-        let truncated = total_items > items.len() as u64;
+        let truncated = folders_hidden || total_items > items.len() as u64;
         Ok(PerslisAiCatalogV1 {
             folders,
             items,
@@ -394,6 +393,26 @@ mod tests {
         assert!(projection.truncated);
         assert_eq!(projection.total_items, (PERSLIS_AI_MAX_CATALOG_ITEMS + 5) as u64);
         projection.validate().expect("truncated projection validates");
+    }
+
+    #[test]
+    fn projection_admits_truncation_when_folders_exceed_the_contract_ceiling() {
+        let mut store = Store::open_in_memory().unwrap();
+        for index in 0..(PERSLIS_AI_MAX_CATALOG_FOLDERS + 1) {
+            store
+                .replace_folder_scan(
+                    &format!("f-{index:03}"),
+                    &format!("Folder {index:03}"),
+                    &format!("/private/tmp/folder-{index}"),
+                    &scan(&["one.txt"]),
+                )
+                .unwrap();
+        }
+        let projection = store.catalog_projection().unwrap();
+        assert_eq!(projection.folders.len(), PERSLIS_AI_MAX_CATALOG_FOLDERS);
+        assert_eq!(projection.total_items, (PERSLIS_AI_MAX_CATALOG_FOLDERS + 1) as u64);
+        assert!(projection.truncated, "a hidden folder must be reported as truncation");
+        projection.validate().expect("projection validates");
     }
 
     #[test]

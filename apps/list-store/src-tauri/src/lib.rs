@@ -13,8 +13,8 @@ mod store;
 
 use chrono::{DateTime, Utc};
 use list_contracts::{
-    PERSLIS_AI_ASK_REQUEST_SCHEMA_V1, PERSLIS_AI_MAX_CONVERSATION_TURNS,
-    PERSLIS_AI_MAX_QUESTION_CHARACTERS, PERSLIS_AI_SESSION_REQUEST_SCHEMA_V1,
+    PERSLIS_AI_ASK_REQUEST_SCHEMA_V1, PERSLIS_AI_MAX_QUESTION_CHARACTERS,
+    PERSLIS_AI_SESSION_REQUEST_SCHEMA_V1,
     PERSLIS_AI_STORE_CLIENT_APP, PerslisAiAskRequestV1, PerslisAiClientPlatform,
     PerslisAiClientV1, PerslisAiDataPolicyV1, PerslisAiErrorCode, PerslisAiLimitsV1,
     PerslisAiReferenceV1, PerslisAiSessionRequestV1, PerslisAiSessionV1, PerslisAiTurnV1,
@@ -262,9 +262,12 @@ async fn add_folder(
     let Some(picked) = picked else {
         return Ok(None);
     };
-    let path = picked
+    let picked_path = picked
         .into_path()
         .map_err(|error| CommandError::new("dialog", error.to_string()))?;
+    // Canonical form so an alias, symlink, or case variant of a folder that
+    // is already in the library updates that entry instead of duplicating it.
+    let path = picked_path.canonicalize().unwrap_or(picked_path);
     let scan_path = path.clone();
     let scan = tauri::async_runtime::spawn_blocking(move || catalog::scan_folder(&scan_path))
         .await
@@ -388,14 +391,9 @@ async fn ask(
             format!("Questions are limited to {PERSLIS_AI_MAX_QUESTION_CHARACTERS} characters."),
         ));
     }
-    let trimmed_conversation: Vec<PerslisAiTurnV1> = conversation
-        .into_iter()
-        .rev()
-        .take(PERSLIS_AI_MAX_CONVERSATION_TURNS)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    // Last 12 turns, each cut to the contract's turn length, so a long earlier
+    // answer can never make the next question invalid.
+    let trimmed_conversation = list_contracts::conversation_window(conversation);
     let (client, catalog, token) = {
         let store = state.store.lock()?;
         let catalog = store.catalog_projection()?;

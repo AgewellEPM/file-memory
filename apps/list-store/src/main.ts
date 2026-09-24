@@ -282,6 +282,10 @@ function renderAsk(): HTMLElement {
   const pane = el("section", { class: "pane" });
   const header = el("header", { class: "pane-header" });
   header.append(el("h1", { text: "Ask" }));
+  header.append(button("New conversation", () => {
+    model.chat = [];
+    render();
+  }, { disabled: model.chat.length === 0 || model.busy !== null }));
   pane.append(header);
 
   const session = model.session;

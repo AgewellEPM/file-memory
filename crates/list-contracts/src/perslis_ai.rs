@@ -33,6 +33,12 @@ pub const PERSLIS_AI_MIN_ANSWER_TOKENS: u32 = 256;
 pub const PERSLIS_AI_MAX_ANSWER_TOKENS: u32 = 8192;
 pub const PERSLIS_AI_MIN_ACCESS_CODE_CHARACTERS: usize = 8;
 pub const PERSLIS_AI_MAX_ACCESS_CODE_CHARACTERS: usize = 128;
+pub const PERSLIS_AI_MAX_ERROR_MESSAGE_CHARACTERS: usize = 1000;
+pub const PERSLIS_AI_MAX_RETRY_AFTER_SECONDS: u32 = 86_400;
+/// Transport ceiling for one serialized ask request. Larger than the sum of
+/// every per-field bound so a contract-valid request can never be refused at
+/// the wire; the server enforces the same number before parsing.
+pub const PERSLIS_AI_MAX_REQUEST_BYTES: usize = 1_048_576;
 
 fn require_schema(actual: &str, expected: &str) -> Result<(), ContractError> {
     if actual == expected {
@@ -302,6 +308,23 @@ pub struct PerslisAiTurnV1 {
     pub text: String,
 }
 
+/// The replayable window of a conversation: the last
+/// `PERSLIS_AI_MAX_CONVERSATION_TURNS` turns, each cut to
+/// `PERSLIS_AI_MAX_TURN_CHARACTERS`, blank turns dropped. A long answer that
+/// was valid to *receive* must never make the next question invalid to *send*.
+pub fn conversation_window(turns: Vec<PerslisAiTurnV1>) -> Vec<PerslisAiTurnV1> {
+    let kept: Vec<PerslisAiTurnV1> = turns
+        .into_iter()
+        .filter(|turn| !turn.text.trim().is_empty())
+        .map(|turn| PerslisAiTurnV1 {
+            role: turn.role,
+            text: turn.text.chars().take(PERSLIS_AI_MAX_TURN_CHARACTERS).collect(),
+        })
+        .collect();
+    let skip = kept.len().saturating_sub(PERSLIS_AI_MAX_CONVERSATION_TURNS);
+    kept.into_iter().skip(skip).collect()
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PerslisAiAskRequestV1 {
@@ -433,6 +456,12 @@ impl PerslisAiErrorV1 {
     pub fn validate(&self) -> Result<(), ContractError> {
         require_schema(&self.schema_version, PERSLIS_AI_ERROR_SCHEMA_V1)?;
         require_text(&self.message, "message")?;
+        require_at_most_chars(&self.message, PERSLIS_AI_MAX_ERROR_MESSAGE_CHARACTERS, "message")?;
+        if let Some(seconds) = self.retry_after_seconds {
+            if seconds == 0 || seconds > PERSLIS_AI_MAX_RETRY_AFTER_SECONDS {
+                return Err(ContractError::PerslisAiBound("retryAfterSeconds"));
+            }
+        }
         if self.retryable != self.code.is_retryable() {
             return Err(ContractError::PerslisAiInvalid(
                 "retryable flag disagrees with the error code",
@@ -634,6 +663,36 @@ mod tests {
         let mut no_model = answer();
         no_model.model = String::new();
         assert_eq!(no_model.validate(), Err(ContractError::EmptyField("model")));
+    }
+
+    #[test]
+    fn conversation_window_keeps_the_last_turns_and_cuts_long_answers() {
+        let turns: Vec<PerslisAiTurnV1> = (0..PERSLIS_AI_MAX_CONVERSATION_TURNS + 3)
+            .map(|index| PerslisAiTurnV1 {
+                role: if index % 2 == 0 { PerslisAiRole::User } else { PerslisAiRole::Assistant },
+                text: if index == 5 { "x".repeat(PERSLIS_AI_MAX_TURN_CHARACTERS + 500) } else { format!("turn {index}") },
+            })
+            .chain(std::iter::once(PerslisAiTurnV1 { role: PerslisAiRole::Assistant, text: "   ".to_owned() }))
+            .collect();
+        let window = conversation_window(turns);
+        assert_eq!(window.len(), PERSLIS_AI_MAX_CONVERSATION_TURNS);
+        assert_eq!(window.last().unwrap().text, format!("turn {}", PERSLIS_AI_MAX_CONVERSATION_TURNS + 2));
+        assert!(window.iter().all(|turn| turn.text.chars().count() <= PERSLIS_AI_MAX_TURN_CHARACTERS));
+        let mut request = ask_request();
+        request.conversation = window;
+        request.validate().expect("a windowed conversation always validates");
+    }
+
+    #[test]
+    fn error_bounds_are_enforced() {
+        let mut long = error();
+        long.message = "m".repeat(PERSLIS_AI_MAX_ERROR_MESSAGE_CHARACTERS + 1);
+        assert_eq!(long.validate(), Err(ContractError::PerslisAiBound("message")));
+        let mut delay = error();
+        delay.retry_after_seconds = Some(PERSLIS_AI_MAX_RETRY_AFTER_SECONDS + 1);
+        assert_eq!(delay.validate(), Err(ContractError::PerslisAiBound("retryAfterSeconds")));
+        delay.retry_after_seconds = Some(0);
+        assert_eq!(delay.validate(), Err(ContractError::PerslisAiBound("retryAfterSeconds")));
     }
 
     #[test]

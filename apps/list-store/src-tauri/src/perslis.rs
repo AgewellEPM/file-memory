@@ -6,8 +6,8 @@
 //! without parsing prose.
 
 use list_contracts::{
-    ContractError, PerslisAiAnswerV1, PerslisAiAskRequestV1, PerslisAiErrorCode, PerslisAiErrorV1,
-    PerslisAiSessionRequestV1, PerslisAiSessionV1,
+    ContractError, PERSLIS_AI_MAX_REQUEST_BYTES, PerslisAiAnswerV1, PerslisAiAskRequestV1,
+    PerslisAiErrorCode, PerslisAiErrorV1, PerslisAiSessionRequestV1, PerslisAiSessionV1,
 };
 use serde::de::DeserializeOwned;
 use std::time::Duration;
@@ -125,11 +125,17 @@ impl PerslisClient {
         request: &PerslisAiAskRequestV1,
     ) -> Result<PerslisAiAnswerV1, PerslisError> {
         request.validate()?;
+        let body = serde_json::to_vec(request)
+            .map_err(|error| PerslisError::Malformed(error.to_string()))?;
+        if body.len() > PERSLIS_AI_MAX_REQUEST_BYTES {
+            return Err(PerslisError::Contract(ContractError::PerslisAiBound("request bytes")));
+        }
         let response = self
             .http
             .post(format!("{}{ASK_PATH}", self.base_url))
             .bearer_auth(token)
-            .json(request)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
             .send()
             .await
             .map_err(|error| PerslisError::Transport(error.to_string()))?;
