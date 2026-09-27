@@ -564,6 +564,10 @@ def cmd_peel(args: argparse.Namespace) -> None:
             print("No token stored.")
         return
     if action == "sync":
+        if not load_token() and not getattr(args, "dry_run", False):
+            # The launchd agent may be armed before the token exists: say so once per run, exit clean.
+            print("peel sync: not connected yet — run: file_memory.py peel connect <token>  (perslis.com/peel/account → Connected devices)")
+            return
         result = sync(since=getattr(args, "since", None), dry_run=getattr(args, "dry_run", False),
                       verbose=getattr(args, "verbose", False))
         if result["dry_run"]:
@@ -585,7 +589,7 @@ def cmd_peel(args: argparse.Namespace) -> None:
         sub = getattr(args, "agent_action", "status")
         if sub == "install":
             if not load_token():
-                raise ValueError("connect first: file_memory.py peel connect <token>")
+                print("note: no device token yet — the agent will idle until you run: file_memory.py peel connect <token>")
             (_resolve_base_dir() / "logs").mkdir(parents=True, exist_ok=True)
             plist_path.parent.mkdir(parents=True, exist_ok=True)
             with open(plist_path, "wb") as handle:
