@@ -25,6 +25,7 @@ from file_memory_notes import cmd_notes
 from file_memory_config import FILE_MEMORY_VERSION
 from file_memory_doctor import cmd_doctor
 from file_memory_journal import cmd_day_summary, cmd_journal, cmd_scribe
+from file_memory_peel import cmd_peel
 from file_memory_git import cmd_git_history
 from file_memory_project_cli import (
     cmd_project_history,
@@ -449,6 +450,24 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
         help="Refresh the model-authored day narrative first "
              "(honors `models use <provider> <model>`).")
     p_day_summary.set_defaults(func=cmd_day_summary)
+
+    p_peel = subparsers.add_parser(
+        "peel", help="Peel journal bridge: push what LIST saw you do to your perslis.com account (read-only on LIST's stores)."
+    )
+    peel_actions = p_peel.add_subparsers(dest="action", required=True)
+    p_peel_connect = peel_actions.add_parser("connect", help="Store the device token from perslis.com/peel/account and verify it.")
+    p_peel_connect.add_argument("token", help="peel_dt_… token shown once on the account page")
+    p_peel_connect.add_argument("--base-url", default=None, help="Peel site (default https://www.perslis.com).")
+    p_peel_sync = peel_actions.add_parser("sync", help="Derive closed 15-minute observations since the cursor and push them.")
+    p_peel_sync.add_argument("--since", default=None, help="Re-derive from this ISO time instead of the saved cursor.")
+    p_peel_sync.add_argument("--dry-run", action="store_true", help="Print what would be pushed as JSON; push nothing.")
+    p_peel_sync.add_argument("--verbose", action="store_true", help="Print server-side rejections.")
+    peel_actions.add_parser("status", help="Token present, last sync, cursor.")
+    peel_actions.add_parser("disconnect", help="Forget the device token on this Mac (revoke it on the account page too).")
+    p_peel_agent = peel_actions.add_parser("agent", help="Install / uninstall / inspect the every-15-minutes launchd sync.")
+    p_peel_agent.add_argument("agent_action", choices=["install", "uninstall", "status"])
+    p_peel_agent.add_argument("--interval", type=int, default=900, help="Seconds between syncs (min 300).")
+    p_peel.set_defaults(func=cmd_peel)
 
     p_scribe = subparsers.add_parser(
         "scribe", help="Manage the always-on local daily-summary scribe."
