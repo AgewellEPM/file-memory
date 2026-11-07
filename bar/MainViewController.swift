@@ -545,16 +545,16 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
         // QUICK ACTIONS — bordered pill buttons.
         sidebarStack.setCustomSpacing(10, after: sidebarStack.arrangedSubviews.last!)
         sidebarStack.addArrangedSubview(sidebarHeader("QUICK ACTIONS"))
+        isolatedTesterReset.onStatus = { [weak self] text, busy in
+            self?.setStatus(text, busy: busy)
+        }
+        fullWidth(isolatedTesterReset.makeButton())
         fullWidth(quickAction("Capture Screenshot", symbol: "camera", shortcut: "⌘S",
                               action: #selector(quickCapture)))
         fullWidth(quickAction("New Note", symbol: "square.and.pencil", shortcut: "⌘N",
                               action: #selector(quickNote)))
         fullWidth(quickAction("Ask List", symbol: "sparkle.magnifyingglass", shortcut: "⌘J",
                               action: #selector(quickAsk)))
-        isolatedTesterReset.onStatus = { [weak self] text, busy in
-            self?.setStatus(text, busy: busy)
-        }
-        fullWidth(isolatedTesterReset.makeButton())
 
         // SYSTEM STATUS card.
         sidebarStack.setCustomSpacing(10, after: sidebarStack.arrangedSubviews.last!)
