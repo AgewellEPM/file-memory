@@ -28,6 +28,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
     // Finder-anatomy shell
     let sidebarStack = TopAlignedStackView()
     private let sidebarScroll = NSScrollView()
+    private let isolatedTesterReset = IsolatedTesterResetController()
     var modeButtons: [Mode: NSButton] = [:]
     let titleLabel = NSTextField(labelWithString: "Home")
     let backButton = NSButton()
@@ -550,6 +551,10 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
                               action: #selector(quickNote)))
         fullWidth(quickAction("Ask List", symbol: "sparkle.magnifyingglass", shortcut: "⌘J",
                               action: #selector(quickAsk)))
+        isolatedTesterReset.onStatus = { [weak self] text, busy in
+            self?.setStatus(text, busy: busy)
+        }
+        fullWidth(isolatedTesterReset.makeButton())
 
         // SYSTEM STATUS card.
         sidebarStack.setCustomSpacing(10, after: sidebarStack.arrangedSubviews.last!)

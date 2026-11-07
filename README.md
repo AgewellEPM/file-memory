@@ -87,6 +87,12 @@ chmod +x file_memory.py
 ./file_memory.py --help
 ```
 
+The native app's **Quick Actions → Reset IsolatedTester** stops abandoned local
+tester connections and reports the result. Active client connections and the
+persistent AI workspace remain running. The same local operation is available as
+`python3 file_memory.py reset-isolated-tester --json`; add `--dry-run` to inspect
+eligible connections without stopping them. It does not modify the memory catalog.
+
 ## Common workflow
 
 ### 1) Index directories

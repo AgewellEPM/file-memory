@@ -24,6 +24,7 @@ from file_memory_chat import cmd_chat
 from file_memory_notes import cmd_notes
 from file_memory_config import FILE_MEMORY_VERSION
 from file_memory_doctor import cmd_doctor
+from file_memory_isolated_reset import cmd_reset_isolated_tester
 from file_memory_journal import cmd_day_summary, cmd_journal, cmd_scribe
 from file_memory_peel import cmd_peel
 from file_memory_git import cmd_git_history
@@ -424,6 +425,12 @@ def build_parser(include_repl: bool = True) -> argparse.ArgumentParser:
 
     p_doctor = subparsers.add_parser("doctor", help="Run health checks (paste output into bug reports).")
     p_doctor.set_defaults(func=cmd_doctor)
+
+    p_reset = subparsers.add_parser(
+        "reset-isolated-tester", help="Stop abandoned IsolatedTester connections; preserve active clients and the workspace.")
+    p_reset.add_argument("--dry-run", action="store_true", help="Inspect eligible processes without stopping anything.")
+    p_reset.add_argument("--json", action="store_true", help="Return the cleanup result as JSON.")
+    p_reset.set_defaults(func=cmd_reset_isolated_tester)
 
     p_journal = subparsers.add_parser(
         "journal", help="Write today's auto-journal from captures into the memory graph."

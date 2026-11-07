@@ -131,7 +131,7 @@ def main() -> None:
         args.command = "repl"
         args.func = run_repl
 
-    if args.command not in {"autopilot", "terminal-observation"}:
+    if args.command not in {"autopilot", "terminal-observation", "reset-isolated-tester"}:
         _configure_base_dir_if_missing(
             getattr(args, "base_dir", None),
             prompt_if_tty=(args.command == "repl" and sys.stdin.isatty()),
