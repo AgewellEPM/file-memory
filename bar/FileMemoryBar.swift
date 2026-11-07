@@ -48,7 +48,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         armEmbeddedCollector()
         armAutomaticRecovery()
-        armAutomaticVideoArchive()
+        // External archive access starts only after a successful, user-opened
+        // Videos pane. Startup must never queue removable-volume prompts.
         // A direct launch is an explicit request to see List; open the
         // journal immediately. The menu-bar button still hides/reopens it.
         // Retain the delegate through the deferred first presentation. A weak
@@ -141,8 +142,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// volume permission to the responsible application instead of denying a
     /// bare /usr/bin/python3 LaunchAgent. The Python layer also holds a
     /// process-wide nonblocking lock, so a manual Videos-pane run cannot race.
-    private func armAutomaticVideoArchive() {
-        videoArchiveTimer?.invalidate()
+    func armAutomaticVideoArchive() {
+        guard videoArchiveTimer == nil, !isTerminating else { return }
         videoArchiveTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) {
             [weak self] _ in self?.runAutomaticVideoArchive()
         }
@@ -154,16 +155,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func runAutomaticVideoArchive() {
         guard !isTerminating, !videoArchiveProcessing else { return }
         videoArchiveProcessing = true
-        Backend.runData(["videos", "run", "--limit", "1", "--supervisor", "app_timer", "--json"]) {
-            [weak self] _, error in
+        Backend.runData(["videos", "run", "--limit", "1", "--supervisor", "app_timer", "--json"],
+                        key: "automatic-video-archive") {
+            [weak self] data, error in
             guard let self else { return }
             self.videoArchiveProcessing = false
-            if let error { NSLog("LIST automatic video archive: \(error)") }
+            let result = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let available = (result?["scan"] as? [String: Any])?["available"] as? Bool
+            if error != nil || available == false {
+                self.videoArchiveTimer?.invalidate()
+                self.videoArchiveTimer = nil
+                NSLog("LIST video archive paused; reopen Videos to retry: \(error ?? "drive unavailable")")
+            }
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         isTerminating = true
+        Backend.shutdown()
         recoveryTimer?.invalidate()
         recoveryTimer = nil
         videoArchiveTimer?.invalidate()
@@ -183,6 +192,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showMainWindow()
         return true
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false // Keep the menu-bar item and automatic tester monitor alive.
     }
 
     private func showMainWindow() {

@@ -32,9 +32,15 @@ def cmd_stats(args: argparse.Namespace) -> None:
         return conn.execute(sql, params).fetchone()[0]
 
     base = _resolve_base_dir()
-    storage_bytes = sum(
-        f.stat().st_size for f in base.rglob("*") if f.is_file()
-    )
+    storage_bytes = 0
+    for item in base.rglob("*"):
+        try:
+            if item.is_file():
+                storage_bytes += item.stat().st_size
+        except OSError:
+            # A dashboard may lack access to a linked external item. Keep the
+            # local snapshot usable without requesting filesystem permission.
+            continue
     topics = conn.execute(
         """
         SELECT label, temperature, touch_count FROM memory_nodes

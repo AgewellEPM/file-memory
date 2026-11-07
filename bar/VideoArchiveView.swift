@@ -353,6 +353,7 @@ final class VideoArchivePane: NSView {
                 ? "PRO-G40 · originals stored externally"
                 : "PRO-G40 · connect drive to watch"
             self.archiveLabel.textColor = response.archive_available ? Neon.green : Neon.orange
+            if response.archive_available { gAppDelegate?.armAutomaticVideoArchive() }
             self.records = response.videos
             self.currentProfile = response.profile
             self.knowledgeMap = response.knowledge_map ?? ""

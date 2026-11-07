@@ -284,28 +284,30 @@ extension MainViewController {
             + (pages["Pages occupied by compressor"] ?? 0)
         let usedMemory = min(totalMemory, usedPages * pageSize)
 
-        let keys: Set<URLResourceKey> = [
-            .volumeNameKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey,
-            .volumeIsInternalKey, .volumeIsRemovableKey,
-        ]
-        let mounted = FileManager.default.mountedVolumeURLs(
-            includingResourceValuesForKeys: Array(keys), options: [.skipHiddenVolumes]) ?? []
+        // Read the kernel mount table without opening a protected drive.
+        // URL.resourceValues on /Volumes can block the main thread on TCC.
+        var mountTable: UnsafeMutablePointer<statfs>?
+        let mountCount = getmntinfo(&mountTable, MNT_NOWAIT)
         var seen: Set<String> = []
         var drives: [FMDriveStatus] = []
-        for url in mounted {
-            let path = url.path
+        for index in 0..<Int(max(0, mountCount)) {
+            guard let mountTable else { break }
+            var mount = mountTable[index]
+            let path = withUnsafeBytes(of: &mount.f_mntonname) {
+                String(cString: $0.baseAddress!.assumingMemoryBound(to: CChar.self))
+            }
             guard path == "/" || path.hasPrefix("/Volumes/") else { continue }
-            guard !seen.contains(path), let values = try? url.resourceValues(forKeys: keys),
-                  let total = values.volumeTotalCapacity, total > 0 else { continue }
+            let total = Int64(clamping: mount.f_blocks) * Int64(mount.f_bsize)
+            guard !seen.contains(path), total > 0 else { continue }
             seen.insert(path)
-            let available = values.volumeAvailableCapacity ?? 0
+            let available = Int64(clamping: mount.f_bavail) * Int64(mount.f_bsize)
             drives.append(FMDriveStatus(
-                name: values.volumeName ?? (path == "/" ? "Macintosh HD" : url.lastPathComponent),
+                name: path == "/" ? "Macintosh HD" : URL(fileURLWithPath: path, isDirectory: true).lastPathComponent,
                 path: path,
                 totalBytes: Int64(total),
                 availableBytes: Int64(max(0, available)),
-                isInternal: values.volumeIsInternal ?? (path == "/"),
-                isRemovable: values.volumeIsRemovable ?? false
+                isInternal: path == "/",
+                isRemovable: (mount.f_flags & UInt32(MNT_REMOVABLE)) != 0
             ))
         }
         drives.sort {

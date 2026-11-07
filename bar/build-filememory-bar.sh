@@ -9,6 +9,7 @@
 #       an installed app no longer needs this checkout (Backend.swift prefers it).
 #   LIST_SKIP_ADHOC_SIGN=1  leave the bundle unsigned; scripts/release-macos-dmg.sh
 #       signs it with Developer ID + hardened runtime instead.
+#   LIST_SIGNING_IDENTITY  an installed Developer ID identity; defaults to ad-hoc.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -16,6 +17,7 @@ APP="List.app"
 REPO_ROOT="$(cd .. && pwd)"
 DEPLOYMENT_TARGET="${LIST_MACOS_DEPLOYMENT_TARGET:-}"
 MIN_SYSTEM_VERSION="${DEPLOYMENT_TARGET:-12.0}"
+SIGNING_IDENTITY="${LIST_SIGNING_IDENTITY:--}"
 SWIFT_TARGET_FLAGS=()
 if [[ -n "$DEPLOYMENT_TARGET" ]]; then
     SWIFT_TARGET_FLAGS=(-target "$(uname -m)-apple-macos${DEPLOYMENT_TARGET}")
@@ -129,7 +131,7 @@ fi
 if [[ "${LIST_SKIP_ADHOC_SIGN:-0}" == "1" ]]; then
     echo "Skipped ad-hoc codesign (LIST_SKIP_ADHOC_SIGN=1); scripts/release-macos-dmg.sh signs the bundle."
 else
-    codesign -f -s - "$APP/Contents/Library/LoginItems/ListActivityCollector.app" >/dev/null 2>&1
-    codesign -f -s - "$APP" >/dev/null 2>&1
+    codesign -f -s "$SIGNING_IDENTITY" "$APP/Contents/Library/LoginItems/ListActivityCollector.app"
+    codesign -f -s "$SIGNING_IDENTITY" "$APP"
 fi
 echo "Built $APP"

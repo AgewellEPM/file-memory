@@ -319,7 +319,8 @@ class TestBrainBundlingSources(unittest.TestCase):
 
     def test_build_script_can_skip_adhoc_signing_for_the_release_signer(self) -> None:
         self.assertRegex(self.build, r'if \[\[ "\$\{LIST_SKIP_ADHOC_SIGN:-0\}" == "1" \]\]; then')
-        self.assertIn('codesign -f -s - "$APP"', self.build)
+        self.assertIn('SIGNING_IDENTITY="${LIST_SIGNING_IDENTITY:--}"', self.build)
+        self.assertIn('codesign -f -s "$SIGNING_IDENTITY" "$APP"', self.build)
 
     def test_build_script_deployment_target_defaults_to_todays_plist(self) -> None:
         self.assertIn('MIN_SYSTEM_VERSION="${DEPLOYMENT_TARGET:-12.0}"', self.build)

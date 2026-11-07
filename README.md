@@ -92,6 +92,15 @@ tester connections and reports the result. Active client connections and the
 persistent AI workspace remain running. The same local operation is available as
 `python3 file_memory.py reset-isolated-tester --json`; add `--dry-run` to inspect
 eligible connections without stopping them. It does not modify the memory catalog.
+The adjacent RAM meter measures memory held by abandoned connections, turns red
+as it fills, and automatically clears them at 1 GiB. It checks every 15 seconds;
+active connections never count toward this reset limit.
+
+Dashboard snapshots and unattended recovery cannot read removable volumes.
+Video processing starts after you open Videos and successfully access its archive;
+an unavailable drive pauses automatic retries. Local builds can set
+`LIST_SIGNING_IDENTITY` to a Developer ID identity to keep the app's permission
+identity stable across rebuilds.
 
 ## Common workflow
 

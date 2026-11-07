@@ -89,14 +89,17 @@ def _same_process(expected: ProcessIdentity, current: Optional[ProcessIdentity],
     )
 
 
-def reset_isolated_tester(*, dry_run: bool = False) -> dict:
-    home, uid = Path.home(), os.getuid()
-    before = _snapshot()
-    gateways = [p for p in before.values() if p.uid == uid and _role(p, home) == "gateway"]
+def _inventory(processes: dict, home: Path, uid: int):
+    gateways = [p for p in processes.values() if p.uid == uid and _role(p, home) == "gateway"]
     roots = {p.pid for p in gateways if p.parent == 1}
-    targets = {p.pid: p for p in before.values() if p.uid == uid and (
+    targets = {p.pid: p for p in processes.values() if p.uid == uid and (
         p.pid in roots or (p.parent in roots and _role(p, home) in {"native", "vision"})
     )}
+    return gateways, roots, targets
+
+
+def reset_isolated_tester(*, dry_run: bool = False) -> dict:
+    gateways, roots, targets = _inventory(_snapshot(), Path.home(), os.getuid())
     report = {
         "ok": True, "dry_run": dry_run,
         "abandoned_connections": len(roots), "candidate_processes": len(targets),
@@ -150,6 +153,14 @@ def reset_isolated_tester(*, dry_run: bool = False) -> dict:
 
 
 def cmd_reset_isolated_tester(args) -> None:
+    if getattr(args, "automatic", False):
+        from file_memory_isolated_status import isolated_tester_status
+        status = isolated_tester_status()
+        if not status["reset_recommended"]:
+            print(json.dumps({"ok": True, "automatic_skipped": True,
+                              "abandoned_connections": 0, "stopped_processes": 0,
+                              "remaining_pids": [], "skipped_pids": [], "errors": []}))
+            return
     result = reset_isolated_tester(dry_run=args.dry_run)
     if args.json:
         print(json.dumps(result))

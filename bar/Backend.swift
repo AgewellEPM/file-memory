@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 // MARK: - Python brain launcher
 //
@@ -13,6 +14,31 @@ import Foundation
 enum Backend {
     private static let processLock = NSLock()
     private static var keyedProcesses: [String: Process] = [:]
+    private static var runningProcesses: [Int32: Process] = [:]
+    private static var shuttingDown = false
+
+    // Unattended dashboard/recovery reads must not raise a removable-volume
+    // consent dialog. Kernel denial also covers symlinks and Git worktree links.
+    static let localSnapshotProfile = "(version 1) (allow default) (deny file-read* (subpath \"/Volumes\")) (deny file-read* (subpath \"/System/Volumes/Data/Volumes\"))"
+
+    static func isLocalSnapshot(_ args: [String]) -> Bool {
+        args.first == "stats" || (args.first == "recovery"
+            && args.contains("automatic") && args.contains("app_timer"))
+    }
+
+    static func shutdown() {
+        processLock.lock()
+        shuttingDown = true
+        let owned = Array(runningProcesses.values)
+        keyedProcesses.removeAll()
+        processLock.unlock()
+        for process in owned where process.isRunning { process.terminate() }
+        let deadline = Date().addingTimeInterval(0.3)
+        while owned.contains(where: { $0.isRunning }) && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        for process in owned where process.isRunning { kill(process.processIdentifier, SIGKILL) }
+    }
 
     /// A bundled brain is identified by `<Resources>/brain/file_memory.py`.
     static let bundledBrainDirectoryName = "brain"
@@ -72,6 +98,10 @@ enum Backend {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             process.arguments = [brain.directory.appendingPathComponent(brainEntrypointName).path] + args
+            if isLocalSnapshot(args) {
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+                process.arguments = ["-p", localSnapshotProfile, "/usr/bin/python3"] + (process.arguments ?? [])
+            }
             process.currentDirectoryURL = brain.directory
             if brain.isBundled {
                 // The bundled brain lives inside a code-signed bundle. Python
@@ -85,7 +115,18 @@ enum Backend {
             let out = Pipe(), err = Pipe()
             process.standardOutput = out
             process.standardError = err
-            do { try process.run() } catch {
+            processLock.lock()
+            guard !shuttingDown else {
+                processLock.unlock()
+                DispatchQueue.main.async { completion(nil, "LIST is closing.") }
+                return
+            }
+            do {
+                try process.run()
+                runningProcesses[process.processIdentifier] = process
+                processLock.unlock()
+            } catch {
+                processLock.unlock()
                 DispatchQueue.main.async { completion(nil, error.localizedDescription) }
                 return
             }
@@ -100,6 +141,9 @@ enum Backend {
             let data = output.stdout
             let errData = output.stderr
             process.waitUntilExit()
+            processLock.lock()
+            runningProcesses.removeValue(forKey: process.processIdentifier)
+            processLock.unlock()
             if let key = key {
                 processLock.lock()
                 if keyedProcesses[key] === process { keyedProcesses.removeValue(forKey: key) }
