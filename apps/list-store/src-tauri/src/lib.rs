@@ -9,6 +9,7 @@
 
 mod bookmarks;
 mod catalog;
+mod journal;
 mod perslis;
 mod secrets;
 mod store;
@@ -510,6 +511,41 @@ fn remove_folder(state: State<'_, AppState>, id: String) -> Result<bool, Command
 }
 
 #[tauri::command]
+fn journal_days(state: State<'_, AppState>, query: String) -> Result<Vec<journal::DayIndex>, CommandError> {
+    Ok(state.store.lock()?.journal_days(&query)?)
+}
+
+#[tauri::command]
+fn journal_day(state: State<'_, AppState>, date: String, offset: usize) -> Result<journal::JournalDay, CommandError> {
+    state.store.lock()?.journal_day(&date, offset)
+}
+
+#[tauri::command]
+fn save_journal_note(state: State<'_, AppState>, id: Option<String>, date: String, title: String, body: String)
+    -> Result<journal::JournalNote, CommandError> {
+    state.store.lock()?.save_journal_note(id.as_deref(), &date, &title, &body)
+}
+
+#[tauri::command]
+fn delete_journal_note(state: State<'_, AppState>, id: String) -> Result<bool, CommandError> {
+    Ok(state.store.lock()?.delete_journal_note(&id)?)
+}
+
+#[tauri::command]
+async fn export_journal_day(app: AppHandle, state: State<'_, AppState>, date: String)
+    -> Result<bool, CommandError> {
+    let text = state.store.lock()?.export_journal_day(&date)?;
+    let dialog = app.dialog().file().set_title("Export journal")
+        .set_file_name(format!("LIST Journal {date}.md"));
+    let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_save_file())
+        .await.map_err(|e| CommandError::new("export", e.to_string()))?;
+    let Some(picked) = picked else { return Ok(false); };
+    let path = picked.into_path().map_err(|e| CommandError::new("export", e.to_string()))?;
+    std::fs::write(path, text).map_err(|e| CommandError::new("export", e.to_string()))?;
+    Ok(true)
+}
+
+#[tauri::command]
 fn perslis_status(state: State<'_, AppState>) -> Result<SessionStatus, CommandError> {
     let store = state.store.lock()?;
     let endpoint = state.perslis.lock()?.base_url().to_owned();
@@ -783,6 +819,11 @@ pub fn run() {
             add_folder,
             rescan_folder,
             remove_folder,
+            journal_days,
+            journal_day,
+            save_journal_note,
+            delete_journal_note,
+            export_journal_day,
             perslis_status,
             connect,
             begin_google_login,

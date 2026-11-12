@@ -191,13 +191,14 @@ def _scribe_plist(interval: int = 300) -> dict:
 
 
 def cmd_day_summary(args: argparse.Namespace) -> None:
-    from file_memory_storage import ensure_db
+    from file_memory_storage import ensure_db, open_readonly_db
 
     target = date.today()
     if getattr(args, "date", None):
         parsed = parse_datetime(args.date)
         target = parsed.date() if parsed else target
-    conn = ensure_db()
+    refresh = bool(getattr(args, "ai", False) or getattr(args, "write", False))
+    conn = ensure_db() if refresh else open_readonly_db()
     ai_error = None
     if getattr(args, "ai", False):
         try:
@@ -210,7 +211,7 @@ def cmd_day_summary(args: argparse.Namespace) -> None:
         path, payload = write_live_summary(conn, target)
     else:
         path = live_summary_path(target)
-        payload = build_day_summary(conn, target)
+        payload = build_day_summary(conn, target, refresh_evidence=refresh)
     if ai_error:
         payload["narrative_ai_error"] = ai_error
     if getattr(args, "json", False):

@@ -9,7 +9,9 @@
     <true/>
     <key>com.apple.security.network.client</key>
     <true/>
-    <key>com.apple.security.files.user-selected.read-only</key>
+    <!-- Read access for chosen catalog folders; write access only for an explicit
+         Save panel export. Catalog bookmarks themselves remain read-only. -->
+    <key>com.apple.security.files.user-selected.read-write</key>
     <true/>
     <!-- Keep access to folders the user picked across launches (security-scoped bookmarks). -->
     <key>com.apple.security.files.bookmarks.app-scope</key>

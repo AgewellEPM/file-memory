@@ -265,11 +265,11 @@ def _fmt_hours(seconds: int) -> str:
     return f"{hours}h {minutes:02d}m" if hours else f"{minutes}m"
 
 
-def collect_time(conn, day: date) -> dict:
+def collect_time(conn, day: date, *, ingest: bool = True) -> dict:
     """Day rollup from immutable evidence, with legacy rows as fallback."""
     from file_memory_activity import activity_rollup
 
-    return activity_rollup(conn, day)
+    return activity_rollup(conn, day, ingest=ingest)
 
 
 def cmd_hours(args: argparse.Namespace) -> None:

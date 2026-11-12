@@ -436,8 +436,9 @@ extension MainViewController {
     }
 
     func rebuildDayContent(iso: String, raw: String, digest: FMDayDigest?,
-                                   preserveScroll: Bool = false) {
+                                   preserveScroll: Bool = false, loadIssue: String? = nil) {
         currentDayDigest = digest
+        journalLoadIssue = loadIssue
         let previousScroll = dayContentScroll.contentView.bounds.origin
         dayContentStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let entries = digest?.entries ?? []
@@ -459,6 +460,38 @@ extension MainViewController {
         titleRow.spacing = 10
         dayContentStack.addArrangedSubview(titleRow)
         titleRow.widthAnchor.constraint(equalTo: dayContentStack.widthAnchor, constant: -10).isActive = true
+
+        if let issue = loadIssue {
+            let message = NSTextField(wrappingLabelWithString: digest == nil
+                ? "This day's journal could not be loaded. Its counts and activity are unavailable."
+                : "Showing the saved journal. The latest refresh failed; these figures may be out of date.")
+            message.font = .systemFont(ofSize: 13)
+            message.textColor = Neon.orange
+            message.toolTip = issue
+            let retry = dayActionButton("Retry", symbol: "arrow.clockwise", action: #selector(retrySelectedJournal))
+            let details = dayActionButton("Details", symbol: "info.circle", action: #selector(showJournalLoadDetails))
+            let actions = NSStackView(views: [retry, details])
+            actions.orientation = .horizontal
+            actions.spacing = 10
+            let notice = NSStackView(views: [message, actions])
+            notice.orientation = .vertical
+            notice.alignment = .leading
+            notice.spacing = 12
+            notice.edgeInsets = NSEdgeInsets(top: 18, left: 16, bottom: 18, right: 16)
+            Neon.card(notice, radius: 10)
+            dayContentStack.addArrangedSubview(notice)
+            coupleWidthToViewport(notice, dayContentStack)
+            if digest == nil {
+                if !raw.isEmpty {
+                    let savedText = NSTextField(wrappingLabelWithString: journalNarrative(raw, entries: [], iso: iso))
+                    savedText.font = .systemFont(ofSize: 13)
+                    savedText.textColor = Neon.text
+                    dayContentStack.addArrangedSubview(savedText)
+                    coupleWidthToViewport(savedText, dayContentStack)
+                }
+                return
+            }
+        }
 
         let visualEntries = entries.filter {
             !$0.file_path.contains("/.file_memory/journal/")
@@ -485,15 +518,11 @@ extension MainViewController {
         let summaryTitle = NSTextField(labelWithString: "✦  DAY SUMMARY")
         summaryTitle.font = .systemFont(ofSize: 11, weight: .semibold)
         summaryTitle.textColor = NSColor(srgbRed: 0.52, green: 0.72, blue: 1.0, alpha: 1)
-        var refreshed = ""
-        if let generated = digest?.generated_at, generated.count >= 16 {
-            refreshed = String(generated.dropFirst(11).prefix(5))
-        }
-        let liveText = iso == loadedToday
-            ? "● LIVE" + (refreshed.isEmpty ? "" : " · \(refreshed)") : "DAILY RECORD"
+        let liveText = JournalPresentation.snapshotLabel(generatedAt: digest?.generated_at,
+                                                         isToday: iso == loadedToday)
         let live = NSTextField(labelWithString: liveText)
         live.font = .systemFont(ofSize: 9, weight: .semibold)
-        live.textColor = iso == loadedToday ? Neon.green : Neon.dim
+        live.textColor = Neon.dim
         let summaryHeader = NSStackView(views: [summaryTitle, NSView(), live])
         summaryHeader.orientation = .horizontal
         summaryHeader.alignment = .centerY

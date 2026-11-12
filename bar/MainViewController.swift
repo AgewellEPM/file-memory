@@ -157,6 +157,7 @@ final class MainViewController: NSViewController, NSSearchFieldDelegate, AVSpeec
     let dayContentScroll = NSScrollView()
     var selectedDayISO: String?
     var currentDayDigest: FMDayDigest?
+    var journalLoadIssue: String?
     var loadedDays: [FMDay] = []
     var loadedToday = ""
     var calendarMonthOffset = 0

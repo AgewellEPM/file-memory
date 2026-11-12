@@ -28,47 +28,56 @@ from file_memory_journal_compose import (
 )
 
 
-def build_day_summary(conn, day: date) -> dict:
+def build_day_summary(conn, day: date, *, refresh_evidence: bool = True) -> dict:
     """Structured live-day contract consumed by the native Days UI."""
     from file_memory_git import collect_git_activity, collect_worktree_activity
     from file_memory_tracker import _fmt_hours, collect_time
 
     rows = collect_day_entries(conn, day)
     base = str(_resolve_base_dir())
+    candidate_lower = (day - timedelta(days=1)).isoformat()
+    candidate_upper = (day + timedelta(days=2)).isoformat()
     internal_rows = conn.execute(
         """
         SELECT id, file_path, summary, why, linked_to, origin, importance, tags, saved_at
         FROM entries
-        WHERE date(saved_at)=? AND file_path LIKE ?
+        WHERE saved_at >= ? AND saved_at < ? AND date(saved_at)=? AND file_path LIKE ?
           AND COALESCE(tags,'') NOT LIKE '%journal%'
           AND (COALESCE(tags,'') LIKE '%conversation%'
                OR COALESCE(tags,'') LIKE '%note%')
         ORDER BY datetime(saved_at) ASC
         """,
-        (day.isoformat(), f"{base}%"),
+        (candidate_lower, candidate_upper, day.isoformat(), f"{base}%"),
     ).fetchall()
     display_rows = sorted(rows + list(internal_rows), key=lambda row: row["saved_at"] or "")
     from file_memory_activity import record_inferred_markers
 
-    record_inferred_markers(conn, day, entries=display_rows)
-    if day == date.today():
-        record_inferred_markers(conn, day - timedelta(days=1))
+    if refresh_evidence:
+        record_inferred_markers(conn, day, entries=display_rows)
+        if day == date.today():
+            record_inferred_markers(conn, day - timedelta(days=1))
     # Terminal sessions (Claude Code) are where the real work originates but
     # were invisible to the journal. Fast path: no model call, cached/redacted
     # summary only — the `terminal-scan` CLI fills real summaries out of band.
     from file_memory_terminal import record_terminal_markers
 
     try:
-        record_terminal_markers(conn, day, summarize=False)
-        if day == date.today():
-            record_terminal_markers(conn, day - timedelta(days=1), summarize=False)
+        if refresh_evidence:
+            record_terminal_markers(conn, day, summarize=False)
+            if day == date.today():
+                record_terminal_markers(conn, day - timedelta(days=1), summarize=False)
     except Exception:
         # A transcript read must never break the day summary.
         pass
     learned = _collect_learned(conn, day)
-    git_activity = collect_git_activity(day)
-    worktrees = collect_worktree_activity() if day == date.today() else []
-    time_rollup = collect_time(conn, day)
+    if refresh_evidence:
+        git_activity = collect_git_activity(day)
+        worktrees = collect_worktree_activity() if day == date.today() else []
+    else:
+        from file_memory_journal_evidence import recorded_git_activity
+        git_activity = recorded_git_activity(conn, day)
+        worktrees = []
+    time_rollup = collect_time(conn, day, ingest=refresh_evidence)
     timeline_start = datetime.combine(day, datetime.min.time()).isoformat()
     timeline_end = (datetime.combine(day, datetime.min.time())
                     + timedelta(days=1)).isoformat()
@@ -77,7 +86,8 @@ def build_day_summary(conn, day: date) -> dict:
         SELECT id, event_type, occurred_at, app, window_title, doc_path,
                project_path, volume_path, inferred, payload, source
         FROM activity_events
-        WHERE datetime(occurred_at) >= datetime(?) AND datetime(occurred_at) < datetime(?)
+        WHERE occurred_at >= ? AND occurred_at < ?
+          AND datetime(occurred_at) >= datetime(?) AND datetime(occurred_at) < datetime(?)
           AND event_type IN (
             'app_activated','input','command_start','command_end','file_changed',
             'volume_mounted','volume_unmounted','system_sleep','system_wake',
@@ -86,7 +96,7 @@ def build_day_summary(conn, day: date) -> dict:
           )
         ORDER BY datetime(occurred_at) DESC LIMIT 160
         """,
-        (timeline_start, timeline_end),
+        (candidate_lower, candidate_upper, timeline_start, timeline_end),
     ).fetchall()
     # File/build evidence is a first-class day surface, not merely a few
     # opportunistic items in the general activity timeline. Query it
@@ -96,11 +106,12 @@ def build_day_summary(conn, day: date) -> dict:
         """
         SELECT doc_path, project_path, occurred_at
         FROM activity_events
-        WHERE datetime(occurred_at) >= datetime(?) AND datetime(occurred_at) < datetime(?)
+        WHERE occurred_at >= ? AND occurred_at < ?
+          AND datetime(occurred_at) >= datetime(?) AND datetime(occurred_at) < datetime(?)
           AND event_type='file_changed' AND doc_path IS NOT NULL AND doc_path != ''
         ORDER BY datetime(occurred_at) DESC LIMIT 600
         """,
-        (timeline_start, timeline_end),
+        (candidate_lower, candidate_upper, timeline_start, timeline_end),
     ).fetchall()
     changed_candidates = []
     seen_changed_paths = set()
@@ -203,9 +214,10 @@ def build_day_summary(conn, day: date) -> dict:
     conversations = conn.execute(
         """
         SELECT COUNT(DISTINCT file_path) AS c FROM entries
-        WHERE date(saved_at)=? AND COALESCE(tags,'') LIKE '%conversation%'
+        WHERE saved_at >= ? AND saved_at < ? AND date(saved_at)=?
+          AND COALESCE(tags,'') LIKE '%conversation%'
         """,
-        (day.isoformat(),),
+        (candidate_lower, candidate_upper, day.isoformat()),
     ).fetchone()["c"]
     terminal_sessions = collect_terminal_sessions(conn, day)
 
@@ -248,6 +260,7 @@ def build_day_summary(conn, day: date) -> dict:
     payload = {
         "date": day.isoformat(),
         "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "evidence_refresh": "live-refresh" if refresh_evidence else "stored-snapshot",
         "narrative": compose_live_narrative(
             day, rows, time_rollup, git_activity, worktrees, learned, conversations,
             activity_timeline, terminal_sessions=terminal_sessions,
@@ -326,7 +339,7 @@ def build_day_summary(conn, day: date) -> dict:
         preview = preview_cache_path(source)
         # Existing captures get repaired lazily when this process can read the
         # source; future captures are cached immediately by remember_file().
-        if not preview.is_file():
+        if refresh_evidence and not preview.is_file():
             preview = ensure_preview_cache(source) or preview
         entry["thumbnail_path"] = str(preview) if preview.is_file() else None
         payload["entries"].append(entry)

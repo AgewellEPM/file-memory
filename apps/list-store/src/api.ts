@@ -115,6 +115,16 @@ export interface CommandError {
   retryable: boolean;
 }
 
+export interface DayIndex { date: string; count: number }
+export interface JournalEvent {
+  id: number; occurredAt: string; folderName: string; path: string; action: string; detail: string;
+}
+export interface JournalNote { id: string; day: string; title: string; body: string; updatedAt: string }
+export interface JournalDay {
+  date: string; eventTotal: number; recordedItems: number; filesChanged: number;
+  foldersScanned: number; events: JournalEvent[]; notes: JournalNote[]; offset: number;
+}
+
 export function isCommandError(value: unknown): value is CommandError {
   return typeof value === "object" && value !== null
     && typeof (value as CommandError).code === "string"
@@ -128,6 +138,12 @@ export function describeError(error: unknown): string {
 }
 
 export const api = {
+  journalDays: (query: string) => invoke<DayIndex[]>("journal_days", { query }),
+  journalDay: (date: string, offset = 0) => invoke<JournalDay>("journal_day", { date, offset }),
+  saveJournalNote: (id: string | null, date: string, title: string, body: string) =>
+    invoke<JournalNote>("save_journal_note", { id, date, title, body }),
+  deleteJournalNote: (id: string) => invoke<boolean>("delete_journal_note", { id }),
+  exportJournalDay: (date: string) => invoke<boolean>("export_journal_day", { date }),
   library: () => invoke<LibraryView>("library"),
   items: (folder: string | null, query: string, limit: number, offset: number) =>
     invoke<ItemPage>("items", { folder, query: query || null, limit, offset }),

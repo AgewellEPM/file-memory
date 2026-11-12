@@ -49,7 +49,7 @@ pub const SETTING_INSTALLATION_ID: &str = "installation_id";
 pub const SETTING_ENDPOINT: &str = "endpoint_base_url";
 
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -97,6 +97,7 @@ impl Store {
     fn prepare(conn: Connection) -> rusqlite::Result<Self> {
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(crate::journal::SCHEMA)?;
         for (table, column, statement) in MIGRATIONS {
             let present: bool = conn
                 .prepare(&format!("PRAGMA table_info({table})"))?
@@ -215,6 +216,7 @@ impl Store {
             params![id],
             |row| row.get::<_, i64>(0).map(|flag| flag != 0),
         )?;
+        crate::journal::record_scan(&tx, id, name, scan, scanned_at)?;
         tx.execute("DELETE FROM items WHERE folder = ?1", params![id])?;
         {
             let mut insert = tx.prepare(

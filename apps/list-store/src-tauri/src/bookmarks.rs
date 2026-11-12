@@ -38,7 +38,8 @@ pub fn create(path: &Path) -> Result<Vec<u8>, String> {
     let url = NSURL::fileURLWithPath(&NSString::from_str(text));
     let data = url
         .bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error(
-            NSURLBookmarkCreationOptions::WithSecurityScope,
+            NSURLBookmarkCreationOptions::WithSecurityScope
+                | NSURLBookmarkCreationOptions::SecurityScopeAllowOnlyReadAccess,
             None,
             None,
         )

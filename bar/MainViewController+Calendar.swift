@@ -19,19 +19,15 @@ extension MainViewController {
         todayFmt.dateFormat = "yyyy-MM-dd"
         let todayISO = todayFmt.string(from: Date())
 
-        // A mutation path (preserveScroll) must never trust the saved copy.
-        if preserveScroll { DayDigestStore.shared.invalidate(iso) }
-
         // Past days are immutable: paint the saved digest and stop — no
         // backend respawn. Today paints the saved copy instantly too, then
         // refreshes quietly underneath.
-        var showedSaved = false
-        if !preserveScroll,
-           let savedData = DayDigestStore.shared.data(for: iso),
+        var savedDigest: FMDayDigest?
+        if let savedData = DayDigestStore.shared.data(for: iso),
            let saved = try? JSONDecoder().decode(FMDayDigest.self, from: savedData) {
+            savedDigest = saved
             rebuildDayContent(iso: iso, raw: raw, digest: saved, preserveScroll: false)
-            showedSaved = true
-            if iso != todayISO {
+            if iso != todayISO && !preserveScroll {
                 setStatus("Journal snapshot · \(longDate(iso))", busy: false)
                 return
             }
@@ -42,25 +38,25 @@ extension MainViewController {
 
         Backend.runData(["day-summary", "--date", iso, "--json"]) { [weak self] data, error in
             guard let self = self, self.selectedDayISO == iso else { return }
-            let digest = data.flatMap { try? JSONDecoder().decode(FMDayDigest.self, from: $0) }
-            if let data = data, digest != nil {
-                DayDigestStore.shared.store(data, for: iso)
-            }
-            if digest == nil, showedSaved {
-                // Keep the saved view rather than blanking on a backend hiccup.
-                self.setStatus("Journal snapshot · saved copy (refresh failed)", busy: false)
+            let digest: FMDayDigest
+            switch JournalPresentation.decode(data, backendError: error, expectedDate: iso) {
+            case .success(let loaded):
+                digest = loaded
+                if let data = data { DayDigestStore.shared.store(data, for: iso) }
+            case .failure(let failure):
+                self.rebuildDayContent(iso: iso, raw: raw, digest: savedDigest,
+                                       preserveScroll: preserveScroll || savedDigest != nil,
+                                       loadIssue: failure.message)
+                self.setStatus(savedDigest == nil ? "Journal unavailable · Retry to load this day"
+                               : "Saved journal · refresh failed", busy: false)
                 return
             }
             self.rebuildDayContent(iso: iso, raw: raw, digest: digest,
-                                   preserveScroll: preserveScroll || showedSaved)
-            self.setStatus(error == nil && digest != nil
-                           ? "Journal snapshot · loaded \(longDate(iso))"
-                           : "Journal loaded with limited metadata",
-                           busy: false)
+                                   preserveScroll: preserveScroll || savedDigest != nil)
+            self.setStatus("Journal snapshot · loaded \(longDate(iso))", busy: false)
             // The native journal remains the presentation and compatibility
             // source. Portable Core contributes only its read-only evidence
             // receipt and filtered timeline; a missing Core never breaks Days.
-            guard let digest = digest else { return }
             self.listCore.daySummary(date: iso) { [weak self] result in
                 guard let self = self, self.selectedDayISO == iso,
                       case let .success(core) = result,
@@ -72,6 +68,20 @@ extension MainViewController {
                                busy: false)
             }
         }
+    }
+
+    @objc func retrySelectedJournal() {
+        guard let iso = selectedDayISO else { return }
+        loadDayContent(iso, preserveScroll: true)
+    }
+
+    @objc func showJournalLoadDetails() {
+        let alert = NSAlert()
+        alert.messageText = "Journal could not be refreshed"
+        alert.informativeText = journalLoadIssue ?? "Retry loading this day."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Done")
+        alert.runModal()
     }
 
     private func mergingNativeDay(_ native: FMDayDigest,
@@ -364,7 +374,7 @@ extension MainViewController {
         left.orientation = .vertical
         left.alignment = .leading
         left.spacing = 2
-        let badge = NSTextField(labelWithString: "\(day.count) items")
+        let badge = NSTextField(labelWithString: "\(day.count) evidence")
         badge.font = .systemFont(ofSize: 11)
         badge.textColor = Neon.dim
         let row = NSStackView(views: [left, NSView(), badge])

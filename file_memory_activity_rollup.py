@@ -11,6 +11,7 @@ they trigger is the spool ingestion they share with the rest of the lane.
 """
 
 import json
+import heapq
 from datetime import date, datetime, timedelta
 from typing import Optional
 
@@ -30,6 +31,31 @@ from file_memory_activity_events import (
 def _overlap_seconds(start: datetime, end: datetime,
                      lower: datetime, upper: datetime) -> float:
     return max(0.0, (min(end, upper) - max(start, lower)).total_seconds())
+
+
+def _visible_segments(segments: list) -> list:
+    """Sweep interval endpoints in O(n log n), preserving source priority.
+
+    Equal priorities retain the original insertion order, matching the old
+    max(candidates) behavior. Ended intervals are discarded lazily from the
+    heap; every selected interval spans the whole next endpoint interval.
+    """
+    boundaries = sorted({point for segment in segments
+                         for point in (segment["start"], segment["end"])})
+    starts = sorted(enumerate(segments), key=lambda pair: pair[1]["start"])
+    active = []
+    cursor = 0
+    result = []
+    for start, end in zip(boundaries, boundaries[1:]):
+        while cursor < len(starts) and starts[cursor][1]["start"] <= start:
+            index, segment = starts[cursor]
+            heapq.heappush(active, (-segment["priority"], index))
+            cursor += 1
+        while active and segments[active[0][1]]["end"] <= start:
+            heapq.heappop(active)
+        if active:
+            result.append((start, end, segments[active[0][1]]["row"]))
+    return result
 
 
 def _legacy_rollup(conn, day: date) -> dict:
@@ -90,10 +116,16 @@ def activity_rollup(conn, day: date, *, now: Optional[datetime] = None,
     rows = conn.execute(
         """
         SELECT * FROM activity_events
-        WHERE datetime(occurred_at) >= datetime(?) AND datetime(occurred_at) < datetime(?)
+        WHERE occurred_at >= ? AND occurred_at < ?
+          AND datetime(occurred_at) >= datetime(?) AND datetime(occurred_at) < datetime(?)
         ORDER BY datetime(occurred_at), id
         """,
-        (scan_lower.isoformat(), scan_upper.isoformat()),
+        # Use the existing text index to narrow the candidates before SQLite
+        # normalizes offsets. The extra calendar day on either side retains
+        # ISO timestamps whose UTC offset moves them across the boundary.
+        ((scan_lower - timedelta(days=1)).date().isoformat(),
+         (scan_upper + timedelta(days=1)).date().isoformat(),
+         scan_lower.isoformat(), scan_upper.isoformat()),
     ).fetchall()
     snapshots = [row for row in rows if row["event_type"] == "snapshot"]
     legacy = _legacy_rollup(conn, day)
@@ -181,15 +213,7 @@ def activity_rollup(conn, day: date, *, now: Optional[datetime] = None,
             },
             "priority": 1,
         })
-    boundaries = sorted({point for segment in segments
-                         for point in (segment["start"], segment["end"])})
-    for start, end in zip(boundaries, boundaries[1:]):
-        candidates = [segment for segment in segments
-                      if segment["start"] <= start and segment["end"] >= end]
-        if not candidates:
-            continue
-        chosen = max(candidates, key=lambda segment: segment["priority"])
-        current = chosen["row"]
+    for start, end, current in _visible_segments(segments):
         amount = (end - start).total_seconds()
         observed += amount
         if current["app"]:

@@ -322,8 +322,10 @@ class TestBrainBundlingSources(unittest.TestCase):
         self.assertIn('SIGNING_IDENTITY="${LIST_SIGNING_IDENTITY:--}"', self.build)
         self.assertIn('codesign -f -s "$SIGNING_IDENTITY" "$APP"', self.build)
 
-    def test_build_script_deployment_target_defaults_to_todays_plist(self) -> None:
-        self.assertIn('MIN_SYSTEM_VERSION="${DEPLOYMENT_TARGET:-12.0}"', self.build)
+    def test_build_script_deployment_target_is_explicit_and_matches_both_plists(self) -> None:
+        self.assertIn('DEPLOYMENT_TARGET="${LIST_MACOS_DEPLOYMENT_TARGET:-13.0}"', self.build)
+        self.assertIn('MIN_SYSTEM_VERSION="$DEPLOYMENT_TARGET"', self.build)
+        self.assertEqual(self.build.count('<key>LSMinimumSystemVersion</key><string>${MIN_SYSTEM_VERSION}</string>'), 2)
         self.assertIn("<key>LSMinimumSystemVersion</key><string>${MIN_SYSTEM_VERSION}</string>", self.build)
         self.assertIn('-apple-macos${DEPLOYMENT_TARGET}', self.build)
 

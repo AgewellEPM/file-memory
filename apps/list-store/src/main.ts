@@ -5,6 +5,8 @@
 // model says can become markup. State lives in one object; each view
 // re-renders from it.
 import "./style.css";
+import { button, el, preserveEditingFocus } from "./dom";
+import { loadDays, renderDays } from "./days";
 import { listen } from "@tauri-apps/api/event";
 import {
   EVENT_SESSION,
@@ -22,7 +24,7 @@ import {
   type Turn,
 } from "./api";
 
-type View = "library" | "ask" | "agent" | "settings";
+type View = "days" | "library" | "ask" | "agent" | "settings";
 
 interface ChatEntry {
   role: "user" | "assistant";
@@ -44,10 +46,13 @@ interface AppModel {
   chat: ChatEntry[];
   busy: string | null;
   notice: { text: string; error: boolean } | null;
+  askDraft: string;
+  accessCodeDraft: string;
+  endpointDraft: string | null;
 }
 
 const model: AppModel = {
-  view: "library",
+  view: "days",
   library: null,
   selectedFolder: null,
   query: "",
@@ -58,36 +63,15 @@ const model: AppModel = {
   chat: [],
   busy: null,
   notice: null,
+  askDraft: "",
+  accessCodeDraft: "",
+  endpointDraft: null,
 };
 
 const root = document.querySelector<HTMLDivElement>("#app");
 if (!root) throw new Error("LIST could not find its root element");
 
 // ---------- tiny DOM helpers (no innerHTML anywhere) ----------
-
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  options: { class?: string; text?: string; title?: string } = {},
-  ...children: (Node | string | null | undefined)[]
-): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  if (options.class) node.className = options.class;
-  if (options.text !== undefined) node.textContent = options.text;
-  if (options.title) node.title = options.title;
-  for (const child of children) {
-    if (child === null || child === undefined) continue;
-    node.append(typeof child === "string" ? document.createTextNode(child) : child);
-  }
-  return node;
-}
-
-function button(label: string, onClick: () => void, options: { class?: string; disabled?: boolean } = {}) {
-  const node = el("button", { class: options.class ?? "btn", text: label });
-  node.type = "button";
-  node.disabled = !!options.disabled;
-  node.addEventListener("click", onClick);
-  return node;
-}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -111,7 +95,9 @@ function setNotice(text: string, error = false) {
   render();
 }
 
+let pendingOperations = 0;
 async function run<T>(label: string, work: () => Promise<T>): Promise<T | undefined> {
+  pendingOperations++;
   model.busy = label;
   model.notice = null;
   render();
@@ -121,7 +107,8 @@ async function run<T>(label: string, work: () => Promise<T>): Promise<T | undefi
     model.notice = { text: describeError(error), error: true };
     return undefined;
   } finally {
-    model.busy = null;
+    pendingOperations--;
+    if (pendingOperations === 0) model.busy = null;
     render();
   }
 }
@@ -136,8 +123,11 @@ async function loadLibrary() {
   await loadItems();
 }
 
+let itemLoadGeneration = 0;
 async function loadItems() {
+  const generation = ++itemLoadGeneration;
   const page = await api.items(model.selectedFolder, model.query, 200, 0);
+  if (generation !== itemLoadGeneration) return;
   model.items = page.items;
   model.itemTotal = page.total;
 }
@@ -156,6 +146,7 @@ function renderSidebar(): HTMLElement {
   const nav = el("nav", { class: "sidebar" });
   nav.append(el("div", { class: "brand", text: "LIST" }));
   const entries: [View, string][] = [
+    ["days", "Days"],
     ["library", "Library"],
     ["ask", "Ask"],
     ["agent", "LIST Desktop"],
@@ -164,10 +155,11 @@ function renderSidebar(): HTMLElement {
   for (const [view, label] of entries) {
     const item = button(label, () => {
       model.view = view;
-      if (view === "agent") void run("Checking LIST Desktop", loadAgent);
+      if (view === "days") void run("Loading journal", loadDays);
+      else if (view === "agent") void run("Checking LIST Desktop", loadAgent);
       else if (view === "settings" || view === "ask") void run("Checking Perslis", loadSession);
       else render();
-    }, { class: `nav-item${model.view === view ? " active" : ""}` });
+    }, { class: `nav-item${model.view === view ? " active" : ""}`, disabled: model.busy !== null });
     nav.append(item);
   }
   const status = el("div", { class: "sidebar-status" });
@@ -230,6 +222,8 @@ function renderLibrary(): HTMLElement {
   const itemsPane = el("div", { class: "items-pane" });
   const search = el("input", { class: "search" });
   search.type = "search";
+  search.id = "library-search";
+  search.setAttribute("aria-label", "Search library by file name or path");
   search.placeholder = "Filter by name or path";
   search.value = model.query;
   search.addEventListener("input", () => {
@@ -279,6 +273,7 @@ function renderFolderRow(folder: FolderRecord): HTMLElement {
     });
   }, { class: "btn small" }));
   actions.append(button("Remove", () => {
+    if (!window.confirm(`Remove ${folder.name} and its recorded file evidence from LIST? Original files are kept.`)) return;
     void run("Removing", async () => {
       await api.removeFolder(folder.id);
       await loadLibrary();
@@ -338,6 +333,10 @@ function renderAsk(): HTMLElement {
   const form = el("form", { class: "ask-form" });
   const input = el("textarea", { class: "ask-input" });
   input.rows = 3;
+  input.id = "ask-question";
+  input.setAttribute("aria-label", "Question about your file catalog");
+  input.value = model.askDraft;
+  input.addEventListener("input", () => { model.askDraft = input.value; });
   input.placeholder = "Ask about the files in your library";
   input.maxLength = session?.limits?.maxQuestionCharacters ?? 2000;
   input.disabled = !session?.connected || model.busy !== null;
@@ -370,6 +369,7 @@ async function askQuestion(question: string) {
   model.chat.push({ role: "user", text: question });
   const result: AskResult | undefined = await run("Asking Perslis", () => api.ask(question, history));
   if (result) {
+    model.askDraft = "";
     model.chat.push({
       role: "assistant",
       text: result.answer,
@@ -455,6 +455,9 @@ function renderSettings(): HTMLElement {
     const form = el("form", { class: "row" });
     const input = el("input", { class: "text" });
     input.type = "password";
+    input.id = "perslis-access-code";
+    input.value = model.accessCodeDraft;
+    input.addEventListener("input", () => { model.accessCodeDraft = input.value; });
     input.placeholder = "Perslis access code";
     input.autocomplete = "off";
     const submit = button("Connect", () => form.requestSubmit(), { class: "btn", disabled: model.busy !== null });
@@ -463,6 +466,7 @@ function renderSettings(): HTMLElement {
       event.preventDefault();
       void run("Connecting to Perslis", async () => {
         model.session = await api.connect(input.value);
+        model.accessCodeDraft = "";
         model.notice = { text: "Connected to Perslis.", error: false };
       });
     });
@@ -477,7 +481,7 @@ function renderSettings(): HTMLElement {
   privacy.append(el("h2", { text: "Privacy" }));
   for (const line of [
     "Cataloging reads file names, kinds, sizes, and dates. It never opens file contents.",
-    "Nothing leaves this Mac until you ask a question. A question sends the question, this conversation, and a bounded catalog projection (relative paths only) to perslis.com over HTTPS.",
+    "Your journal notes and folder evidence stay on this Mac. Signing in contacts Perslis and your login provider. Asking sends your question, this conversation, and a bounded catalog projection (relative paths only) to Perslis and its AI provider over HTTPS.",
     "This app runs in the macOS App Sandbox: it cannot see folders you did not choose, run background processes, or control other apps.",
     `Local data directory: ${model.library?.dataDir ?? "…"}`,
   ]) privacy.append(el("p", { text: line }));
@@ -489,14 +493,17 @@ function renderSettings(): HTMLElement {
   const endpointForm = el("form", { class: "row" });
   const endpointInput = el("input", { class: "text" });
   endpointInput.type = "url";
+  endpointInput.id = "perslis-endpoint";
   endpointInput.placeholder = "https://perslis.com";
-  endpointInput.value = session?.endpoint ?? "";
+  endpointInput.value = model.endpointDraft ?? session?.endpoint ?? "";
+  endpointInput.addEventListener("input", () => { model.endpointDraft = endpointInput.value; });
   const endpointSubmit = button("Use endpoint", () => endpointForm.requestSubmit());
   endpointSubmit.type = "submit";
   endpointForm.addEventListener("submit", (event) => {
     event.preventDefault();
     void run("Switching endpoint", async () => {
       model.session = await api.setEndpoint(endpointInput.value);
+      model.endpointDraft = null;
       model.chat = [];
     });
   });
@@ -510,6 +517,11 @@ function renderSettings(): HTMLElement {
 
 function render() {
   if (!root) return;
+  preserveEditingFocus(() => renderContent());
+}
+
+function renderContent() {
+  if (!root) return;
   root.replaceChildren();
   const shell = el("div", { class: "shell" });
   shell.append(renderSidebar());
@@ -522,6 +534,18 @@ function render() {
   }
   if (model.busy) main.append(el("div", { class: "busy", text: `${model.busy}…` }));
   switch (model.view) {
+    case "days": main.append(renderDays((label, work) => { void run(label, work); }, model.busy !== null, async () => {
+      const folders = (await api.library()).folders;
+      const failures: string[] = [];
+      for (const folder of folders) {
+        try { await api.rescanFolder(folder.id); }
+        catch (error) { failures.push(`${folder.name}: ${describeError(error)}`); }
+      }
+      await loadLibrary();
+      await loadDays();
+      if (!folders.length) model.notice = { text: "Add a folder in Library to record file evidence. You can write a journal note now.", error: false };
+      if (failures.length) throw new Error(`Some folders could not be updated. ${failures.join("; ")}`);
+    })); break;
     case "library": main.append(renderLibrary()); break;
     case "ask": main.append(renderAsk()); break;
     case "agent": main.append(renderAgent()); break;
@@ -549,6 +573,7 @@ async function boot() {
   await run("Loading library", async () => {
     await loadLibrary();
     await loadSession();
+    await loadDays();
   });
 }
 

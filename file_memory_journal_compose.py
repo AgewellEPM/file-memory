@@ -37,10 +37,12 @@ def collect_day_entries(conn, day: date) -> list:
         """
         SELECT id, file_path, summary, why, linked_to, origin, importance, tags, saved_at
         FROM entries
-        WHERE datetime(saved_at) >= datetime(?) AND datetime(saved_at) < datetime(?)
+        WHERE saved_at >= ? AND saved_at < ?
+          AND datetime(saved_at) >= datetime(?) AND datetime(saved_at) < datetime(?)
         ORDER BY datetime(saved_at) ASC
         """,
-        (start.isoformat(), end.isoformat()),
+        ((start - timedelta(days=1)).date().isoformat(),
+         (end + timedelta(days=1)).date().isoformat(), start.isoformat(), end.isoformat()),
     ).fetchall()
     # The capsule reports the user's files; the memory system's own
     # artifacts (previous journal versions, conversation logs) are meta.
@@ -85,10 +87,11 @@ def collect_terminal_sessions(conn, day: date) -> list:
         """
         SELECT project_path, occurred_at, payload FROM activity_events
         WHERE source='list-terminal'
+          AND occurred_at >= ? AND occurred_at < ?
           AND datetime(occurred_at) >= datetime(?) AND datetime(occurred_at) < datetime(?)
         ORDER BY datetime(occurred_at) ASC
         """,
-        (lower, upper),
+        ((day - timedelta(days=1)).isoformat(), (day + timedelta(days=2)).isoformat(), lower, upper),
     ).fetchall()
     sessions = []
     for event in rows:

@@ -155,6 +155,28 @@ class TestJournal(BaseDirTestCase):
         self.assertEqual(payload["changed_files"][0]["path"], str(self.tmp / "built.app"))
         self.assertEqual(payload["changed_files"][0]["project"], str(self.tmp / "client-project"))
 
+    def test_snapshot_summary_uses_recorded_evidence_without_writes_or_live_scans(self) -> None:
+        conn = ensure_db()
+        self._seed_day(conn)
+        day = _date.today()
+        activity.record_event(conn, "inferred_activity", source="list-reconstruction",
+                              app="Git", project_path="/private/tmp/project",
+                              occurred_at=day.isoformat() + "T12:00:00", inferred=True,
+                              payload={"basis": "git commit", "commit": "a" * 40,
+                                       "subject": "Preserve original artwork"})
+        before = conn.total_changes
+        conn.execute("PRAGMA query_only=ON")
+        with mock.patch("file_memory_activity.record_inferred_markers", side_effect=AssertionError("must not reconstruct")), \
+                mock.patch("file_memory_terminal.record_terminal_markers", side_effect=AssertionError("must not scan transcripts")), \
+                mock.patch("file_memory_git.collect_git_activity", side_effect=AssertionError("must not scan repositories")), \
+                mock.patch("file_memory_activity_rollup.ingest_spool", side_effect=AssertionError("must not ingest the spool")):
+            payload = file_memory_journal.build_day_summary(conn, day, refresh_evidence=False)
+        self.assertEqual(conn.total_changes, before)
+        self.assertEqual(payload["items_captured"], 2)
+        self.assertEqual(payload["commits"], 1)
+        self.assertEqual(payload["project_changes"][0]["commits"][0]["subject"], "Preserve original artwork")
+        self.assertEqual(payload["evidence_refresh"], "stored-snapshot")
+
     def test_scribe_plist_is_periodic_local_and_low_impact(self) -> None:
         parsed = plistlib.loads(plistlib.dumps(file_memory_journal._scribe_plist(180)))
         self.assertEqual(parsed["Label"], file_memory_journal.SCRIBE_AGENT_LABEL)
