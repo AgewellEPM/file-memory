@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://list.local/contracts/days/v1/day-index.schema.json",
+  "title": "LIST Day Index v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "days", "sourceRecordsModified", "generatedAt"],
+  "properties": {
+    "schemaVersion": { "const": "list.day-index.v1" },
+    "days": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["date", "itemCount", "eventCount", "firstObservedAt", "lastObservedAt"],
+        "properties": {
+          "date": { "type": "string", "format": "date" },
+          "itemCount": { "type": "integer", "minimum": 0 },
+          "eventCount": { "type": "integer", "minimum": 0 },
+          "firstObservedAt": { "type": ["string", "null"] },
+          "lastObservedAt": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "sourceRecordsModified": { "const": 0 },
+    "generatedAt": { "type": "string", "format": "date-time" }
+  }
+}

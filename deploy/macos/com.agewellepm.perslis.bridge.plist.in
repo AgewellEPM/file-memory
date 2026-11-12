@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.agewellepm.perslis.bridge</string>
+  <key>ProgramArguments</key>
+  <array><string>__BRIDGE_BINARY__</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>LIST_CORE_URL</key><string>http://127.0.0.1:47321</string>
+    <key>LIST_BRIDGE_ID</key><string>bridge-perslis-local</string>
+    <key>LIST_ORGANIZATION_ID</key><string>org-local</string>
+    <key>LIST_BRIDGE_SECRET_FILE</key><string>__SECRET_FILE__</string>
+    <key>LIST_PERSLIS_REGISTRY</key><string>__PERSLIS_REGISTRY__</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>__LOG_DIR__/perslis-bridge.log</string>
+  <key>StandardErrorPath</key><string>__LOG_DIR__/perslis-bridge.error.log</string>
+  <key>ThrottleInterval</key><integer>5</integer>
+</dict>
+</plist>

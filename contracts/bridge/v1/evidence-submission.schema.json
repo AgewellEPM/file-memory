@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://list.enterprise/contracts/bridge/v1/evidence-submission.schema.json",
+  "title": "LIST authenticated bridge evidence submission v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion", "bridgeId", "systemId", "issuedAt", "nonce", "evidence", "signature"
+  ],
+  "properties": {
+    "schemaVersion": { "const": "list.bridge-evidence-submission.v1" },
+    "bridgeId": { "type": "string", "minLength": 1 },
+    "systemId": { "type": "string", "minLength": 1 },
+    "issuedAt": { "type": "string", "format": "date-time" },
+    "nonce": { "type": "string", "minLength": 16 },
+    "evidence": { "$ref": "../../evidence/v1/evidence.schema.json" },
+    "signature": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+  }
+}

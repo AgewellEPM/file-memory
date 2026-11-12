@@ -1,4 +1,11 @@
-# file_memory
+# LIST
+
+> LIST is the product: a filesystem that remembers. The native `List.app` is
+> the canonical macOS experience. A portable LIST Core supplies verified
+> evidence, durable jobs, and legacy-system connections behind that interface;
+> Windows and Linux clients use the same contracts without creating a second
+> product or brand. See [docs/LIST_BUILD.md](docs/LIST_BUILD.md) for the current
+> architecture, safety boundary, and honest platform status.
 
 `file_memory` is a lightweight macOS-friendly script that does two things:
 
@@ -80,6 +87,21 @@ chmod +x file_memory.py
 ./file_memory.py --help
 ```
 
+The native app's **Quick Actions → Reset IsolatedTester** stops abandoned local
+tester connections and reports the result. Active client connections and the
+persistent AI workspace remain running. The same local operation is available as
+`python3 file_memory.py reset-isolated-tester --json`; add `--dry-run` to inspect
+eligible connections without stopping them. It does not modify the memory catalog.
+The adjacent RAM meter measures memory held by abandoned connections, turns red
+as it fills, and automatically clears them at 1 GiB. It checks every 15 seconds;
+active connections never count toward this reset limit.
+
+Dashboard snapshots and unattended recovery cannot read removable volumes.
+Video processing starts after you open Videos and successfully access its archive;
+an unavailable drive pauses automatic retries. Local builds can set
+`LIST_SIGNING_IDENTITY` to a Developer ID identity to keep the app's permission
+identity stable across rebuilds.
+
 ## Common workflow
 
 ### 1) Index directories
@@ -137,7 +159,9 @@ python3 file_memory.py relations ~/Downloads/report-v2.pdf
 ```
 
 Supported relation types include: `supports`, `refines`, `depends_on`, `supersedes`,
-`about`, `related_to`, `relates_to`, `evidence_for`, `contradicts`.
+`about`, `related_to`, `relates_to`, `evidence_for`, `contradicts`, `belongs_to`,
+`captured_on`, `has_topic`, `involves`, `discussed_in`, `opened_with`,
+`created_during`, `modified_during`, and `derived_from`.
 
 If you want this to happen automatically as files land in a folder, run:
 
@@ -384,20 +408,135 @@ screenshot, bank statements included, to Google.
 - `--auto-capture` capture without interactive prompts using default flags
 - `--ai` auto-fill metadata with Gemini when `--auto-capture` is active
 
-## Menu bar app (search + ask, visual results)
+## LIST — a filesystem that remembers
 
-A native macOS status-bar app: click the doc+magnifier icon for a quick
-search bar, a chat-style ask box, and visual results (thumbnails,
-double-click to open, per-file Finder reveal, or "Reveal all in Finder" to
-pull the result set in front of you).
+The native macOS app keeps ordinary Mac files underneath one shared evidence
+graph:
+
+- **Files** answers what exists and provides readable previews plus grounded research.
+- **Days** answers what happened using observed local activity and a live daily summary.
+- **Videos** plays finalized five-minute TinkyStream archives from the external
+  PRO-G40 and shows their local visual transcript, in-depth description,
+  connected action chain, and graph patterns.
+- **Chat** answers what it means and keeps every cited file attached to the conversation.
+- **Topics** groups meaningful concepts across files, projects, days, and conversations.
+- **People** shows explicit `person:Name` relationships without guessing identities.
+- Global search retrieves the same evidence from every view.
+
+Right-click any result for **Why Is This Here?**, Quick Look, rename, move,
+duplicate, new folder, Trash, or undo. Moves keep entries, graph nodes, and
+sidecars attached to the file. The files themselves remain ordinary Mac files.
+
+The evidence views are also available from the CLI:
+
+```bash
+python3 file_memory.py facets topics --json
+python3 file_memory.py facets people --json
+python3 file_memory.py explain ~/Documents/example.pdf --json
+```
 
 ```bash
 python3 file_memory.py bar            # builds if needed (swiftc), then launches
-python3 file_memory.py bar --rebuild  # force rebuild after editing bar/FileMemoryBar.swift
+python3 file_memory.py bar --rebuild  # force rebuild after editing bar/*.swift
 ```
 
 The app is a thin shell: every query goes through `ask`/`search --json`, so
 CLI, MCP, and the bar always agree.
+
+### Five-minute TinkyStream video memory
+
+TinkyStream keeps its 300-frame, 1 FPS live recycler unchanged. Whenever that
+ring completes, the recorder finalizes a separate H.264 MP4 and manifest under
+`/Volumes/PRO-G40/TinkyStream Archive/YYYY-MM-DD/`. LIST watches only those
+finalized manifest/MP4 pairs; it ignores hidden in-progress files, interrupted
+fragments, and migration backups.
+
+Each archive is analyzed by an installed local Ollama vision model in
+minute-sized contact sheets. LIST joins those visual observations with its
+independent activity ledger, writes `.transcript.md` and `.analysis.json`
+beside the MP4 on the PRO-G40, remembers the video as a searchable file, and
+adds applications, projects, topics, action steps, repeated patterns, and
+chronological continuation links to the memory graph. Visible passwords,
+access codes, API keys, tokens, private keys, and recovery phrases are replaced
+with `[REDACTED SECRET]` before durable storage. Observed facts and inferred
+intent remain explicitly distinguished.
+
+```bash
+python3 file_memory.py videos list --json
+python3 file_memory.py videos show --id <archive-id> --json
+python3 file_memory.py videos process --limit 1 --json
+python3 file_memory.py videos profile --json
+python3 file_memory.py videos workflows --json
+python3 file_memory.py videos status --json
+```
+
+After each completed analysis, LIST also rebuilds an evidence-counted work-style
+profile at `PRO-G40/TinkyStream Archive/List Memory/behavior-profile.json` and
+`.md`. The profile counts independent videos, observed minutes, application
+context, connected actions, and every material gap between finalized manifests;
+it only promotes a routine after it repeats in at least two videos with adequate
+confidence. List Chat receives that profile plus the detailed matching video
+action chains and is explicitly told not to infer behavior during capture gaps,
+so later questions and proposed workflows stay grounded in what the archive
+actually showed.
+
+Screen pixels and focus changes cannot identify who caused an action. Every
+model-authored frame caption, transition, minute summary, narrative, and action
+step therefore uses unconfirmed-actor wording when needed and records that
+attribution as unknown; the archived MP4 remains the reviewable source evidence.
+
+Repeated, directly observed application transitions also become durable
+`evidence_candidate` workflow records in the local catalog and external
+profile. Opposite transitions are folded into one connected navigation
+candidate, every candidate cites the independent source videos, and
+`executable` remains `false`. `videos workflows --json` exposes these
+reviewable candidates without performing any UI action. Focus changes alone
+cannot identify their actor, so candidates retain `actor_attribution: unknown`
+until separate evidence distinguishes Luke's intent from an agent, automation,
+notification, or operating-system focus change.
+
+This learned profile is descriptive, not an authority grant. One-off actions
+and passive/static screens are not treated as habits, observed actions remain
+distinct from inferred intent, and computer control stays disabled. Turning a
+learned sequence into an executable workflow still requires a named workflow,
+a current-state dry run, and explicit approval.
+
+The List login app supervises the periodic worker under its own macOS privacy
+identity. It is single-instance, runs at most one video at a time, and never
+falls through to a cloud AI provider. `videos install` remains available for
+machines where a standalone Python LaunchAgent has been explicitly granted
+removable-volume access; the native List supervisor is preferred. If the
+external drive is absent, processing pauses without consuming a retry, while
+the catalog and graph remain visible until the PRO-G40 is reconnected. A local
+Ollama outage before analysis begins likewise pauses rather than spending a
+content-analysis attempt; the worker resumes after the private model service
+is ready.
+
+### Live daily scribe
+
+List keeps the Days summary current from an append-only local evidence ledger.
+The signed collector records app/window transitions, input-idle state,
+sleep/wake, mounted drives, and file changes; optional shell hooks add terminal
+task runtime and Git working-directory context. Missing collector coverage is
+shown as **unknown**, never silently converted into idle time.
+
+```bash
+python3 file_memory.py bar                    # builds, installs, and launches the collector
+python3 file_memory.py activity status        # health, permissions, coverage, unknown time
+python3 file_memory.py activity install-shell # zsh task/project evidence
+python3 file_memory.py activity pause         # pause without deleting history
+python3 file_memory.py activity resume
+python3 file_memory.py scribe install --interval 180
+python3 file_memory.py day-summary --json
+```
+
+The scribe refreshes `~/.file_memory/live/YYYY-MM-DD.json` without an AI call;
+the native Days view also refreshes the selected current day every two minutes.
+Settings → Activity & Privacy controls basic/balanced/deep collection,
+redacted/full/off command storage, transition screenshots, pause/resume, and
+the macOS permission pane. The default command policy stores the executable
+name plus a short hash—not full command text. Transition screenshots are off
+by default. `track --install` remains a Python fallback for older deployments.
 
 ## Quick open your search UI (one click / one command)
 

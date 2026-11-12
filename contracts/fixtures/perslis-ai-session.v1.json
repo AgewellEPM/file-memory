@@ -1,0 +1,24 @@
+{
+  "schemaVersion": "list.perslis-ai-session.v1",
+  "token": "v1.eyJjaWQiOiI5ZmY3YjM2NTI1ODgzZTg1IiwiZXhwIjoxNzkwMjk0NDAwLCJpYXQiOjE3OTAyMDgwMDAsImlpZCI6IjZmMWMyYTRlLTNiN2QtNGM4ZS05YTFmLTJiM2M0ZDVlNmY3MCIsImsiOiJzZXNzaW9uIiwicCI6Imdvb2dsZSJ9.5f0c1d2e3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d",
+  "issuedAt": "2026-09-23T04:00:00Z",
+  "expiresAt": "2026-09-24T04:00:00Z",
+  "refreshToken": "v1.eyJlbWFpbCI6InNvbWVvbmVAZXhhbXBsZS5jb20iLCJleHAiOjE3OTI4MDAwMDAsImlhdCI6MTc5MDIwODAwMCwiaWlkIjoiNmYxYzJhNGUtM2I3ZC00YzhlLTlhMWYtMmIzYzRkNWU2ZjcwIiwiayI6InJlZnJlc2giLCJzdWIiOiIxMDc2OTE1MDM1MDAwMDAwMDAwMDAifQ.0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9",
+  "account": {
+    "provider": "google",
+    "email": "someone@example.com"
+  },
+  "limits": {
+    "maxQuestionCharacters": 2000,
+    "maxCatalogItems": 400,
+    "maxConversationTurns": 12,
+    "maxAnswerTokens": 1500
+  },
+  "model": "claude-opus-5",
+  "dataPolicy": {
+    "provider": "anthropic",
+    "storedByPerslis": false,
+    "usedForTraining": false,
+    "providerRetentionDays": 30
+  }
+}

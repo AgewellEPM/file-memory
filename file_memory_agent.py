@@ -231,19 +231,19 @@ def cmd_launcher(args: argparse.Namespace) -> None:
 
 
 def cmd_bar(args: argparse.Namespace) -> None:
-    """Build (if stale) and launch the FileMemoryBar menu bar app."""
+    """Build (if stale) and launch the List menu bar app."""
     bar_dir = PROJECT_DIR / "bar"
-    source = bar_dir / "FileMemoryBar.swift"
-    app = bar_dir / "FileMemoryBar.app"
-    binary = app / "Contents" / "MacOS" / "FileMemoryBar"
+    sources = list(bar_dir.glob("*.swift")) + [bar_dir / "build-filememory-bar.sh"]
+    app = bar_dir / "List.app"
+    binary = app / "Contents" / "MacOS" / "List"
 
     needs_build = (
         getattr(args, "rebuild", False)
         or not binary.exists()
-        or source.stat().st_mtime > binary.stat().st_mtime
+        or any(source.stat().st_mtime > binary.stat().st_mtime for source in sources)
     )
     if needs_build:
-        print("Building FileMemoryBar…")
+        print("Building List…")
         result = subprocess.run(
             ["bash", str(bar_dir / "build-filememory-bar.sh")],
             stdout=subprocess.PIPE,
@@ -252,11 +252,22 @@ def cmd_bar(args: argparse.Namespace) -> None:
             timeout=180,
         )
         if result.returncode != 0:
-            raise ValueError(f"FileMemoryBar build failed:\n{result.stdout}")
+            raise ValueError(f"List build failed:\n{result.stdout}")
         print(result.stdout.strip())
 
+    from file_memory_activity import install_bundled_collector, sync_project_watch_roots
+
+    sync_project_watch_roots()
+    try:
+        install_bundled_collector(app)
+    except ValueError as exc:
+        # Hardened automation shells can be denied launchctl bootstrap even
+        # for the logged-in user. The GUI registers the bundled service itself
+        # and has a signed in-process keepalive fallback, so launch LIST instead
+        # of leaving the user with a dead tracker.
+        print(f"Collector LaunchAgent deferred to List: {exc}")
     subprocess.run(["open", str(app)], check=False, timeout=15)
-    print("FileMemoryBar launched — look for the doc+magnifier icon in the menu bar.")
+    print("List launched — look for the List icon in the menu bar.")
 
 
 def cmd_agent(args: argparse.Namespace) -> None:

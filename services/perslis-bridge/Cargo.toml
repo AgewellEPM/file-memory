@@ -1,0 +1,22 @@
+[package]
+name = "perslis-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+list-contracts = { path = "../../crates/list-contracts" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+hmac.workspace = true
+hex.workspace = true
+
+[[bin]]
+name = "perslis-bridge"
+path = "src/main.rs"

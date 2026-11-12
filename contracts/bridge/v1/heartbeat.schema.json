@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://list.enterprise/contracts/bridge/v1/heartbeat.schema.json",
+  "title": "Perslis Bridge heartbeat v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "bridgeId", "organizationId", "version", "sentAt", "nonce", "systemsObserved", "signature"],
+  "properties": {
+    "schemaVersion": { "const": "list.bridge-heartbeat.v1" },
+    "bridgeId": { "type": "string", "minLength": 1 },
+    "organizationId": { "type": "string", "minLength": 1 },
+    "version": { "type": "string", "minLength": 1 },
+    "sentAt": { "type": "string", "format": "date-time" },
+    "nonce": { "type": "string", "minLength": 16 },
+    "systemsObserved": { "type": "integer", "minimum": 0 },
+    "signature": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

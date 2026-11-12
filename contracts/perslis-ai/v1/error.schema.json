@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://list.enterprise/contracts/perslis-ai/v1/error.schema.json",
+  "title": "Perslis AI error v1",
+  "description": "Every non-2xx response from the Perslis AI lane. The retryable flag is fixed by the code so a client never retries a refusal or an invalid request. A refusal never carries partial content.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "code", "message", "retryable"],
+  "properties": {
+    "schemaVersion": { "const": "list.perslis-ai-error.v1" },
+    "code": {
+      "enum": [
+        "invalid-request",
+        "access-code-required",
+        "unauthorized",
+        "session-expired",
+        "rate-limited",
+        "upstream-unavailable",
+        "refused",
+        "internal"
+      ]
+    },
+    "message": { "type": "string", "minLength": 1, "maxLength": 1000 },
+    "retryable": { "type": "boolean" },
+    "retryAfterSeconds": { "type": "integer", "minimum": 1, "maximum": 86400 },
+    "requestId": { "type": "string", "format": "uuid" }
+  }
+}

@@ -2,3 +2,17 @@ __pycache__/
 *.pyc
 .DS_Store
 bar/FileMemoryBar.app/
+bar/List.app/
+# macOS release outputs (scripts/release-macos-dmg.sh) — never commit builds
+dist/
+*.dmg
+target/
+apps/list-desktop/node_modules/
+apps/list-desktop/dist/
+apps/list-desktop/src-tauri/binaries/
+
+# internal autopilot mission handoff log — never ship
+docs/APPLICATIONS_HANDOFF.md
+
+# Claude Code agent worktrees (local only)
+.claude/

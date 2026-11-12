@@ -1,0 +1,10 @@
+{
+  "schemaVersion": "list.perslis-ai-session-request.v1",
+  "installationId": "6f1c2a4e-3b7d-4c8e-9a1f-2b3c4d5e6f70",
+  "accessCode": "beta-list-2026-example",
+  "client": {
+    "app": "list-store",
+    "version": "0.1.0",
+    "platform": "macos"
+  }
+}

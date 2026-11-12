@@ -8,6 +8,10 @@ set -euo pipefail
 REPO_URL="https://github.com/AgewellEPM/file-memory.git"
 INSTALL_DIR="${FILE_MEMORY_HOME:-$HOME/file_memory}"
 VISION_MODEL="qwen3-vl:4b-instruct"
+# Notes semantic search embeds locally via ollama; must match
+# file_memory_notes.py EMBED_MODEL or every embed request 404s and
+# semantic "related notes"/search silently degrade to keyword-only.
+EMBED_MODEL="nomic-embed-text"
 
 say()  { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m !\033[0m %s\n' "$*"; }
@@ -52,6 +56,13 @@ if command -v ollama >/dev/null 2>&1; then
   if ! ollama list 2>/dev/null | grep -q "^${VISION_MODEL%%:*}"; then
     say "Pulling local vision model ($VISION_MODEL, ~3GB, one-time)"
     ollama pull "$VISION_MODEL" || warn "Model pull failed — re-run later with: ollama pull $VISION_MODEL"
+  fi
+  # Notes semantic search needs its own embedding model (small, ~275MB).
+  # Without it, note embeddings return model-not-found and search degrades
+  # to keyword-only. Same guard/style as the vision pull: don't hard-fail.
+  if ! ollama list 2>/dev/null | grep -q "^${EMBED_MODEL%%:*}"; then
+    say "Pulling local notes embedding model ($EMBED_MODEL, ~275MB, one-time)"
+    ollama pull "$EMBED_MODEL" || warn "Model pull failed — re-run later with: ollama pull $EMBED_MODEL"
   fi
 fi
 

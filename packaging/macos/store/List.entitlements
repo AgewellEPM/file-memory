@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Mac App Store build of LIST: sandboxed, network client only, and read-only
+         access to folders the user picks in the open panel. No daemon, no
+         automation, no temporary exceptions. -->
+    <key>com.apple.security.app-sandbox</key>
+    <true/>
+    <key>com.apple.security.network.client</key>
+    <true/>
+    <!-- Read access for chosen catalog folders; write access only for an explicit
+         Save panel export. Catalog bookmarks themselves remain read-only. -->
+    <key>com.apple.security.files.user-selected.read-write</key>
+    <true/>
+    <!-- Keep access to folders the user picked across launches (security-scoped bookmarks). -->
+    <key>com.apple.security.files.bookmarks.app-scope</key>
+    <true/>
+</dict>
+</plist>

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Sandboxed LIST store window. Folder picking, Perslis requests, and the perslis.com link all run in Rust commands; the webview needs nothing beyond core IPC.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

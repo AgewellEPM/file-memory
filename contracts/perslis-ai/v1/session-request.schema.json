@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://list.enterprise/contracts/perslis-ai/v1/session-request.schema.json",
+  "title": "LIST store client → Perslis AI session request v1",
+  "description": "Opens a Perslis AI session for one installation of the sandboxed LIST store app with exactly one credential: a beta access code, a short-lived sign-in grant handed back by the perslis.com Google sign-in flow, or a refresh token from an earlier session. POST https://perslis.com/api/list/v1/session",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "installationId", "client"],
+  "oneOf": [
+    { "required": ["accessCode"] },
+    { "required": ["grant"] },
+    { "required": ["refreshToken"] }
+  ],
+  "properties": {
+    "schemaVersion": { "const": "list.perslis-ai-session-request.v1" },
+    "installationId": { "type": "string", "format": "uuid" },
+    "accessCode": { "type": "string", "minLength": 8, "maxLength": 128 },
+    "grant": { "type": "string", "minLength": 16, "maxLength": 4096 },
+    "refreshToken": { "type": "string", "minLength": 16, "maxLength": 4096 },
+    "client": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["app", "version", "platform"],
+      "properties": {
+        "app": { "const": "list-store" },
+        "version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "platform": { "enum": ["macos", "windows", "linux"] }
+      }
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "schemaVersion": "list.perslis-ai-ask-request.v1",
+  "requestId": "0b7f9e2d-6c4a-4f1b-8e3d-5a6b7c8d9e0f",
+  "question": "Which of these are the tax documents I saved last spring?",
+  "catalog": {
+    "folders": [
+      { "id": "f-1", "name": "Documents", "itemCount": 3 }
+    ],
+    "items": [
+      { "folder": "f-1", "path": "Taxes/2025/W-2.pdf", "kind": "document", "sizeBytes": 184320, "modifiedAt": "2026-03-02T15:04:05Z" },
+      { "folder": "f-1", "path": "Taxes/2025/1099-INT.pdf", "kind": "document", "sizeBytes": 90112, "modifiedAt": "2026-03-04T18:30:00Z" },
+      { "folder": "f-1", "path": "Photos/spring-hike.jpg", "kind": "image", "sizeBytes": 3145728, "modifiedAt": "2026-04-19T21:11:42Z" }
+    ],
+    "totalItems": 3,
+    "truncated": false
+  },
+  "conversation": [
+    { "role": "user", "text": "What kinds of files are in Documents?" },
+    { "role": "assistant", "text": "Two PDF documents under Taxes/2025 and one photo under Photos." }
+  ]
+}

@@ -8,238 +8,72 @@ from __future__ import annotations
 the journal itself and links every one of the day's entries to it
 (evidence_for) — so the graph accumulates days, not just files, and ask/chat
 can recall "what was I doing" at the day level.
+
+This file is the compatibility facade over the split modules:
+
+- ``file_memory_journal_compose``  paths, day collectors, markdown / narrative
+- ``file_memory_journal_summary``  build_day_summary + the AI narrative cache
+
+Importers keep using ``file_memory_journal`` unchanged: every leaf name is
+re-exported below.  Only the journal writers and the CLI edge live here.
 """
 
+
 import argparse
+import json
+import os
 import plistlib
 import subprocess
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
 from file_memory_config import _resolve_base_dir, parse_datetime
 
+# Deliberate re-exports (the facade contract); several are unused by this file.
+from file_memory_journal_compose import (
+    IMAGE_EXTS,
+    _bar,
+    _capsule_ai,
+    _clean_fragment,
+    _collect_learned,
+    _group_label,
+    _human_join,
+    _journal_dir,
+    collect_day_entries,
+    collect_terminal_sessions,
+    compose_live_narrative,
+    compose_markdown,
+    journal_path_for,
+)
+from file_memory_journal_summary import (
+    _ai_narrative_prompt,
+    _clean_ai_narrative,
+    _day_fingerprint,
+    ai_narrative_path,
+    build_day_summary,
+    load_ai_narrative,
+    write_ai_narrative,
+)
+
 JOURNAL_AGENT_LABEL = "com.filememory.journal"
+SCRIBE_AGENT_LABEL = "com.filememory.scribe"
 
 
-def _journal_dir() -> Path:
-    return _resolve_base_dir() / "journal"
+def live_summary_path(day: date) -> Path:
+    return _resolve_base_dir() / "live" / f"{day.isoformat()}.json"
 
 
-def journal_path_for(day: date) -> Path:
-    return _journal_dir() / f"{day.isoformat()}.md"
-
-
-def collect_day_entries(conn, day: date) -> list:
-    start = datetime.combine(day, datetime.min.time())
-    end = start + timedelta(days=1)
-    base = str(_resolve_base_dir())
-    rows = conn.execute(
-        """
-        SELECT id, file_path, summary, why, linked_to, origin, importance, tags, saved_at
-        FROM entries
-        WHERE datetime(saved_at) >= datetime(?) AND datetime(saved_at) < datetime(?)
-        ORDER BY datetime(saved_at) ASC
-        """,
-        (start.isoformat(), end.isoformat()),
-    ).fetchall()
-    # The capsule reports the user's files; the memory system's own
-    # artifacts (previous journal versions, conversation logs) are meta.
-    return [r for r in rows if not str(r["file_path"]).startswith(base)]
-
-
-def _group_label(row) -> str:
-    linked = (row["linked_to"] or "").strip()
-    if linked:
-        return linked
-    tags = (row["tags"] or "").split(",")
-    return tags[0].strip() if tags and tags[0].strip() else "misc"
-
-
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".heic", ".webp", ".tiff", ".bmp"}
-
-
-def _bar(share: float, width: int = 18) -> str:
-    filled = max(1, round(share * width)) if share > 0 else 0
-    return "\u2588" * filled + "\u2591" * (width - filled)
-
-
-def _collect_learned(conn, day: date) -> list:
-    rows = conn.execute(
-        """
-        SELECT label FROM memory_nodes
-        WHERE node_type='context' AND status='active' AND date(created_at)=?
-        ORDER BY datetime(created_at) ASC
-        """,
-        (day.isoformat(),),
-    ).fetchall()
-    return [r["label"] for r in rows]
-
-
-def _capsule_ai(day: date, rows: list, learned: list, git_activity: list) -> dict:
-    """One model call -> {theme, mission, status, decisions[], next[], lessons[]}.
-    Sections are skipped honestly when no provider answers."""
-    from file_memory_providers import complete_text
-    from file_memory_ai import _extract_json
-
-    lines = [
-        f"- {(r['saved_at'] or '')[11:16]} {Path(r['file_path']).name} "
-        f"[{_group_label(r)}]: {r['summary'] or ''}"
-        + (f" (why: {r['why']})" if r["why"] else "")
-        for r in rows[:60]
-    ]
-    prompt = (
-        f"You are compiling the user's private DAY CAPSULE for {day.isoformat()}. "
-        "Below: every file captured today (time, project, what, why) and facts "
-        "learned from conversations. Return ONLY a JSON object with keys:\n"
-        '  "theme": short punchy title for the day (max 6 words),\n'
-        '  "mission": one sentence, what the day was driving at,\n'
-        '  "status": one of "productive", "exploratory", "quiet", "grinding",\n'
-        '  "decisions": array of short decision statements evident from the data (max 4, [] if none),\n'
-        '  "next": array of up to 3 concrete next priorities implied by the data,\n'
-        '  "lessons": array of up to 3 short lessons (may echo learned facts).\n'
-        "Be direct and specific to the data. No markdown.\n\nCAPTURES:\n"
-        + "\n".join(lines)
-        + ("\n\nLEARNED:\n" + "\n".join(f"- {l}" for l in learned) if learned else "")
-        + (
-            "\n\nGIT COMMITS TODAY:\n" + "\n".join(
-                f"- {c['time']} [{repo['name']}] {c['subject']}"
-                for repo in git_activity for c in repo["commits"][:20]
-            )
-            if git_activity else ""
-        )
-    )
-    text, _used = complete_text(prompt)
-    data = _extract_json(text) if text else None
-    return data if isinstance(data, dict) else {}
-
-
-def compose_markdown(day: date, rows: list, capsule: dict, learned: list, conversations: int, git_activity: list) -> str:
-    status_icon = {"productive": "\U0001F7E2", "exploratory": "\U0001F50E",
-                   "quiet": "\U0001F319", "grinding": "\U0001F9F1"}
-    parts = [
-        f"# \U0001F4C5 DAY CAPSULE \u2014 {day.isoformat()} ({day.strftime('%A')})",
-        "",
-    ]
-    if capsule.get("theme"):
-        parts.append(f"**Theme:** {capsule['theme']}")
-    if capsule.get("mission"):
-        parts.append(f"**Mission:** {capsule['mission']}")
-    if capsule.get("status"):
-        icon = status_icon.get(str(capsule["status"]).lower(), "")
-        parts.append(f"**Status:** {icon} {str(capsule['status']).title()}")
-    parts.append("")
-
-    groups: dict = defaultdict(list)
-    for row in rows:
-        groups[_group_label(row)].append(row)
-    total = max(1, len(rows))
-
-    if not rows and not git_activity:
-        parts.append("No files were created or captured on this day, and no commits landed.")
-        parts.append("")
-        return "\n".join(parts)
-
-    if rows:
-        parts.append("## \U0001F4C2 PROJECTS")
-        for label in sorted(groups, key=lambda k: -len(groups[k])):
-            share = len(groups[label]) / total
-            parts.append(f"### {label}  {_bar(share)}  {len(groups[label])} item(s)")
-            for row in groups[label]:
-                time_part = (row["saved_at"] or "")[11:16]
-                parts.append(f"- {time_part} \u2014 **{Path(row['file_path']).name}**: {row['summary'] or ''}")
-                if row["why"]:
-                    parts.append(f"  - why: {row['why']}")
-            parts.append("")
-
-    captured = [r for r in rows if Path(r["file_path"]).suffix.lower() in IMAGE_EXTS]
-    if captured:
-        parts.append("## \U0001F4F8 CAPTURED")
-        for row in captured:
-            time_part = (row["saved_at"] or "")[11:16]
-            parts.append(f"- {time_part} \u2014 **{Path(row['file_path']).name}**: {row['summary'] or ''}")
-            if row["why"]:
-                parts.append(f"  - why: {row['why']}")
-            parts.append(f"![capture]({row['file_path']})")
-        parts.append("")
-
-    time_rollup = capsule.get("_time") or {}
-    if time_rollup.get("total_seconds"):
-        from file_memory_tracker import _fmt_hours
-
-        parts.append("## \u23F1 TIME (tracked)")
-        parts.append(f"Active: {_fmt_hours(time_rollup['total_seconds'])}")
-        for project, secs in time_rollup.get("projects", [])[:6]:
-            parts.append(f"- {_fmt_hours(secs)} \u2014 {project}")
-        for file_path, secs in time_rollup.get("files", [])[:6]:
-            parts.append(f"- {_fmt_hours(secs)} \u2014 {Path(file_path).name}")
-        parts.append("")
-
-    if git_activity:
-        parts.append("## \U0001F528 BUILT (git)")
-        for repo in git_activity:
-            parts.append(
-                f"### {repo['name']}  \u00b7  {len(repo['commits'])} commit(s)  \u00b7  "
-                f"{repo['modified']} modified / {repo['created']} created / {repo['deleted']} deleted"
-            )
-            for commit in repo["commits"]:
-                parts.append(f"- {commit['time']} \u2014 {commit['subject']}")
-            parts.append("")
-
-    if capsule.get("decisions"):
-        parts.append("## \U0001F9E0 DECISIONS")
-        for item in capsule["decisions"][:4]:
-            parts.append(f"- \u2713 {item}")
-        parts.append("")
-
-    lessons = capsule.get("lessons") or []
-    if learned or lessons:
-        parts.append("## \U0001F9E0 LEARNED TODAY")
-        for fact in learned:
-            parts.append(f"- {fact}")
-        for lesson in lessons[:3]:
-            if lesson not in learned:
-                parts.append(f"- {lesson}")
-        parts.append("")
-
-    parts.append("## \U0001F552 TIMELINE")
-    events = [
-        ((row["saved_at"] or "")[11:16], f"{Path(row['file_path']).name}  [{_group_label(row)}]")
-        for row in rows
-    ]
-    for repo in git_activity:
-        for commit in repo["commits"]:
-            events.append((commit["time"], f"\u2325 commit: {commit['subject']}  [{repo['name']}]"))
-    for time_part, label in sorted(events, key=lambda e: e[0]):
-        parts.append(f"- {time_part}  {label}")
-    parts.append("")
-
-    parts.append("## \U0001F4CA OUTPUT")
-    total_commits = sum(len(r["commits"]) for r in git_activity)
-    total_modified = sum(r["modified"] for r in git_activity)
-    total_created = sum(r["created"] for r in git_activity)
-    total_deleted = sum(r["deleted"] for r in git_activity)
-    parts.append(
-        f"Captures: {len(rows)} \u00b7 Projects: {len(groups)} \u00b7 "
-        f"Screenshots: {len(captured)} \u00b7 Conversations: {conversations} \u00b7 "
-        f"Learned: {len(learned)}"
-    )
-    if total_commits:
-        parts.append(
-            f"Commits: {total_commits} \u00b7 Files modified: {total_modified} \u00b7 "
-            f"Created: {total_created} \u00b7 Deleted: {total_deleted}"
-        )
-    parts.append("")
-
-    if capsule.get("next"):
-        parts.append("## \U0001F3AF NEXT")
-        for idx, item in enumerate(capsule["next"][:3], 1):
-            parts.append(f"{idx}. {item}")
-        parts.append("")
-
-    return "\n".join(parts)
+def write_live_summary(conn, day: date) -> tuple[Path, dict]:
+    payload = build_day_summary(conn, day)
+    path = live_summary_path(day)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
+    return path, payload
 
 
 def write_journal(conn, day: date, *, use_ai: bool = True) -> tuple[Path, Optional[int]]:
@@ -261,13 +95,25 @@ def write_journal(conn, day: date, *, use_ai: bool = True) -> tuple[Path, Option
         """,
         (day.isoformat(),),
     ).fetchone()["c"]
-    capsule = _capsule_ai(day, rows, learned, git_activity) if (use_ai and (rows or git_activity)) else {}
+    # Terminal work must be recorded before we read it, and must feed both the
+    # judgment and the written page — otherwise a day spent entirely in the
+    # terminal reads as empty.
+    try:
+        from file_memory_terminal import record_terminal_markers
+
+        record_terminal_markers(conn, day, summarize=False)
+    except Exception:
+        pass
+    terminal_sessions = collect_terminal_sessions(conn, day)
+    capsule = (_capsule_ai(day, rows, learned, git_activity, terminal_sessions)
+               if (use_ai and (rows or git_activity or terminal_sessions)) else {})
     capsule["_time"] = time_rollup
 
     path = journal_path_for(day)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        compose_markdown(day, rows, capsule, learned, conversations, git_activity),
+        compose_markdown(day, rows, capsule, learned, conversations, git_activity,
+                         terminal_sessions),
         encoding="utf-8",
     )
 
@@ -323,6 +169,102 @@ def _journal_plist(hour: int, minute: int) -> dict:
         "StandardOutPath": str(log_dir / "journal.out.log"),
         "StandardErrorPath": str(log_dir / "journal.err.log"),
     }
+
+
+def _scribe_plist(interval: int = 300) -> dict:
+    project_dir = Path(__file__).resolve().parent
+    log_dir = _resolve_base_dir() / "logs"
+    return {
+        "Label": SCRIBE_AGENT_LABEL,
+        "ProgramArguments": [
+            "/usr/bin/python3", str(project_dir / "file_memory.py"),
+            "day-summary", "--write",
+        ],
+        "RunAtLoad": True,
+        "StartInterval": max(60, int(interval)),
+        "ProcessType": "Background",
+        "LowPriorityIO": True,
+        "EnvironmentVariables": {"PYTHONUNBUFFERED": "1"},
+        "StandardOutPath": str(log_dir / "scribe.out.log"),
+        "StandardErrorPath": str(log_dir / "scribe.err.log"),
+    }
+
+
+def cmd_day_summary(args: argparse.Namespace) -> None:
+    from file_memory_storage import ensure_db, open_readonly_db
+
+    target = date.today()
+    if getattr(args, "date", None):
+        parsed = parse_datetime(args.date)
+        target = parsed.date() if parsed else target
+    refresh = bool(getattr(args, "ai", False) or getattr(args, "write", False))
+    conn = ensure_db() if refresh else open_readonly_db()
+    ai_error = None
+    if getattr(args, "ai", False):
+        try:
+            write_ai_narrative(conn, target)
+        except ValueError as exc:
+            # Emit the payload regardless — the UI must keep working — but
+            # carry the failure honestly instead of pretending a refresh.
+            ai_error = str(exc)
+    if getattr(args, "write", False):
+        path, payload = write_live_summary(conn, target)
+    else:
+        path = live_summary_path(target)
+        payload = build_day_summary(conn, target, refresh_evidence=refresh)
+    if ai_error:
+        payload["narrative_ai_error"] = ai_error
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, default=str))
+    else:
+        print(f"Live day summary refreshed: {path}")
+        print(payload["narrative"])
+
+
+def cmd_scribe(args: argparse.Namespace) -> None:
+    action = getattr(args, "action", "status")
+    domain = f"gui/{os.getuid()}"
+    plist_path = Path.home() / "Library" / "LaunchAgents" / f"{SCRIBE_AGENT_LABEL}.plist"
+    if action == "install":
+        (_resolve_base_dir() / "logs").mkdir(parents=True, exist_ok=True)
+        plist_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(plist_path, "wb") as handle:
+            plistlib.dump(_scribe_plist(getattr(args, "interval", 300)), handle)
+        subprocess.run(
+            ["launchctl", "bootout", f"{domain}/{SCRIBE_AGENT_LABEL}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+        )
+        result = subprocess.run(
+            ["launchctl", "bootstrap", domain, str(plist_path)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15,
+        )
+        if result.returncode != 0:
+            raise ValueError(f"launchctl bootstrap failed: {result.stdout.strip()}")
+        print(f"Live scribe armed: refreshes every {max(60, int(args.interval))} seconds")
+        print(f"Draft: {_resolve_base_dir() / 'live' / 'YYYY-MM-DD.json'}")
+        return
+    if action == "uninstall":
+        subprocess.run(
+            ["launchctl", "bootout", f"{domain}/{SCRIBE_AGENT_LABEL}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+        )
+        if plist_path.exists():
+            plist_path.unlink()
+        print("Live scribe disarmed.")
+        return
+
+    result = subprocess.run(
+        ["launchctl", "print", f"{domain}/{SCRIBE_AGENT_LABEL}"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15,
+    )
+    if not plist_path.exists():
+        print("Live scribe is not installed. Run: file_memory.py scribe install")
+    elif result.returncode == 0:
+        state = "running" if "state = running" in result.stdout else "waiting between refreshes"
+        print(f"Live scribe installed: {state}")
+        print(f"Plist: {plist_path}")
+    else:
+        print("Live scribe is installed but not loaded. Re-run: file_memory.py scribe install")
 
 
 def cmd_journal(args: argparse.Namespace) -> None:
@@ -381,9 +323,18 @@ def cmd_journal(args: argparse.Namespace) -> None:
         day = parsed.date() if parsed else day
 
     conn = ensure_db()
-    path, entry_id = write_journal(conn, day, use_ai=not getattr(args, "no_ai", False))
+    use_ai = not getattr(args, "no_ai", False)
+    path, entry_id = write_journal(conn, day, use_ai=use_ai)
     if entry_id is None:
         print(f"No captures on {day.isoformat()} — wrote empty journal {path}")
     else:
         print(f"Journal written and remembered (entry {entry_id}): {path}")
         print(path.read_text()[:600])
+    if use_ai and entry_id is not None:
+        # Close the day with its model-authored narrative so the Days UI
+        # never shows the boilerplate template for a finished day.
+        try:
+            record = write_ai_narrative(conn, day)
+            print(f"Day narrative written by {record['provider']}.")
+        except ValueError as exc:
+            print(f"Day narrative not refreshed: {exc}")
